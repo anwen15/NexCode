@@ -1,0 +1,8 @@
+node_modules/
+/docs/
+.env
+.env.*
+.coopagent/
+.codex/
+auth.json
+*.log

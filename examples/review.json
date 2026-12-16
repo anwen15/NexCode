@@ -1,0 +1,23 @@
+{
+  "tasks": [
+    {
+      "id": "architecture",
+      "agent": "codex",
+      "account": "alpha",
+      "prompt": "只读分析当前仓库的核心模块与调用链，给出两个有文件路径依据的改进建议。"
+    },
+    {
+      "id": "testing",
+      "agent": "codex",
+      "account": "beta",
+      "prompt": "只读审查当前仓库的测试，指出两个最值得补充的边界用例，说明依据。"
+    },
+    {
+      "id": "lead",
+      "agent": "codex",
+      "account": "alpha",
+      "dependsOn": ["architecture", "testing"],
+      "prompt": "核对两份审查结果，合并重复项，按优先级给出最多三项行动及其验收标准。"
+    }
+  ]
+}
