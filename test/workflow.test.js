@@ -82,6 +82,28 @@ test('上游失败只阻断关联分支，空结果视为失败', async () => {
   assert.equal(result[2].error, 'offline')
 })
 
+test('记录结果时同步抛错会停止派发，等待已启动的任务结束后再拒绝', async () => {
+  const tasks = parsePlan({ tasks: [task('active', 'a'), task('broken', 'b'), task('queued', 'c')] })
+  const started = []
+  const active = Promise.withResolvers()
+  const failure = new Error('记录失败')
+  let settled = false
+  const run = runPlan(tasks, ({ id }) => {
+    started.push(id)
+    if (id === 'active') return active.promise
+    throw new Error('offline')
+  }, ({ id }) => {
+    if (id === 'broken') throw failure
+  }).finally(() => { settled = true })
+
+  const rejected = assert.rejects(run, error => error === failure)
+  await setImmediate()
+  assert.equal(settled, false)
+  active.resolve('done')
+  await rejected
+  assert.deepEqual(started, ['active', 'broken'])
+})
+
 test('无效任务图在执行前被拒绝', () => {
   assert.throws(() => parsePlan({ tasks: [] }), /非空/)
   assert.throws(() => parsePlan({ tasks: [task('a', 'a', 'b')] }), /未知依赖/)

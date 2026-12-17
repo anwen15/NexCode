@@ -26,7 +26,7 @@ export function parsePlan(plan) {
     if (!Array.isArray(dependsOn) || new Set(dependsOn).size !== dependsOn.length) {
       throw new Error(`${id} 的 dependsOn 应为无重复项的数组`)
     }
-    tasks.set(id, { id, agent, account, prompt, dependsOn })
+    tasks.set(id, { id, agent, account, prompt, dependsOn: [...dependsOn] })
   }
 
   const visiting = new Set()
@@ -44,25 +44,39 @@ export function parsePlan(plan) {
   return [...tasks.values()]
 }
 
-export async function runPlan(tasks, execute) {
+export async function runPlan(tasks, execute, onResult) {
   const pending = new Set(tasks)
   const running = new Map()
   const results = new Map()
+  let failure
 
-  async function runTask(task, inputs) {
-    const { id, agent, account } = task
+  function settle(result, code) {
+    results.set(result.id, result)
     try {
-      const output = await execute(task, inputs)
-      if (!output?.trim()) throw new Error('执行器未返回内容')
-      results.set(id, { id, agent, account, status: 'completed', output })
+      onResult?.(result, code)
     } catch (error) {
-      results.set(id, { id, agent, account, status: 'failed', error: error.message })
+      failure ??= { error }
     }
   }
 
-  while (pending.size || running.size) {
+  async function runTask(task, inputs) {
+    const { id, agent, account } = task
+    let output
+    try {
+      output = await execute(task, inputs)
+    } catch (error) {
+      const message = typeof error?.message === 'string' ? error.message : '执行器调用失败'
+      return settle({ id, agent, account, status: 'failed', error: message }, 'EXECUTION_FAILED')
+    }
+    if (typeof output !== 'string' || !output.trim()) {
+      return settle({ id, agent, account, status: 'failed', error: '执行器未返回内容' }, 'EMPTY_REPORT')
+    }
+    settle({ id, agent, account, status: 'completed', output })
+  }
+
+  function startReadyTasks() {
     for (const task of pending) {
-      if (running.size >= 4) break
+      if (failure || running.size >= 4) break
       const key = accountKey(task)
       if (running.has(key)) continue
       const deps = task.dependsOn.map(id => results.get(id))
@@ -71,13 +85,23 @@ export async function runPlan(tasks, execute) {
       const blockedBy = deps.filter(dep => dep.status !== 'completed').map(dep => dep.id)
       if (blockedBy.length) {
         const { id, agent, account } = task
-        results.set(id, { id, agent, account, status: 'blocked', blockedBy })
+        settle({ id, agent, account, status: 'blocked', blockedBy })
         continue
       }
       const inputs = Object.fromEntries(deps.map(dep => [dep.id, dep.output]))
       running.set(key, runTask(task, inputs).finally(() => running.delete(key)))
     }
-    if (running.size) await Promise.race(running.values())
   }
+
+  // A recording failure stops new work, but in-flight adapters must finish.
+  try {
+    while (!failure && (pending.size || running.size)) {
+      startReadyTasks()
+      if (running.size) await Promise.race(running.values())
+    }
+  } finally {
+    await Promise.allSettled(running.values())
+  }
+  if (failure) throw failure.error
   return tasks.map(task => results.get(task.id))
 }

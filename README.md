@@ -2,7 +2,9 @@
 
 本地运行的多 Agent 协作原型。目前只接入 Codex。用一份 JSON 计划指定每个任务的 Agent 类型、账号和依赖。示例让两个账号并行审查同一个 Git 仓库，随后由第三个 Agent 读取两份报告并排序。
 
-[分阶段执行计划](docs/execution-plan.md) · [架构文档入口](docs/architecture.md)（总架构 → 子模块 → 二级模块） · [双账号示例](examples/review.json)
+[本地运行时](src/runtime.js) · [双账号示例](examples/review.json)
+
+本地设计文档位于 `docs/architecture.md` 和 `docs/execution-plan.md`，不随 Git 仓库分发。
 
 ## 离线体验
 
@@ -14,6 +16,38 @@ npm run demo
 ```
 
 演示走真实调度器，使用固定的模拟报告。输出中 `demo` 为 `true`，最后一项 `lead` 应同时包含 `architecture` 和 `testing`。
+
+## 在 Node.js 中调用
+
+CLI 和程序调用共用 `executePlan`。下面的示例可在项目根目录的 ESM 脚本中运行。它注入离线执行器，展示汇总任务实际使用了哪两次派发的结果。
+
+```js
+import { readFile } from 'node:fs/promises'
+import { executePlan } from './src/runtime.js'
+
+const plan = JSON.parse(await readFile('examples/review.json', 'utf8'))
+const run = await executePlan(plan, {
+  resolveAgent(name) {
+    if (name !== 'codex') throw new Error('示例仅模拟 Codex')
+    return {
+      manageAccount() {},
+      execute(task, inputs) {
+        return task.dependsOn.length ? Object.values(inputs).join('、') : task.id
+      }
+    }
+  },
+  onEvent(event) {
+    console.error(event.sequence, event.type)
+  }
+})
+
+console.log(run.runId)
+console.log(run.dispatches.find(item => item.taskId === 'lead').inputDispatchIds)
+```
+
+省略 `resolveAgent` 会使用真实注册表并检查账号。预检失败时调用抛错，不启动任务。运行开始后，单项失败会记在 `results` 中，调用方应逐项检查 `status`。
+
+每次调用在内存中生成独立的 `runId`。`results` 按计划顺序返回，`dispatches` 按领取顺序记录执行尝试，`reports` 只包含成功交付的文本。用 `dispatchId` 关联派发与报告。受阻任务没有派发。CLI 仍只输出 `demo` 和 `results`。
 
 ## 连接两个 Codex 账号
 
