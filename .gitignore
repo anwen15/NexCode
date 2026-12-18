@@ -1,8 +1,32 @@
+# Dependencies, build output and local documentation
 node_modules/
+/dist/
 /docs/
+
+# Local configuration and account credentials
 .env
 .env.*
 .coopagent/
+.nexcode/
 .codex/
 auth.json
+
+# Runtime data and backups copied outside .nexcode
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.json
+host.json
+host.sock
+
+# Local development files
+.vs/
+/desktop/bin/
+/desktop/obj/
+*.csproj.user
+*.suo
+/coverage/
 *.log
+Thumbs.db
+Desktop.ini

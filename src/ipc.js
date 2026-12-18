@@ -1,0 +1,144 @@
+import { randomUUID } from 'node:crypto'
+import { connect, createServer } from 'node:net'
+import { spawn } from 'node:child_process'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { RuntimeHost } from './host.js'
+import { registerProject } from './projects.js'
+
+const apiVersion = 1
+const registry = live => join(homedir(), '.nexcode', live ? 'live' : 'demo')
+const pipe = (dir, id) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
+
+function exchange(endpoint, payload, live) {
+  return new Promise((resolve, reject) => {
+    const socket = connect(pipe(registry(live), endpoint.id))
+    let text = '', connected = false, submitted = false
+    socket.setTimeout(30000, () => socket.destroy(new Error('Host 响应超时，请查询原回执')))
+    socket.on('error', error => {
+      if (!connected && ['ECONNREFUSED','ENOENT'].includes(error.code)) error.unavailable = true
+      if (submitted) error.unknown = true
+      reject(error)
+    })
+    socket.on('close', () => reject(Object.assign(new Error('Host 连接中断，请先核对原请求'), { unknown: submitted })))
+    socket.once('connect', () => { connected = true })
+    socket.setEncoding('utf8')
+    socket.on('data', part => {
+      text += part
+      let index
+      while ((index = text.indexOf('\n')) !== -1) {
+        const line = text.slice(0, index)
+        text = text.slice(index+1)
+        try {
+          const packet = JSON.parse(line)
+          if (!submitted && packet.hello) {
+            if (packet.apiVersion !== apiVersion || packet.live !== live || packet.hello !== endpoint.id) {
+              throw new Error('Host 身份、模式或协议版本不兼容')
+            }
+            submitted = true
+            socket.write(JSON.stringify({ apiVersion, live, token: endpoint.token, ...payload }) + '\n')
+          } else {
+            socket.end()
+            if (packet.error) reject(new Error(packet.error))
+            else resolve(packet.value)
+          }
+        } catch (error) { socket.destroy(); reject(error) }
+      }
+    })
+  })
+}
+
+export function client({ live = false, root = process.cwd() } = {}) {
+  const dir = registry(live)
+  return async command => {
+    let started = false
+    for (let i = 0; i < 100; ++i) {
+      let descriptor
+      try {
+        descriptor = JSON.parse(readFileSync(join(dir, 'host.json'), 'utf8'))
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+      if (descriptor) {
+        try { return await exchange(descriptor, { root, command }, live) }
+        catch (error) { if (!error.unavailable) throw error }
+      }
+      if (!started) {
+        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), live ? 'live' : 'demo'], {
+          cwd: homedir(), stdio: 'ignore', detached: true, windowsHide: true
+        })
+        child.unref()
+        started = true
+      }
+      await delay(60)
+    }
+    throw new Error('Host 未就绪，请检查调度权、数据库版本和本机目录权限')
+  }
+}
+
+function serve(live) {
+  const dir = registry(live)
+  const host = new RuntimeHost({ dir, live, onFatal: error => { console.error(error); process.exit(1) } })
+  const id = host.db.ownerId
+  const token = randomUUID()
+  const endpoint = pipe(dir, id)
+  if (process.platform !== 'win32') rmSync(endpoint, { force:true })
+  let last = Date.now()
+  const server = createServer(socket => {
+    last = Date.now()
+    socket.setTimeout(30000, () => socket.destroy())
+    socket.on('error', () => socket.destroy())
+    socket.setEncoding('utf8')
+    socket.write(JSON.stringify({ hello:id, apiVersion, live }) + '\n')
+    let data = ''
+    socket.on('data', part => {
+      data += part
+      if (data.length > 4 * 1024 * 1024) return socket.destroy()
+      if (!data.includes('\n')) return
+      socket.removeAllListeners('data')
+      try {
+        const msg = JSON.parse(data)
+        if (msg.apiVersion !== apiVersion || msg.live !== live || msg.token !== token) throw new Error('主机连接校验失败')
+        const project = registerProject(host.db, msg.root)
+        const cmd = msg.command
+        let value
+        if (cmd.action === 'hello') value = { ownerId:id, pid:process.pid, project, live, apiVersion }
+        else if (cmd.action === 'shutdown') {
+          if (cmd.ownerId !== id || host.active.size || host.scheduled || host.db.get("SELECT 1 FROM claims WHERE uncertain=0")) {
+            throw new Error('主机持有资源或目标已变更')
+          }
+          clearInterval(timer)
+          server.close(() => host.close())
+          value = { stopping:true }
+        }
+        else if (cmd.action === 'state' && cmd.ownerId === id && cmd.revision === host.db.revision) value = null
+        else if (cmd.action === 'desktop.submit') {
+          if (cmd.message.instance !== id) throw new Error('Host 已重启，请核对目标后重新提交')
+          const result = host.command(project, { ...cmd.message, action:'submit' })
+          value = { ...result, state: host.state(project, result.id, cmd.plan) }
+        } else value = host.command(project, cmd)
+        socket.end(JSON.stringify({ value }) + '\n')
+      } catch (error) { socket.end(JSON.stringify({ error:error.message }) + '\n') }
+    })
+  })
+  server.listen(endpoint, () => {
+    const tmp = join(dir, id + '.tmp')
+    writeFileSync(tmp, JSON.stringify({ id, token }), { mode:0o600 })
+    renameSync(tmp, join(dir, 'host.json'))
+  })
+  // Keep executing after the last client disconnects. Idle hosts can be rediscovered on demand.
+  const timer = setInterval(() => {
+    host.checkAccountClients()
+    if (host.active.size || Date.now()-last < 60000 || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
+    clearInterval(timer)
+    server.close(() => host.close())
+  }, 5000)
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (!['live','demo'].includes(process.argv[2])) throw new Error('无效主机模式')
+  serve(process.argv[2] === 'live')
+}

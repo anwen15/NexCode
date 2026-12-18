@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { isolate } from '../support/isolated-host.js'
 
-test('demo 只向 stdout 输出 JSON，进度写入 stderr，汇总包含两份审查报告', () => {
+test('demo 只向 stdout 输出 JSON，进度写入 stderr，汇总包含两份审查报告', t => {
+  isolate(t)
   const { status, stdout, stderr } = spawnSync(process.execPath, ['src/cli.js', 'demo'], {
     encoding: 'utf8'
   })

@@ -1,12 +1,16 @@
 {
-  "name": "coopagent",
+  "name": "nexcode",
+  "displayName": "NexCode",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.13.0" },
   "scripts": {
     "start": "node src/cli.js",
     "demo": "node src/cli.js demo",
+    "ui": "node desktop/build.js --run",
+    "build:desktop": "node desktop/build.js",
+    "test:desktop": "node desktop/build.js --test",
     "test": "node --test"
   }
 }

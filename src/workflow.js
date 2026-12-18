@@ -16,6 +16,12 @@ export function parsePlan(plan) {
   if (!Array.isArray(plan?.tasks) || !plan.tasks.length) {
     throw new Error('需要非空的 tasks 数组')
   }
+  if (Object.keys(plan).some(key => key !== 'tasks')) throw new Error('计划含未支持的字段')
+  for (const item of plan.tasks) {
+    if (!item || Object.keys(item).some(key => !['id','agent','account','prompt','dependsOn'].includes(key))) {
+      throw new Error('任务含未支持的字段')
+    }
+  }
   const tasks = new Map()
   for (const { id, agent = DEFAULT_AGENT, account, prompt, dependsOn = [] } of plan.tasks) {
     checkName(id)

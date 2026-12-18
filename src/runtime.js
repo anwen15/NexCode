@@ -43,7 +43,37 @@ async function preflight(plan, resolveAgent) {
   return { tasks, adapters }
 }
 
-export async function executePlan(plan, { resolveAgent = getAgent, onEvent } = {}) {
+export async function executeShared(plan, { demo = false, requestId = randomUUID(), title = '本地计划', onEvent, onAccepted } = {}) {
+  const { client } = await import('./ipc.js')
+  const request = client({ live: !demo })
+  const { runId } = await request({ action:'submit', kind:'run', plan, requestId, text:title })
+  onAccepted?.(runId)
+  let diagnostics, after = 0
+  for (;;) {
+    const run = await request({ action:'inspect', runId })
+    const events = await request({ action:'events', runId, after })
+    for (const event of events) {
+      after = event.sequence
+      try { onEvent?.(event) } catch {
+        diagnostics = [{ code:'OBSERVER_FAILED', sequence:after, message:'事件观察者异常，已停止通知' }]
+        onEvent = undefined
+      }
+    }
+    if (['running','pausing','cancelling'].includes(run.state) && !run.tasks.some(t => t.status === 'uncertain')) {
+      await new Promise(resolve => setTimeout(resolve,150))
+      continue
+    }
+    const results = run.tasks.map(({ id, agent, account, status, output, error, blockedBy }) =>
+      ({ id, agent, account, status, output, error, blockedBy }))
+    const reports = run.tasks.filter(t => t.status === 'completed')
+      .map(t => ({ dispatchId:t.dispatchId, taskId:t.id, output:t.output }))
+    return { runId, state:run.state, results, dispatches:run.dispatches, reports, ...(diagnostics ? { diagnostics } : {}) }
+  }
+}
+
+// Explicitly injected adapters preserve the phase-one in-memory test API.
+export async function executePlan(plan, { resolveAgent, onEvent } = {}) {
+  if (!resolveAgent || resolveAgent === getAgent) return executeShared(plan, { onEvent })
   const { tasks, adapters } = await preflight(plan, resolveAgent)
   const runId = randomUUID()
   const dispatches = new Map()
