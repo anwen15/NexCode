@@ -1,0 +1,171 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { checkSelection, checkBinding, occupied } from './accounts.js'
+import { snapshotOf } from './quota.js'
+import { quote } from './ledger.js'
+
+export const poolSchema = `
+CREATE TABLE pool_members (
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  account_id TEXT NOT NULL REFERENCES managed_accounts(account_id),
+  version INTEGER NOT NULL, grant_id TEXT NOT NULL UNIQUE,
+  weight INTEGER NOT NULL CHECK(weight BETWEEN 1 AND 100),
+  PRIMARY KEY(project_id,account_id)
+);
+CREATE TABLE pool_decisions (
+  run_id TEXT NOT NULL, task_id TEXT NOT NULL, dispatch_id TEXT UNIQUE REFERENCES dispatches(dispatch_id),
+  grant_id TEXT, identity_hash TEXT, details TEXT NOT NULL,
+  FOREIGN KEY(run_id,task_id) REFERENCES tasks(run_id,task_id)
+);
+CREATE UNIQUE INDEX waiting_decision ON pool_decisions(run_id,task_id) WHERE dispatch_id IS NULL;
+CREATE TABLE lead_holds (
+  run_id TEXT NOT NULL, task_id TEXT NOT NULL, account_id TEXT NOT NULL,
+  meter TEXT NOT NULL, resets INTEGER NOT NULL, amount REAL NOT NULL CHECK(amount>0),
+  PRIMARY KEY(run_id,meter), FOREIGN KEY(run_id,task_id) REFERENCES tasks(run_id,task_id)
+);
+CREATE INDEX lead_meter ON lead_holds(meter,resets);
+`
+
+export function members(db,project) {
+  return db.all(`SELECT a.*,p.grant_id,p.weight FROM pool_members p JOIN managed_accounts a
+    ON a.account_id=p.account_id AND a.version=p.version WHERE p.project_id=? AND a.state='enabled'
+    ORDER BY a.account_key`,project)
+}
+
+export function poolVersion(list) {
+  return createHash('sha256').update(JSON.stringify(list.map(m=>[m.grant_id,m.weight]))).digest('hex')
+}
+
+export function changeMember(db,project,{account,expected,poolVersion:version,weight,requestId}) {
+  return db.receipt(project,'pool.set',requestId,[account,expected,version,weight],()=>{
+    if (!expected || !Number.isInteger(weight) || weight<0 || weight>100) throw new Error('账号权重须为 1 至 100，移除时为 0')
+    checkSelection(db,account,expected)
+    const list=members(db,project)
+    if (poolVersion(list)!==version) throw new Error('项目账号池已变化，请刷新后重试')
+    const member=list.find(a=>a.account_id===expected.accountId)
+    if (weight===0) {
+      if (!member) throw new Error('账号不在当前项目池中')
+      db.run('DELETE FROM pool_members WHERE grant_id=?',member.grant_id)
+    } else {
+      const a=db.get("SELECT * FROM managed_accounts WHERE account_id=? AND state='enabled'",expected.accountId)
+      if (!a?.identity_hash || a.health!=='signed-in' || a.operation) throw new Error('请先核实账号身份')
+      if (list.some(m=>m.identity_hash===a.identity_hash && m.account_id!==a.account_id))
+        throw new Error('该项目已授权同一用户的其他别名')
+      db.run(`INSERT INTO pool_members VALUES(?,?,?,?,?)
+        ON CONFLICT(project_id,account_id) DO UPDATE SET version=excluded.version,
+        grant_id=excluded.grant_id,weight=excluded.weight`,project,a.account_id,a.version,member?.grant_id??randomUUID(),weight)
+    }
+    return {account,weight}
+  })
+}
+
+// The original grant IDs are immutable. Re-adding the same alias cannot expand a previous run.
+export function authorizePool(db,project,task,selection) {
+  const list=members(db,project)
+  if (!list.length || poolVersion(list)!==selection.poolVersion) throw new Error('项目账号池为空或已变化，请重新选择')
+  if (task.agent!=='codex') throw new Error('仅支持 Codex 项目账号池')
+  task.account=null
+  task.automatic=true
+  task.grants=list.map(m=>m.grant_id)
+}
+
+export function hasAccess(db,dispatchId) {
+  return !db.get(`SELECT 1 FROM pool_decisions d JOIN runs r USING(run_id)
+    WHERE d.dispatch_id=? AND NOT EXISTS (SELECT 1 FROM pool_members p JOIN managed_accounts a
+      ON a.account_id=p.account_id AND a.version=p.version WHERE p.grant_id=d.grant_id
+      AND p.project_id=r.project_id AND a.state='enabled' AND a.identity_hash=d.identity_hash)`,dispatchId)
+}
+
+function eligible(db,a,q) {
+  if (!a.identity_hash || a.health!=='signed-in' || a.operation) return '身份未核实'
+  if (q?.blocked) return '额度受限'
+  if (!q?.scope || q.unavailable || q.partial || !q.observedAt) return '额度未知或不完整'
+  if (!q.scopeVerified) return '服务未确认计量范围'
+  if (Date.now()-q.observedAt>300000) return '观测已过期'
+  const bucket=q.buckets.find(b=>b.limitId==='codex')
+  if (!bucket?.windows.length || bucket.windows.some(w=>w.resetsAt*1000<=Date.now())) return '窗口待刷新'
+  if (db.get(`SELECT 1 FROM managed_accounts WHERE state='enabled'
+      AND json_extract(observation_json,'$.bindingVersion')=version
+      AND json_extract(observation_json,'$.scope')=? AND json_extract(observation_json,'$.blocked')=1`,q.scope))
+    return '共享窗口受限'
+}
+
+export function evaluate(db,run,task,a,dispatchId) {
+  const q=snapshotOf(a)
+  const reason=eligible(db,a,q)
+  if (reason) return {reason}
+  const rows=quote(db,run,task,a,q,dispatchId)
+  if (!rows) return {reason:'窗口余量不足或预算不匹配'}
+  if (!rows.length || rows.length!==q.buckets.find(b=>b.limitId==='codex').windows.length ||
+      rows.some(r=>!r.forecast.upper && (r.forecast.count<20 || r.forecast.floor>0)))
+    return {reason:'缺少可信估算，请提供各窗口上界'}
+  const margins=rows.map(r=>({slot:r.slot,remaining:r.forecast.available-r.future,revision:r.version}))
+  return {rows,margins,margin:Math.min(...margins.map(m=>m.remaining))}
+}
+
+export function choose(db,run,task,{hold=false,schedule}={}) {
+  const list=members(db,run.project_id).filter(a=>task.grants.includes(a.grant_id))
+  const recent=db.all(`SELECT d.identity_hash FROM pool_decisions d JOIN runs r USING(run_id)
+    JOIN dispatches s USING(dispatch_id) WHERE r.project_id=? AND s.phase!='deferred'
+    ORDER BY d.rowid DESC LIMIT 20`,run.project_id)
+  const details=[], options=[]
+  for (const a of list) {
+    const account=a.account_key.slice(6)
+    const entry={account,weight:a.weight,bindingVersion:a.version}
+    details.push(entry)
+    const q=snapshotOf(a)
+    if (q && schedule) schedule(a,q)
+    if (!hold && occupied(db,a.account_key)) { entry.reason='执行位置占用中'; continue }
+    const result=evaluate(db,run,task,a)
+    if (result.reason) { entry.reason=result.reason;continue }
+    const count=recent.filter(d=>d.identity_hash===a.identity_hash).length
+    const index=recent.findIndex(d=>d.identity_hash===a.identity_hash)
+    Object.assign(entry,{count,load:count/a.weight,age:index<0?21:index,
+      margins:result.margins,margin:result.margin})
+    options.push({a,entry,rows:result.rows})
+  }
+  options.sort((x,y)=>y.entry.margin-x.entry.margin || x.entry.load-y.entry.load ||
+    y.entry.age-x.entry.age || x.a.account_id.localeCompare(y.a.account_id))
+  const winner=options[0]
+  const reason=winner ? '最小窗口结余 '+winner.entry.margin.toFixed(1)+' 个百分点，近期领取 '+winner.entry.count+' 次，权重 '+winner.a.weight :
+    details.length ? details.map(d=>d.account+' · '+d.reason).join('，') : '原授权已失效，请取消后重新提交'
+  return {winner,details,reason}
+}
+
+export function recordDecision(db,run,task,decision,id=null) {
+  db.run('DELETE FROM pool_decisions WHERE run_id=? AND task_id=? AND dispatch_id IS NULL',run.run_id,task.id)
+  const {winner,reason,details}=decision
+  db.run('INSERT INTO pool_decisions VALUES(?,?,?,?,?,?)',run.run_id,task.id,id,
+    winner?.a.grant_id??null,winner?.a.identity_hash??null,JSON.stringify({reason,details}))
+  if (id) db.event(run.run_id,'pool.selected',{taskId:task.id,account:winner.entry.account,reason},id)
+}
+
+export function leadTask(tasks) {
+  if (!tasks.some(t=>t.automatic)) return
+  const deps=new Set(tasks.flatMap(t=>t.dependsOn))
+  const ends=tasks.filter(t=>!deps.has(t.id))
+  if (ends.length===1 && ends[0].dependsOn.length) return ends[0]
+}
+
+// A hold covers the unique final summary. It never claims an execution position.
+export function protectLead(db,run,task,schedule) {
+  db.run('DELETE FROM lead_holds WHERE run_id=?',run.run_id)
+  const status=db.get('SELECT status FROM tasks WHERE run_id=? AND task_id=?',run.run_id,task.id)
+  if (!['pending','ready'].includes(status.status)) return true
+  let rows,a
+  if (task.automatic) {
+    const {winner}=choose(db,run,task,{hold:true,schedule})
+    if (!winner) return false
+    a=winner.a
+    rows=winner.rows
+  } else {
+    try { a=checkBinding(db,'codex:'+task.account,{runId:run.run_id}) }
+    catch (error) { if (error.code==='STALE_ACCOUNT') return false; throw error }
+    const q=snapshotOf(a)
+    if (q && schedule) schedule(a,q)
+    rows=evaluate(db,run,task,a).rows
+    if (!rows) return false
+  }
+  for (const r of rows) db.run('INSERT INTO lead_holds VALUES(?,?,?,?,?,?)',
+    run.run_id,task.id,a.account_id,r.meter,r.resets,r.future)
+  return true
+}

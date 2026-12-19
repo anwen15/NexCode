@@ -31,8 +31,10 @@ if (!existsSync(license) || !existsSync(version) || readFileSync(version, 'utf8'
 }
 copyFileSync(process.execPath, join(runtime, 'node.exe'))
 writeFileSync(join(runtime, 'package.json'), '{"private":true,"type":"module"}\n')
-for (const name of ['agents', 'codex', 'workflow', 'runtime', 'demo', 'workspace', 'desktop', 'cli',
-  'store', 'runs', 'sessions', 'projects', 'host', 'ipc']) {
+// An incremental desktop build must also retire the previously bundled entry point.
+rmSync(join(runtime,'src','cli.js'), { force:true })
+for (const name of ['agents', 'codex', 'workflow', 'coordinator', 'mem', 'runtime', 'demo', 'workspace', 'desktop',
+  'store', 'runs', 'sessions', 'projects', 'host', 'ipc', 'cluster', 'accounts', 'quota', 'ledger', 'estimation', 'pool']) {
   copyFileSync(join(root, 'src', name + '.js'), join(runtime, 'src', name + '.js'))
 }
 copyFileSync(join(root, 'examples', 'review.json'), join(runtime, 'examples', 'review.json'))
@@ -43,7 +45,7 @@ const flags = [
   ...['WindowsBase', 'PresentationCore', 'PresentationFramework'].map(lib =>
     '/r:' + join(framework, 'WPF', lib + '.dll')),
   '/resource:' + join('desktop', 'Window.xaml') + ',NexCode.Window.xaml',
-  join('desktop', 'Window.cs'), join('desktop', 'Runtime.cs')
+  join('desktop', 'Window.cs'), join('desktop', 'Accounts.cs'), join('desktop','Budget.cs'), join('desktop', 'Runtime.cs')
 ]
 const csc = join(framework, 'csc.exe')
 command(csc, ['/target:winexe', '/out:' + exe, ...flags])
@@ -57,10 +59,11 @@ if (test) {
   } finally {
     process.env.USERPROFILE = process.env.HOME = temp
     const { client } = await import('../src/ipc.js')
-    const request = client()
-    const { ownerId } = await request({ action: 'hello' })
-    await request({ action: 'shutdown', ownerId })
-    await new Promise(resolve => setTimeout(resolve, 200))
+    const { stopTestHost } = await import('../support/isolated-host.js')
+    for (const live of [true,false]) {
+      if (!existsSync(join(temp,'.nexcode',live ? 'live' : 'demo','host.json'))) continue
+      await stopTestHost(client({live}))
+    }
     rmSync(temp, { recursive: true, force: true, maxRetries: 5 })
   }
 }

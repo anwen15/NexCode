@@ -18,12 +18,12 @@ export function parsePlan(plan) {
   }
   if (Object.keys(plan).some(key => key !== 'tasks')) throw new Error('计划含未支持的字段')
   for (const item of plan.tasks) {
-    if (!item || Object.keys(item).some(key => !['id','agent','account','prompt','dependsOn'].includes(key))) {
+    if (!item || Object.keys(item).some(key => !['id','agent','account','prompt','dependsOn','requires'].includes(key))) {
       throw new Error('任务含未支持的字段')
     }
   }
   const tasks = new Map()
-  for (const { id, agent = DEFAULT_AGENT, account, prompt, dependsOn = [] } of plan.tasks) {
+  for (const { id, agent = DEFAULT_AGENT, account, prompt, dependsOn = [], requires = [] } of plan.tasks) {
     checkName(id)
     checkName(agent)
     checkName(account)
@@ -32,7 +32,10 @@ export function parsePlan(plan) {
     if (!Array.isArray(dependsOn) || new Set(dependsOn).size !== dependsOn.length) {
       throw new Error(`${id} 的 dependsOn 应为无重复项的数组`)
     }
-    tasks.set(id, { id, agent, account, prompt, dependsOn: [...dependsOn] })
+    if (!Array.isArray(requires) || new Set(requires).size !== requires.length) throw new Error('任务能力须为无重复项的数组')
+    requires.forEach(checkName)
+    tasks.set(id, { id, agent, account, prompt, dependsOn: [...dependsOn],
+      ...(requires.length ? {requires:[...requires].sort()} : {}) })
   }
 
   const visiting = new Set()

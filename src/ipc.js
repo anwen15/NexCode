@@ -7,9 +7,9 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
-import { registerProject } from './projects.js'
+import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 1
+const apiVersion = 9
 const registry = live => join(homedir(), '.nexcode', live ? 'live' : 'demo')
 const pipe = (dir, id) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
 
@@ -94,7 +94,7 @@ function serve(live) {
     socket.setEncoding('utf8')
     socket.write(JSON.stringify({ hello:id, apiVersion, live }) + '\n')
     let data = ''
-    socket.on('data', part => {
+    socket.on('data', async part => {
       data += part
       if (data.length > 4 * 1024 * 1024) return socket.destroy()
       if (!data.includes('\n')) return
@@ -102,8 +102,11 @@ function serve(live) {
       try {
         const msg = JSON.parse(data)
         if (msg.apiVersion !== apiVersion || msg.live !== live || msg.token !== token) throw new Error('主机连接校验失败')
-        const project = registerProject(host.db, msg.root)
         const cmd = msg.command
+        if (['projects','preview','import','archive','restore','relocate'].includes(cmd.action)) {
+          return socket.end(JSON.stringify({ value:projectCommand(host.db,cmd) }) + '\n')
+        }
+        const project = registerProject(host.db, msg.root, cmd.projectId)
         let value
         if (cmd.action === 'hello') value = { ownerId:id, pid:process.pid, project, live, apiVersion }
         else if (cmd.action === 'shutdown') {
@@ -119,7 +122,7 @@ function serve(live) {
           if (cmd.message.instance !== id) throw new Error('Host 已重启，请核对目标后重新提交')
           const result = host.command(project, { ...cmd.message, action:'submit' })
           value = { ...result, state: host.state(project, result.id, cmd.plan) }
-        } else value = host.command(project, cmd)
+        } else value = await host.command(project, cmd)
         socket.end(JSON.stringify({ value }) + '\n')
       } catch (error) { socket.end(JSON.stringify({ error:error.message }) + '\n') }
     })
@@ -132,7 +135,7 @@ function serve(live) {
   // Keep executing after the last client disconnects. Idle hosts can be rediscovered on demand.
   const timer = setInterval(() => {
     host.checkAccountClients()
-    if (host.active.size || Date.now()-last < 60000 || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
+    if (host.active.size || host.refreshes.size || host.resets.size || Date.now()-last < 60000 || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
     clearInterval(timer)
     server.close(() => host.close())
   }, 5000)

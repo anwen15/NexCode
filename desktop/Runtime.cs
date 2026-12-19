@@ -10,10 +10,11 @@ namespace NexCode
     // JSON names match the DTOs emitted by src/desktop.js. No JavaScript runs in the window.
     public class State
     {
-        public string project, instance, busy;
+        public string project, projectId, instance, busy, poolVersion;
         public int revision, policyVersion;
-        public bool live;
+        public bool live, archived, workerInput;
         public string[] accounts;
+        public ManagedAccount[] managedAccounts;
         public Work[] plan;
         public Session[] sessions;
         public Session session;
@@ -21,22 +22,99 @@ namespace NexCode
 
     public class Session
     {
+        public ContextUsage context;
         public string id, title, status, kind, runId, goal, finalId, account, turnStatus;
-        public int eventSequence;
+        public int eventSequence, planVersion, controlSequence;
+        public bool waitingForQuota, autonomous;
         public Work[] tasks;
+        public Cluster cluster;
         public Message[] messages;
+    }
+
+    public class Cluster
+    {
+        public string projectId, runId;
+        public int activeCount, sequence;
+        public Role[] roles;
+    }
+
+    public class Role
+    {
+        public string roleId, taskId, kind, state, agentId, dispatchId, account;
+        public Attempt[] history;
+    }
+
+    public class Attempt
+    {
+        public string agentId, dispatchId, account, state, phase, stopReason, endedAt, sessionId;
+        public int? reportVersion, generation;
+    }
+
+    public class ContextUsage
+    {
+        public int generation;
+        public long? used, capacity, threshold, version;
+        public bool compacted;
+        public string state;
     }
 
     public class Work
     {
+        public ContextUsage context;
+        public TaskCost[] costs;
+        public bool automatic, coordinator;
+        public int round;
+        public string title, acceptance, deliverable;
+        public string[] evidence;
+        public string allocation;
         public string id, agent, account, prompt, status, dispatchId, output, error;
+        public string sessionId;
+        public bool canSteer;
+        public Message[] messages;
         public string[] dependsOn, blockedBy;
         public Source[] inputs;
     }
 
     public class Source { public string id, dispatchId; }
-    public class Message { public string role, text; }
-    public class Reply { public State state; public string accepted, error, fatal; }
+    public class Message { public string role, text, delivery; }
+    public class ManagedAccount
+    {
+        public QuotaSnapshot quota;
+        public string agent, account, accountId, state, health, occupancy, interruptedOperation;
+        public string[] sharedWith;
+        public int bindingVersion, poolWeight;
+        public bool identityVerified;
+    }
+    public class QuotaSnapshot
+    {
+        public string status;
+        public long checkedAt;
+        public long? observedAt, inventoryAt;
+        public bool blocked, unavailable, expired, partial;
+        public LimitBucket[] buckets;
+        public Inventory inventory;
+    }
+    public class LimitBucket { public string limitId, reason; public LimitWindow[] windows; }
+    public class LimitWindow
+    {
+        public double usedPercent;
+        public long windowDurationMins, resetsAt;
+        public Balance balance;
+        public string type;
+    }
+    public class Balance { public double used, available, pending, reserved; }
+    public class TaskCost
+    {
+        public string slot, source;
+        public int count, learnable;
+        public long minutes, resets;
+        public long? ended, started;
+        public double future, pending, buffer, floor;
+        public double? predicted, actual, delta, low, high;
+    }
+    public class Inventory { public string[] models; public ServiceInfo[] servers; }
+    public class ServiceInfo { public string name; public int tools; public bool connected; }
+    public class Reply { public State state; public string accepted, error, fatal, accountResult; public bool invalidated, accountFailed; }
 
     sealed class Runtime : IDisposable
     {
@@ -58,7 +136,7 @@ namespace NexCode
             };
             info.EnvironmentVariables.Remove("NODE_OPTIONS");
             info.EnvironmentVariables.Remove("NODE_PATH");
-            if (!live && testHome != null) info.EnvironmentVariables["USERPROFILE"] = info.EnvironmentVariables["HOME"] = testHome;
+            if (testHome != null) info.EnvironmentVariables["USERPROFILE"] = info.EnvironmentVariables["HOME"] = testHome;
             child.StartInfo = info;
             child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) {
                 if (closing || dispatcher.HasShutdownStarted) return;

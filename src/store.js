@@ -2,6 +2,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { clusterSchema } from './cluster.js'
+import { accountSchema } from './accounts.js'
+import { ledgerSchema } from './ledger.js'
+import { poolSchema } from './pool.js'
+import { memorySchema } from './mem.js'
+
+const schemaVersion = 10
+const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
 export const digest = input => createHash('sha256').update(input).digest('hex')
 
@@ -178,12 +186,12 @@ CREATE INDEX active_tasks ON tasks(status,run_id);
 function migrate(store) {
   const { db } = store
   const version = store.get('PRAGMA user_version').user_version
-  if (version > 4 || version < 0) throw new Error('不支持的数据库版本 ' + version)
+  if (version > schemaVersion || version < 0) throw new Error('不支持的数据库版本 ' + version)
   if (!version && store.get("SELECT 1 FROM sqlite_master WHERE type='table'")) throw new Error('拒绝覆盖未登记的数据库')
-  if (version && version < 4 && store.dir) store.backup('before-v' + version)
-  for (let n = version + 1; n <= 4; n++) {
+  if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
+  for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema][n - 1])
       if (n === 2) {
         for (const d of store.all('SELECT * FROM dispatches')) {
           const list = JSON.parse(d.inputs_json)
@@ -297,7 +305,7 @@ function checkCopy(file) {
   const copy = new DatabaseSync(file, { readOnly:true })
   try {
     const version = copy.prepare('PRAGMA user_version').get().user_version
-    if (version < 1 || version > 4 || copy.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok' ||
+    if (version < 1 || version > schemaVersion || copy.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok' ||
         copy.prepare('PRAGMA foreign_key_check').get()) throw new Error('副本版本或完整性异常')
     const positions = copy.prepare('SELECT run_id,max(sequence) sequence FROM events GROUP BY run_id ORDER BY run_id').all()
     const runs = copy.prepare('SELECT run_id,state FROM runs ORDER BY run_id').all()

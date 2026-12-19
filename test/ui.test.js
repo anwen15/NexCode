@@ -110,6 +110,8 @@ test('桌面管道支持启动、选择和追问，关闭输入后窗口桥接�
   }
   const { state } = await read()
   assert.equal(state.live, false)
+  child.stdin.write(JSON.stringify({action:'account',operation:'login',account:'work',instance:state.instance})+'\n')
+  assert.equal((await read()).accountFailed,true)
   assert.equal(state.session.tasks[2].inputs.length, 2)
   const send = message => child.stdin.write(JSON.stringify(message) + '\n')
   send({ action: 'submit', kind: 'chat', account: 'alpha', id: state.session.id, text: '用中文解释',
@@ -118,6 +120,12 @@ test('桌面管道支持启动、选择和追问，关闭输入后窗口桥接�
   assert.ok((await read()).state.busy)
   const finished = (await read()).state
   assert.match(finished.session.messages[1].text, /用中文解释/)
+  send({ action:'archive', requestId:'archive', expectedPolicyVersion:finished.policyVersion })
+  const archived = (await read()).state
+  assert.equal(archived.archived,true)
+  assert.equal(archived.session.cluster.runId,state.session.id)
+  send({ action:'restore', requestId:'restore', expectedPolicyVersion:archived.policyVersion })
+  assert.equal((await read()).state.archived,false)
   send({ action: 'select', id: 'missing' })
   assert.match((await read()).error, /不存在/)
   assert.equal((await read()).state.session.id, state.session.id)
@@ -132,6 +140,8 @@ test('真实模式启动不自动提交计划或访问账号', t => {
   assert.equal(result.status, 0)
   const { state } = JSON.parse(result.stdout)
   assert.equal(state.live, true)
+  assert.deepEqual(state.managedAccounts,[])
+  assert.deepEqual(state.accounts,[])
   assert.equal(state.busy, null)
   assert.deepEqual(state.sessions, [])
 })

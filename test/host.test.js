@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isolate } from '../support/isolated-host.js'
-import { Store } from '../src/store.js'
+import { Store, inspectBackup } from '../src/store.js'
 import { RuntimeHost } from '../src/host.js'
 import { client } from '../src/ipc.js'
 import { registerProject } from '../src/projects.js'
@@ -79,7 +79,12 @@ test('启动后失联冻结原账号，独立分支可继续；旧结果不能�
   const run = getRun(h.db,h.project,id)
   const orphan = h.db.write(() => claim(h.db,run,JSON.parse(run.plan_json).tasks[0]))
   h.db.write(() => prepare(h.db,orphan))
+  const role = () => h.issue({action:'inspectCluster',runId:id}).roles.find(r=>r.taskId==='a')
+  const original = role()
+  assert.equal(original.state,'starting')
   h.restart()
+  assert.equal(role().agentId,original.agentId)
+  assert.equal(role().state,'uncertain')
   const inspect = () => h.issue(read(id))
   assert.equal(inspect().tasks[0].status,'uncertain')
   assert.throws(()=>h.issue({ action:'account.acquire',account:'alpha' }),/占用/)
@@ -188,10 +193,17 @@ test('旧尝试迟到、重试改派与人工核对账号操作',async t=>{
   const inspect=()=>h.issue(read(id))
   await waitFor(()=>inspect().tasks[0].status==='failed')
   const failed=inspect().tasks[0]
+  const role=()=>h.issue({action:'inspectCluster',runId:id}).roles.find(r=>r.taskId==='a')
+  const original=role()
   const cmd={...control(inspect(),'retry'), taskId:'a', expectedStatus:'failed', dispatchId:failed.dispatchId, evidence:'confirmed safe'}
   h.issue(cmd)
   await waitFor(()=>inspect().tasks[0].status==='completed')
   assert.notEqual(inspect().tasks[0].dispatchId,failed.dispatchId)
+  assert.equal(role().roleId,original.roleId)
+  assert.equal(role().history.length,2)
+  assert.notEqual(role().history[0].agentId,role().history[1].agentId)
+  assert.equal(role().history[0].dispatchId,failed.dispatchId)
+  assert.equal(role().history[1].dispatchId,inspect().tasks[0].dispatchId)
   assert.throws(()=>settle(h.db,failed.dispatchId,'late'),/STALE_DISPATCH/)
   gate.resolve('b')
   await waitFor(()=>inspect().state==='completed')
@@ -224,7 +236,7 @@ test('轮次丢失回执后锁定账号，核对后不重放原输入',async t=>
   assert.throws(()=>h.issue({...next,requestId:'old',expectedEventSequence:1}),/新进展/)
 })
 
-test('真实进程中断后两个 CLI 同时核对，启动未知不能自动重发', async t => {
+test('真实进程中断后两个桌面桥接进程同时核对，启动未知不能自动重发', async t => {
   isolate(t)
   const fixture = `
     import { RuntimeHost } from './src/host.js'
@@ -242,15 +254,18 @@ test('真实进程中断后两个 CLI 同时核对，启动未知不能自动重
   `
   const {status,stdout,stderr} = spawnSync(process.execPath,['--input-type=module','-e',fixture],{encoding:'utf8'})
   assert.equal(status,37,stderr)
-  const cli = async () => {
-    const {stdout:output} = await promisify(execFile)(process.execPath,['src/cli.js','recover',stdout,'--demo'])
-    return JSON.parse(output)
+  const reconnect = async () => {
+    const child=promisify(execFile)(process.execPath,['src/desktop.js'])
+    child.child.stdin.end()
+    return JSON.parse((await child).stdout).state.session
   }
-  const [a,b] = await Promise.all([cli(),cli()])
+  const [a,b] = await Promise.all([reconnect(),reconnect()])
   assert.deepEqual(a,b)
-  assert.equal(a.state,'paused')
-  assert.equal(a.dispatches.length,1)
-  assert.equal(a.dispatches[0].status,'uncertain')
+  assert.equal(a.id,stdout)
+  assert.equal(a.status,'paused')
+  const attempts=a.cluster.roles.flatMap(r=>r.history)
+  assert.equal(attempts.length,1)
+  assert.equal(attempts[0].state,'uncertain')
   const events=await client()({action:'events',runId:stdout})
   assert.equal(events.filter(e=>e.type==='control.recoveryPause').length,1)
   assert.ok(!events.some(e=>e.type==='dispatch.running'))
@@ -272,9 +287,7 @@ test('客户端全部断开后主机继续调度，同一请求只产生一次�
   const replay=await reconnected(start())
   assert.equal(replay.id,id)
   const backup=await reconnected({action:'backup'})
-  const check=spawnSync(process.execPath,['src/cli.js','inspect-backup',backup.file],{encoding:'utf8'})
-  assert.equal(check.status,0,check.stderr)
-  assert.equal(JSON.parse(check.stdout).runs[0].run_id,id)
+  assert.equal(inspectBackup(backup.file).runs[0].run_id,id)
 })
 
 test('主机拒绝未知限制，同一提交键下任务内容变化必须冲突', async t=>{

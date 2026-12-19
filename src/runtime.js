@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { getAgent } from './agents.js'
+import { checkCapabilities, getAgent } from './agents.js'
 import { accountKey, parsePlan, runPlan } from './workflow.js'
 
 function runtimeError(code, message, details) {
@@ -30,6 +30,7 @@ async function preflight(plan, resolveAgent) {
       }
       adapters.set(agent, adapter)
     }
+    checkCapabilities(task, adapters.get(agent))
     accounts.set(accountKey(task), task)
   }
   for (const [key, { agent, account }] of accounts) {

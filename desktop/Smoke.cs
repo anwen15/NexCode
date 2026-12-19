@@ -19,7 +19,7 @@ class Smoke
         if (!ok) throw new Exception(detail);
     }
 
-    static void Wait(Func<bool> ready)
+    static void Wait(Func<bool> ready, int timeout = 8000)
     {
         var time = Stopwatch.StartNew();
         do {
@@ -28,7 +28,7 @@ class Smoke
             Dispatcher.PushFrame(frame);
             if (ready()) return;
             Thread.Sleep(20);
-        } while (time.ElapsedMilliseconds < 8000);
+        } while (time.ElapsedMilliseconds < timeout);
         throw new Exception("Timeout: " + client.Find<TextBlock>("Error").Text);
     }
 
@@ -49,14 +49,25 @@ class Smoke
         return null;
     }
 
-    static void Capture()
+    static bool Lit(DependencyObject panel, string task, string status)
     {
+        var worker = Node(panel, "agent-worker:" + task);
+        var context = Node(panel, "context-worker:" + task);
+        return worker != null && context != null &&
+            System.Windows.Automation.AutomationProperties.GetItemStatus(worker) == status &&
+            System.Windows.Automation.AutomationProperties.GetItemStatus(context) == status;
+    }
+
+    static void Capture(string name = "desktop-preview")
+    {
+        var settled = Stopwatch.StartNew();
+        Wait(() => settled.ElapsedMilliseconds > 280);
         var view = (FrameworkElement)client.Window.Content;
         var image = new RenderTargetBitmap((int)view.ActualWidth, (int)view.ActualHeight, 96, 96, PixelFormats.Pbgra32);
         image.Render(view);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
-        using (var file = File.Create("dist/desktop-preview.png")) encoder.Save(file);
+        using (var file = File.Create("dist/" + name + ".png")) encoder.Save(file);
     }
 
     [STAThread]
@@ -84,14 +95,66 @@ class Smoke
             Check(peer.state.instance == client.state.instance && peer.state.session.id == first.id, "shared host");
             peer.Window.Close();
             var panel = client.Find<StackPanel>("Panel");
-            Click(Node(panel, "context-2"));
-            Wait(() => Node(panel, "agent-2") != null);
-            Check(panel.Children.OfType<TextBox>().Any(t => t.Text.Contains("architecture、testing")), "context inputs");
+            Check(first.cluster.roles.Length == 4 && first.cluster.activeCount == 0, "static root, three stopped workers");
+            var testing = first.cluster.roles.Single(r => r.taskId == "testing").history.Single();
+            Check(testing.agentId == peer.state.session.cluster.roles.Single(r => r.taskId == "testing").history.Single().agentId,
+                "same instance across windows");
+            string target = client.Find<TextBlock>("Target").Text;
+            Click(Node(panel, "context-worker:lead"));
+            Wait(() => Node(panel, "agent-worker:lead") != null);
+            Check(!panel.Children.OfType<TextBox>().Any() && !client.Find<TextBlock>("PanelStatus").IsVisible,
+                "cluster shows only the topology");
+            Check(Lit(panel, "lead", ""), "selection alone never indicates activity");
             Capture();
-            Click(Node(panel, "agent-1"));
+            var roles = first.cluster.roles.Where(r => r.kind == "worker").ToArray();
+            roles[0].state = roles[1].state = "active";
+            Click(Node(panel, "context-worker:lead"));
+            Wait(() => Lit(panel, "architecture", "执行中") && Lit(panel, "testing", "执行中") && Lit(panel, "lead", ""));
+            roles[0].state = "uncertain";
+            roles[1].state = "stopped";
+            Click(Node(panel, "agent-worker:testing"));
+            Wait(() => Lit(panel, "architecture", "") && Lit(panel, "testing", ""));
+            roles[0].state = "stopped";
+            var thread = client.Find<StackPanel>("Thread");
+            var progress = Node(thread, "progress");
+            var review = Node(thread, "review");
+            Click(progress);
+            Wait(() => !review.IsVisible);
+            Click(progress);
+            Wait(() => review.IsVisible);
+            var width = client.Window.Width;
+            var height = client.Window.Height;
+            client.Window.Width = 1024;
+            client.Window.Height = 768;
+            Click(review);
+            Wait(() => Lit(panel, "architecture", "回顾中"));
+            Capture("desktop-review");
+            Wait(() => Lit(panel, "testing", "回顾中"));
+            client.Window.Width = client.Window.MinWidth;
+            client.Window.Height = client.Window.MinHeight;
+            Capture("desktop-compact");
+            Wait(() => Lit(panel, "lead", "回顾中"));
+            Click(review);
+            Wait(() => Lit(panel, "lead", ""));
+            Check(client.state.session == first && client.state.busy == null, "review is local only");
+            client.Window.Width = width;
+            client.Window.Height = height;
+            var input = client.Find<TextBox>("Input");
+            Click(Node(thread, "suggest-解释汇总依据"));
+            Check(input.Text == "解释汇总依据" && first.messages.Length == 0, "suggestion only drafts");
+            Click(Node(thread, "task-testing"));
+            Check(panel.Children.OfType<TextBox>().Any(t => t.Text.Contains("testing (beta)")), "task row opens report");
+            Click(client.Find<Button>("Cluster"));
+            Wait(() => Node(panel, "agent-worker:testing") != null);
+            Click(Node(panel, "agent-worker:testing"));
+            Check(client.Find<TextBlock>("Target").Text == target, "selection never retargets input");
+            Array.Reverse(first.cluster.roles, 1, 2);
+            Array.Reverse(first.tasks, 1, 2);
             Click(client.Find<Button>("Tasks"));
             Check(panel.Children.OfType<TextBox>().Any(t => t.Text.Contains("testing (beta)")), "report details");
-            var input = client.Find<TextBox>("Input");
+            Check(panel.Children.OfType<TextBox>().Any(t => t.Text.Contains(testing.agentId)), "instance history");
+            Array.Reverse(first.cluster.roles, 1, 2);
+            Array.Reverse(first.tasks, 1, 2);
             input.Text = "保留这份草稿";
             Click(client.Find<Button>("NewChat"));
             Check(input.Text == "", "isolated drafts");
@@ -100,9 +163,17 @@ class Smoke
             Click(client.Find<Button>("Send"));
             Wait(() => client.state.sessions.Length == 2 && client.state.busy == null);
             Check(client.state.session.account == "beta" && client.state.session.messages.Last().text.Contains("中文测试"), "chat");
-            Click((Button)client.Find<StackPanel>("History").Children[1]);
+            var history = client.Find<StackPanel>("History");
+            Wait(() => Node(history, "session-" + first.id) != null);
+            Click(Node(history, "session-" + first.id));
             Wait(() => client.state.session.id == first.id);
             Check(input.Text == "保留这份草稿", "restore draft");
+            Click(Node(history, "worker-testing"));
+            Check(input.Text == "" && input.IsReadOnly && !client.Find<Button>("Intervene").IsEnabled, "finished worker is read-only");
+            Click(client.Find<Button>("BackToWorkspace"));
+            Check(input.Text == "保留这份草稿", "worker view isolates parent draft");
+            Click(client.Find<Button>("Tasks"));
+            Check(panel.Children.OfType<TextBox>().Any(t => t.Text.Contains(testing.agentId)), "restore selected role");
             Click(client.Find<Button>("Send"));
             Wait(() => client.state.session.messages.Length == 2 && client.state.busy == null);
             Click(client.Find<Button>("NewRun"));
@@ -111,6 +182,21 @@ class Smoke
             Wait(() => client.state.sessions.Length == 3);
             var lastId = client.state.session.id;
             var owner = client.state.instance;
+            Wait(() => client.state.session.tasks[1].canSteer);
+            Click(Node(history, "worker-testing"));
+            var intervene = client.Find<Button>("Intervene");
+            Check(input.IsReadOnly && intervene.IsEnabled, "worker defaults to observation");
+            Click(intervene);
+            input.Text = "请补充并发边界测试";
+            Click(Node(history, "worker-architecture"));
+            Check(input.IsReadOnly && input.Text == "", "switching worker exits intervention");
+            Click(Node(history, "worker-testing"));
+            Check(input.Text == "请补充并发边界测试" && input.IsReadOnly, "worker draft restored safely");
+            Click(intervene);
+            Click(client.Find<Button>("Send"));
+            Wait(() => client.state.session.tasks[1].messages.Any(m => m.delivery == "steered"));
+            Check(client.state.session.tasks[0].messages.Length == 0 && client.state.session.messages.Length == 0, "only selected worker receives input");
+            Capture("desktop-worker");
             client.Window.Close();
             client = new Client(args[0], Environment.CurrentDirectory, false, null, args[1]);
             client.Window.ShowInTaskbar = false;
@@ -118,10 +204,124 @@ class Smoke
             client.Window.WindowStartupLocation = WindowStartupLocation.Manual;
             client.Window.Left = -6000;
             client.Window.Show();
-            Wait(() => client.state != null && client.state.busy == null);
+            Wait(() => client.state != null && client.state.busy == null, 35000);
             Check(client.state.instance == owner && client.state.session.id == lastId, "reconnect to original run");
             Check(client.state.session.tasks[2].inputs.Length == 2, "handoff");
-            Console.WriteLine("WPF smoke passed: shared host, tree, contexts, report, chat, drafts, follow-up, close and reconnect.");
+            Check(client.state.session.tasks[1].output.Contains("请补充并发边界测试"), "intervention retained on reconnect");
+            Click(client.Find<Button>("ManageAccounts"));
+            Check(client.Find<Button>("OpenCodex").IsVisible && !client.Find<Button>("LoginAccount").IsVisible, "offline accounts isolated");
+            Click(client.Find<Button>("CloseAccounts"));
+            Click(client.Find<Button>("NewRun"));
+            thread = client.Find<StackPanel>("Thread");
+            Wait(() => Node(thread,"autonomous") != null);
+            Click(Node(thread,"autonomous"));
+            client.Find<TextBox>("Input").Text = "核查实现与测试是否一致，列出依据";
+            Click(client.Find<Button>("Send"));
+            Wait(() => client.state.session != null && client.state.session.autonomous);
+            Wait(() => client.state.session.status == "completed",15000);
+            var run = client.state.session;
+            Check(run.planVersion == 3 && run.finalId == "coord-2" && run.tasks.Length == 6, "two batches and final decision");
+            Check(run.tasks.Last().evidence.Length == 3 && run.tasks.Single(t => t.id=="verify").inputs.Length == 2, "dynamic report handoff");
+            panel = client.Find<StackPanel>("Panel");
+            if (!panel.IsVisible) Click(client.Find<Button>("Cluster"));
+            Wait(() => Node(panel,"agent-worker:verify") != null);
+            Check(Node(panel,"agent-worker:coord-0")==null, "single coordinator root");
+            Check(run.tasks.Single(t=>t.id=="verify").context.version==1 &&
+                Node(panel,"context-worker:verify").ToolTip.ToString().Contains("快照 v1 已校验"),"private snapshot metadata");
+            Capture("desktop-dynamic");
+            Click(Node(thread,"task-verify"));
+            Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("快照 v1 已校验")));
+            Capture("desktop-memory");
+            Click(Node(thread,"task-coord-1"));
+            Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("交叉验证")));
+            client.Window.Close();
+            client = new Client(args[0], Environment.CurrentDirectory, true, null, args[1]);
+            client.Window.ShowInTaskbar = false;
+            client.Window.ShowActivated = false;
+            client.Window.WindowStartupLocation = WindowStartupLocation.Manual;
+            client.Window.Left = -6000;
+            client.Window.Show();
+            Wait(() => client.state != null);
+            Check(client.state.live && client.state.accounts.Length == 0 && client.state.sessions.Length == 0, "no automatic real submission");
+            Click(client.Find<Button>("ManageAccounts"));
+            client.Find<TextBox>("Alias").Text = "BAD NAME";
+            Click(client.Find<Button>("LoginAccount"));
+            Check(client.Find<TextBlock>("AccountNotice").Text.Contains("别名"), "account form validation");
+            client.Find<TextBox>("Alias").Clear();
+            Click(client.Find<Button>("CloseAccounts"));
+            // Fixture for presentation only. Never perform authentication or model calls.
+            client.state.accounts = new [] { "work", "personal" };
+            client.state.poolVersion = "smoke-version";
+            client.state.managedAccounts = client.state.accounts.Select(name => new ManagedAccount {
+                account = name, accountId = name, agent = "codex", state = "enabled", health = "signed-in",
+                identityVerified = true, occupancy = "idle", sharedWith = new string[0], bindingVersion = 1, poolWeight = name=="work" ? 2 : 1,
+                quota = new QuotaSnapshot {
+                    status = name == "work" ? "observed" : "unavailable", unavailable = name != "work",
+                    checkedAt = DateTimeOffset.Now.ToUnixTimeMilliseconds(),
+                    buckets = name != "work" ? new LimitBucket[0] : new [] {
+                        new LimitBucket { limitId = "codex", windows = new [] {
+                            new LimitWindow { type = "primary", usedPercent = 32, windowDurationMins = 300, resetsAt = DateTimeOffset.Now.AddHours(3).ToUnixTimeSeconds(),
+                                balance = new Balance { available=55, pending=4, reserved=9 } },
+                            new LimitWindow { type = "secondary", usedPercent = 53, windowDurationMins = 10080, resetsAt = DateTimeOffset.Now.AddDays(4).ToUnixTimeSeconds(),
+                                balance = new Balance { available=41, pending=1, reserved=5 } }
+                        }}
+                    },
+                    inventory = new Inventory { models = new [] { "example-model" }, servers = new ServiceInfo[0] }
+                }
+            }).ToArray();
+            Click(client.Find<Button>("ManageAccounts"));
+            Wait(() => Node(client.Find<StackPanel>("AccountList"), "disable-work") != null);
+            Check(Node(client.Find<StackPanel>("AccountList"), "refresh-work").IsEnabled, "account quota refresh");
+            Check(Node(client.Find<StackPanel>("AccountList"), "pool-work").IsEnabled, "project pool weight control");
+            var card = (StackPanel)((Border)client.Find<StackPanel>("AccountList").Children[0]).Child;
+            Check(card.Children.OfType<ProgressBar>().Select(b=>b.Value).SequenceEqual(new double[] {68,47}), "separate quota windows");
+            Capture("desktop-accounts");
+            Click(client.Find<Button>("CloseAccounts"));
+            Click(client.Find<Button>("NewRun"));
+            var choices = client.Find<StackPanel>("Thread").Children.OfType<Border>().Select(b => b.Child as StackPanel)
+                .Where(s => s != null).SelectMany(s => s.Children.OfType<ComboBox>()).ToArray();
+            Check(choices.Length == 3, "one account selector per task");
+            client.Find<TextBox>("Input").Text = "检查项目架构和测试覆盖，汇总需要优先处理的问题。";
+            Check(!client.Find<Button>("Send").IsEnabled, "unassigned tasks cannot start");
+            foreach (var select in choices) select.SelectedIndex = 0;
+            Check(choices.All(c=>c.Items.Count==3), "project pool available alongside fixed accounts");
+            choices[1].SelectedIndex=2;
+            Check(((string)choices[1].SelectedItem).Contains("自动分配"), "per-task auto selection");
+            var fields = ((StackPanel)choices[0].Parent).Children.OfType<WrapPanel>().Single()
+                .Children.OfType<StackPanel>().SelectMany(s=>s.Children.OfType<TextBox>()).ToArray();
+            Check(fields.Length==3, "two independent window budgets and one safety margin");
+            fields[0].Text="12";
+            fields[1].Text="4";
+            fields[2].Text="3";
+            Capture("desktop-budget");
+            client.state.poolVersion = "changed";
+            Click(client.Find<Button>("NewChat"));
+            Click(client.Find<Button>("NewRun"));
+            Check(!client.Find<Button>("Send").IsEnabled, "a changed pool requires reconfirmation");
+            var current = client.Find<StackPanel>("Thread").Children.OfType<Border>().Select(b => b.Child as StackPanel)
+                .Where(s => s != null).SelectMany(s => s.Children.OfType<ComboBox>()).ToArray();
+            current[1].SelectedIndex=2;
+            client.state.managedAccounts[0].quota.unavailable = true;
+            Click(client.Find<Button>("NewChat"));
+            Click(client.Find<Button>("NewRun"));
+            var budgetCard = client.Find<StackPanel>("Thread").Children.OfType<Border>().Select(b => b.Child as StackPanel)
+                .First(s => s != null && s.Children.OfType<ComboBox>().Any());
+            var draft = budgetCard.Children.OfType<WrapPanel>().Single().Children.OfType<StackPanel>()
+                .SelectMany(s=>s.Children.OfType<TextBox>()).Select(box=>box.Text);
+            Check(draft.SequenceEqual(new [] {"12","4","3"}), "quota refresh failure preserves user budget");
+            Check(client.Find<Button>("Send").IsEnabled, "confirmed account selection");
+            Click(Node(client.Find<StackPanel>("Thread"),"autonomous"));
+            var dynamicChoices = client.Find<StackPanel>("Thread").Children.OfType<Border>().Select(b => b.Child as StackPanel)
+                .Where(s => s != null).SelectMany(s => s.Children.OfType<ComboBox>()).ToArray();
+            Check(dynamicChoices.Length==2 && dynamicChoices[0].Items.Count==2 && dynamicChoices[1].Items.Count==3,
+                "coordinator fixed, workers may use pool");
+            Check(!client.Find<Button>("Send").IsEnabled,"explicit autonomous bindings required");
+            dynamicChoices[0].SelectedIndex=0;
+            dynamicChoices[1].SelectedIndex=2;
+            Check(client.Find<Button>("Send").IsEnabled,"autonomous bindings selected");
+            Click(client.Find<Button>("NewChat"));
+            Check(client.Find<ComboBox>("Accounts").Items.Count == 2, "account choices independent of example aliases");
+            Console.WriteLine("WPF smoke passed: shared host, tree, contexts, report, review, suggestions, chat, drafts, follow-up, worker steering, close and reconnect.");
             return 0;
         } catch (Exception error) {
             Console.Error.WriteLine(error);

@@ -43,12 +43,10 @@ test('未接入的 Agent 在账号操作和整份计划预检时均被拒绝', t
     { id: 'first', account: 'alpha', prompt: 'review' },
     { id: 'second', account: 'alpha', prompt: 'check', agent: 'claude' }
   ] }))
-  for (const args of [['status', 'alpha', '--agent', 'claude'], ['run', file]]) {
-    const result = spawnSync(process.execPath, ['src/cli.js', ...args], {
-      encoding: 'utf8', env: { ...process.env, HOME: dir, USERPROFILE: dir }
-    })
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /未接入 Agent "claude"/)
-    assert.equal(result.stdout, '')
-  }
+  assert.throws(()=>getAgent('claude'),/未接入 Agent "claude"/)
+  const result = spawnSync(process.execPath, ['src/desktop.js','--live','--plan',file], {
+    encoding: 'utf8', env: { ...process.env, HOME: dir, USERPROFILE: dir }
+  })
+  assert.equal(result.status,1)
+  assert.match(JSON.parse(result.stdout).fatal,/未接入 Agent "claude"/)
 })

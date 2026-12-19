@@ -3,17 +3,18 @@ import { parsePlan } from './workflow.js'
 import { registerProject } from './projects.js'
 import { RuntimeHost } from './host.js'
 
-export function submission(plan, message) {
+export function submission(plan, message, accounts) {
+  if (message.kind === 'run' && message.dynamic === true) return message
   const tasks = parsePlan(plan)
   const text = message.text?.trim()
   if (message.kind === 'run') {
     return { ...message, plan: { tasks: tasks.map(t => ({ ...t, prompt: `${t.prompt}\n\n本次协作目标：${text}` })) } }
   }
-  if (!message.id && !tasks.some(t => t.account === message.account)) throw new Error('账号不在当前计划内')
+  if (!message.id && !(accounts ?? tasks.map(t=>t.account)).includes(message.account)) throw new Error('请重新选择可用账号')
   return message
 }
 
-// In-process embedding for offline adapters and tests. Desktop and CLI connect to the shared host.
+// In-process embedding for offline adapters and tests. Desktop windows connect to the shared host.
 export function createWorkspace(plan, options = {}) {
   if (options.live && !options.host && !options.resolveAgent) throw new Error('真实执行需要连接共享主机')
   const host = options.host ?? new RuntimeHost(options)

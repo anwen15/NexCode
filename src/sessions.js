@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { checkName } from './workflow.js'
+import { pinAccount, checkBinding } from './accounts.js'
 import { getRun } from './runs.js'
+import { inspectCluster } from './cluster.js'
 import { digest } from './store.js'
 import { policy } from './projects.js'
+import { inspectBudget } from './ledger.js'
+import { hasAccess } from './pool.js'
+import { contextView } from './mem.js'
 
 export function turnEvent(db, session, turn, kind) {
   db.run(`INSERT INTO session_events SELECT ?,coalesce(max(sequence),0)+1,?,?
@@ -17,10 +22,14 @@ export function createTurn(db, project, { id, account, text, expectedEventSequen
   if (session && expectedEventSequence != null && eventSequence(db, session.session_id) !== expectedEventSequence) {
     throw new Error('会话有新进展，请核对后重新发送')
   }
-  if (!session) {
+  if (session) {
+    if (session.source_dispatch && !hasAccess(db,session.source_dispatch)) throw new Error('原账号池授权已撤销，不能继续追问')
+    checkBinding(db,'codex:'+account,{runId:session.source_run_id,sessionId:session.session_id})
+  } else {
     session = { session_id: randomUUID() }
     db.run(`INSERT INTO sessions(session_id,project_id,kind,agent,account,title,state,created_at)
       VALUES(?,?,'direct','codex',?,?,'idle',?)`, session.session_id, project, account, text.slice(0, 34), Date.now())
+    pinAccount(db,'codex:'+account,{sessionId:session.session_id})
   }
   const turnId = randomUUID()
   db.run("INSERT INTO turns(turn_id,session_id,state,input) VALUES(?,?,'queued',?)", turnId, session.session_id, text)
@@ -41,6 +50,7 @@ export function prepareTurn(db, turn) {
   const project = policy(db, turn.project_id)
   let report
   if (turn.source_run_id) {
+    if (!hasAccess(db,turn.source_dispatch)) throw new Error('原账号池授权已撤销，未发送')
     const row = db.get(`SELECT r.output,r.payload_digest FROM reports r JOIN dispatches d USING(dispatch_id)
       JOIN runs u USING(run_id) WHERE r.dispatch_id=? AND r.version=? AND d.account=? AND u.run_id=?
       AND u.project_id=? AND u.state='completed'`, turn.source_dispatch, turn.source_version,
@@ -67,15 +77,31 @@ export function finishTurn(db, turn, output, error) {
 
 export function inspect(db, project, id) {
   const run = getRun(db, project, id)
-  const tasks = JSON.parse(run.plan_json).tasks.map(task => {
+  const plan = JSON.parse(run.plan_json)
+  const tasks = plan.tasks.map(task => {
     const current = db.get('SELECT * FROM tasks WHERE run_id=? AND task_id=?', id, task.id)
     const data = { ...task, status: current.status, version: current.version }
+    delete data.grants
+    if (task.coordinator) {
+      const decision = plan.dynamic.decisions.find(item=>item.taskId===task.id)
+      if (decision) data.evidence = decision.evidence
+    }
     if (current.error) data.error = current.error
     if (current.status === 'blocked') data.blockedBy = db.all(`SELECT t.task_id FROM deps d JOIN tasks t
       ON t.run_id=d.run_id AND t.task_id=d.needs_id WHERE d.run_id=? AND d.task_id=? AND t.status!='completed'`, id, task.id).map(t => t.task_id)
     const d = db.get('SELECT * FROM dispatches WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1', id, task.id)
+    const decision=db.get(`SELECT details FROM pool_decisions WHERE run_id=? AND task_id=?
+      AND (dispatch_id IS NULL OR dispatch_id=?) ORDER BY dispatch_id IS NULL DESC LIMIT 1`,id,task.id,d?.dispatch_id??null)
+    if (decision && !['blocked','cancelled'].includes(current.status)) {
+      const {reason,details}=JSON.parse(decision.details)
+      const others=details.filter(c=>c.account!==d?.account).map(c=>c.account+' · '+
+        (c.reason ?? '最小窗口结余 '+c.margin.toFixed(1)+'，相对负载 '+c.load.toFixed(2)))
+      data.allocation=current.status==='ready' || !others.length ? reason : [reason,...others].join('\n')
+    }
+    if (task.automatic) data.account=d && current.status!=='ready' ? d.account : '自动分配'
     if (d) {
       data.dispatchId = d.dispatch_id
+      data.costs = inspectBudget(db,d.dispatch_id)
       data.phase = d.phase
       data.inputs = JSON.parse(d.inputs_json).map(i => ({ id: i.taskId, dispatchId: i.dispatchId, reportVersion: i.reportVersion }))
       const r = db.get('SELECT * FROM reports WHERE dispatch_id=?', d.dispatch_id)
@@ -97,17 +123,36 @@ export function inspect(db, project, id) {
 }
 
 export function snapshot(db, project, id, plan, live) {
-  const config = policy(db, project)
-  const sessions = db.all(`SELECT run_id id, substr(goal,1,34) title,'run' kind,state status,created_at FROM runs WHERE project_id=?
+  const config = policy(db, project, true)
+  const sessions = db.all(`WITH history AS (
+    SELECT run_id id, substr(goal,1,34) title,'run' kind,state status,created_at FROM runs WHERE project_id=?
     UNION ALL SELECT session_id id,title,'chat',state,created_at FROM sessions WHERE project_id=?
-    AND kind='direct' AND source_run_id IS NULL ORDER BY created_at DESC`, project, project)
+      AND kind='direct' AND source_run_id IS NULL
+  ), activity AS (
+    SELECT coalesce(s.source_run_id,s.session_id) id,max(t.started_at) last_turn
+    FROM sessions s JOIN turns t USING(session_id) WHERE s.project_id=? GROUP BY 1
+  )
+  SELECT history.*,coalesce(last_turn,created_at) lastActivity FROM history LEFT JOIN activity USING(id)
+  ORDER BY lastActivity DESC,id`, project,project,project)
   const entry = sessions.find(row => row.id === id)
   const session = entry ? { ...entry, messages: [] } : null
   let busy = null
   if (session) {
     if (session.kind === 'run') {
       const run = inspect(db, project, id)
-      Object.assign(session, { runId: id, runState: run.state, tasks: run.tasks, goal: run.goal, sequence: run.sequence })
+      session.cluster = inspectCluster(db, project, id)
+      for (const task of run.tasks) {
+        if (!task.dispatchId) continue
+        const worker = db.get("SELECT session_id FROM sessions WHERE project_id=? AND dispatch_id=? AND kind='worker'", project, task.dispatchId)
+        if (!worker) continue
+        task.sessionId = worker.session_id
+        task.context = contextView(db,worker.session_id)
+        task.messages = db.all("SELECT state delivery,input,output FROM turns WHERE session_id=? ORDER BY rowid", worker.session_id)
+          .map(row => ({ role:row.output ? 'assistant' : 'user', text:row.output || row.input, delivery:row.delivery }))
+      }
+      Object.assign(session, { runId: id, runState: run.state, tasks: run.tasks, goal: run.goal, sequence: run.sequence,
+        autonomous: !!run.tasks[0]?.coordinator,
+        planVersion:run.planVersion,controlSequence:run.controlSequence })
       if (['running', 'pausing','cancelling'].includes(run.state)) busy = id
     }
     const direct = db.get(`SELECT * FROM sessions WHERE project_id=? AND kind='direct' AND
@@ -115,6 +160,7 @@ export function snapshot(db, project, id, plan, live) {
     if (direct) {
       session.account = direct.account
       session.sessionId = direct.session_id
+      session.context = contextView(db,direct.session_id)
       session.eventSequence = eventSequence(db, direct.session_id)
       if (direct.source_run_id) session.finalId = session.tasks.find(t => t.dispatchId === direct.source_dispatch)?.id
       for (const t of db.all('SELECT * FROM turns WHERE session_id=? ORDER BY rowid', direct.session_id)) {
@@ -126,6 +172,6 @@ export function snapshot(db, project, id, plan, live) {
       if (direct.state !== 'idle') busy = id
     }
   }
-  return { instance: db.ownerId, revision: db.revision, project: config.name, projectId: project,
+  return { instance: db.ownerId, revision: db.revision, project: config.name, projectId: project, archived:config.state === 'archived',
     policyVersion: config.version, live, busy, accounts: [...new Set(plan.tasks.map(t => t.account))], plan: plan.tasks, sessions, session }
 }

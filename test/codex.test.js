@@ -1,7 +1,203 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
-import { accountEnv, runCodex } from '../src/codex.js'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { accountEnv, manageAccount, readIdentity, runCodex } from '../src/codex.js'
+import { isolate } from '../support/isolated-host.js'
+
+test('桌面授权在后台执行，取消时先等子进程关闭，输出与桌面消息隔离',async t=>{
+  isolate(t)
+  const child = new EventEmitter()
+  let killed=false
+  child.kill=()=>{killed=true}
+  t.mock.method(childProcess,'spawn',(file,args,options)=>{
+    assert.equal(file,'codex')
+    assert.equal(args.at(-1),'login')
+    assert.equal(options.stdio,'ignore')
+    assert.equal(options.windowsHide,true)
+    assert.equal(options.cwd,accountEnv('work').CODEX_HOME)
+    return child
+  })
+  const controller=new AbortController()
+  const pending=manageAccount('login','work',{signal:controller.signal})
+  let finished=false
+  const checked=assert.rejects(pending,/取消登录/).then(()=>{finished=true})
+  controller.abort()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(killed,true)
+  assert.equal(finished,false)
+  child.emit('close',null)
+  await checked
+})
+
+test('只通过账号专属 CLI 核对身份，忽略邮箱和显示名，不创建模型线程', async t => {
+  const requests = []
+  let response
+  t.mock.method(childProcess,'spawn',(file,args,options)=>{
+    assert.equal(file,'codex')
+    assert.deepEqual(args,['-c','cli_auth_credentials_store="keyring"','app-server','--listen','stdio://'])
+    assert.equal(options.cwd,accountEnv('beta').CODEX_HOME)
+    assert.equal(options.cwd,options.env.CODEX_HOME)
+    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+    child.stdin.on('data',data=>{
+      const msg=JSON.parse(data)
+      requests.push(msg.method)
+      if (msg.id) setImmediate(()=>child.stdout.write(JSON.stringify({id:msg.id,result:msg.id===1?{}:response})+'\n'))
+    })
+    child.stdin.on('end',()=>child.emit('close',0))
+    return child
+  })
+  response={account:{type:'chatgpt',email:'private@example.invalid',workspaceName:'Team'},userId:'user'}
+  assert.deepEqual(await readIdentity('beta'),{loggedIn:true,userId:'user'})
+  assert.deepEqual(requests,['initialize','initialized','account/read'])
+  delete response.userId
+  assert.equal((await readIdentity('beta')).userId,undefined)
+  response={account:null}
+  assert.deepEqual(await readIdentity('beta'),{loggedIn:false})
+  response={}
+  await assert.rejects(readIdentity('beta'),/核实账号/)
+})
+
+test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文，结束后不可再投', async t => {
+  const child = Object.assign(new EventEmitter(), { stdin:new PassThrough(), stdout:new PassThrough() })
+  const requests = [], notes = []
+  child.stdin.on('data', data => requests.push(JSON.parse(data)))
+  child.stdin.on('end', () => child.emit('close',0))
+  t.mock.method(childProcess,'spawn',(file,args,options) => {
+    assert.equal(file,'codex')
+    assert.deepEqual(args.slice(-3),['app-server','--listen','stdio://'])
+    assert.equal(options.env.CODEX_HOME,accountEnv('alpha').CODEX_HOME)
+    return child
+  })
+  let steer, changes=0
+  const result = runCodex({account:'alpha',prompt:'初始要求',dependsOn:[]},{},{
+    cwd:process.cwd(), onReady:fn => { steer=fn }, onMessage:msg => notes.push(msg), onLimitsChanged:()=>changes++
+  })
+  const send = value => child.stdout.write(JSON.stringify(value)+'\n')
+  send({id:1,result:{}})
+  assert.equal(requests.at(-1).params.sandbox,'read-only')
+  assert.equal(requests.at(-1).params.ephemeral,true)
+  send({id:2,result:{thread:{id:'thread'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send({id:3,result:{turn:{id:'turn'}}})
+  send({method:'account/rateLimits/updated',params:{rateLimits:{limitId:'codex'}}})
+  assert.equal(changes,1)
+  const failed = steer('第一次')
+  send({id:4,error:{code:-1,message:'private details'}})
+  await assert.rejects(failed,{rejected:true})
+  const accepted = steer('第二次')
+  assert.equal(requests.at(-1).method,'turn/steer')
+  assert.deepEqual(requests.at(-1).params,{threadId:'thread',expectedTurnId:'turn',input:[{type:'text',text:'第二次',text_elements:[]}]})
+  send({id:5,result:{turnId:'turn'}})
+  await accepted
+  const message = (turnId,phase,text) => send({method:'item/completed',params:{threadId:'thread',turnId,item:{type:'agentMessage',phase,text}}})
+  message('other','commentary','其他轮次')
+  message('turn','commentary','进度')
+  message('turn','final_answer','最终报告')
+  send({method:'turn/completed',params:{threadId:'thread',turn:{id:'turn',status:'completed'}}})
+  assert.equal(await result,'最终报告')
+  assert.deepEqual(notes,['进度'])
+  assert.throws(() => steer('迟到'),{rejected:true})
+})
+
+function memoryWorker(t) {
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const packets=[], notes=[], saved=[]
+  child.stdin.on('data',data=>packets.push(JSON.parse(data)))
+  child.stdin.on('end',()=>child.emit('close',0))
+  t.mock.method(childProcess,'spawn',()=>child)
+  const memory={
+    open(thread,turn){assert.deepEqual([thread,turn],['th','t'])},
+    usage(info){assert.equal(info.last.totalTokens,71000);return 'private-request'},
+    canRewrite(id){return id==='private-request'},
+    save(input){saved.push(input);return {version:1}},
+    compacted(){this.compressed=true},
+    missed(){this.failed=true}
+  }
+  const done=runCodex({account:'alpha',prompt:'review',dependsOn:[]},{},{cwd:process.cwd(),memory,onMessage:note=>notes.push(note)})
+  const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
+  const notify=(method,params={})=>send({method,params:{threadId:'th',turnId:'t',...params}})
+  const tool=(turnId='t',requestId='private-request')=>send({id:90,method:'item/tool/call',params:{
+    threadId:'th',turnId,tool:'nexcode_save_context',callId:'call',arguments:{requestId,goal:'私有目标'}}})
+  const final=()=>{
+    notify('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:'正式报告'}})
+    notify('turn/completed',{turn:{id:'t',status:'completed'}})
+    return done
+  }
+  assert.equal(packets[0].params.capabilities.experimentalApi,true)
+  send({id:1,result:{}})
+  assert.equal(packets.at(-1).params.dynamicTools[0].name,'nexcode_save_context')
+  send({id:2,result:{thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send({id:3,result:{turn:{id:'t'}}})
+  const update=()=>notify('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:71000}}})
+  return {notify,update,tool,final,send,packets,notes,saved,memory}
+}
+
+test('4B 等工具结束后向原轮次请求重写，私有快照不能替代报告或发送给其他轮次',async t=>{
+  const {notify,update,tool,final,send,packets,notes,saved}=memoryWorker(t)
+  notify('thread/tokenUsage/updated',{turnId:'old'})
+  notify('thread/tokenUsage/updated',{threadId:'foreign'})
+  const item={type:'commandExecution',id:'cmd'}
+  notify('item/started',{item})
+  update()
+  assert.equal(packets.at(-1).method,'turn/start')
+  notify('item/completed',{item})
+  assert.equal(packets.at(-1).method,'turn/steer')
+  assert.equal(packets.at(-1).params.expectedTurnId,'t')
+  assert.match(packets.at(-1).params.input[0].text,/private-request/)
+  tool()
+  assert.equal(packets.at(-1).result.success,false)
+  send({id:4,result:{turnId:'t'}})
+  tool('old')
+  assert.ok(packets.at(-1).error)
+  tool('t','wrong-request')
+  assert.equal(packets.at(-1).result.success,false)
+  tool()
+  assert.equal(packets.at(-1).result.success,true)
+  assert.equal(saved.length,1)
+  assert.doesNotMatch(JSON.stringify(packets.at(-1)),/私有目标/)
+  notify('item/completed',{item:{type:'agentMessage',phase:'commentary',text:'private-request 私有目标'}})
+  assert.deepEqual(notes,[])
+  assert.equal(await final(),'正式报告')
+})
+
+test('4B 底层已压缩时不再请求重写，保留正常交付',async t=>{
+  const {notify,update,tool,final,packets,memory,saved}=memoryWorker(t)
+  notify('item/completed',{item:{type:'contextCompaction',id:'cc'}})
+  notify('thread/compacted')
+  update()
+  tool()
+  assert.ok(memory.compressed)
+  assert.equal(packets.filter(p=>p.method==='turn/steer').length,0)
+  assert.equal(saved.length,0)
+  assert.equal(await final(),'正式报告')
+})
+
+test('4B 重写请求被拒绝时不重投、不伪造快照',async t=>{
+  const {update,send,tool,final,memory,saved}=memoryWorker(t)
+  update()
+  send({id:4,error:{message:'rejected'}})
+  await Promise.resolve()
+  assert.equal(memory.failed,true)
+  tool()
+  assert.equal(saved.length,0)
+  assert.equal(await final(),'正式报告')
+})
+
+test('Worker 线程初始化后授权撤销，禁止发送任务正文和上游报告', async t=>{
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const packets=[]
+  child.stdin.on('data',data=>packets.push(JSON.parse(data)))
+  child.stdin.on('end',()=>child.emit('close',0))
+  t.mock.method(childProcess,'spawn',()=>child)
+  const result=runCodex({account:'alpha',prompt:'private',dependsOn:['upstream']},{upstream:'confidential'},
+    {cwd:process.cwd(),onProfile:()=>false,onReady:()=>assert.fail('不应开启轮次')})
+  child.stdout.write(JSON.stringify({id:1,result:{}})+'\n')
+  child.stdout.write(JSON.stringify({id:2,result:{thread:{id:'t'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})+'\n')
+  await assert.rejects(result,{code:'POOL_REVOKED_BEFORE_TURN'})
+  assert.deepEqual(packets.map(p=>p.method),['initialize','initialized','thread/start'])
+  assert.doesNotMatch(JSON.stringify(packets),/private|confidential/)
+})
 
 test('Codex 调用固定账号和只读参数，提示及上游内容经 stdin 传递', async t => {
   const exec = childProcess.execFile

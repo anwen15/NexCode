@@ -6,8 +6,7 @@
   "type": "module",
   "engines": { "node": ">=22.13.0" },
   "scripts": {
-    "start": "node src/cli.js",
-    "demo": "node src/cli.js demo",
+    "start": "node desktop/build.js --run",
     "ui": "node desktop/build.js --run",
     "build:desktop": "node desktop/build.js",
     "test:desktop": "node desktop/build.js --test",
