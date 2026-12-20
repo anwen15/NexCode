@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { client } from './ipc.js'
+import { client, upgradeWaitMs } from './ipc.js'
 import { submission } from './workspace.js'
 import { parsePlan } from './workflow.js'
 import { digest } from './store.js'
@@ -44,7 +44,18 @@ async function main() {
   const plan = { tasks: parsePlan(raw) }
   for (const task of plan.tasks) getAgent(task.agent)
   const connect = client({ live: values.live })
-  const initial = await connect({ action:'state', plan })
+  let initial
+  while (!initial) {
+    try { initial = await connect({ action:'state', plan }) }
+    catch (error) {
+      if (error.code !== 'OLD_HOST') throw error
+      send({ waitingForHost:error.message })
+      // Only retry the initial read. Keep the bridge alive only while its window is open.
+      process.stdin.resume()
+      await delay(upgradeWaitMs, undefined, { ref:false })
+      process.stdin.pause()
+    }
+  }
   const request = cmd => connect({ ...cmd, projectId:initial.projectId })
   let selected = null, state, disconnected = false, closed = false
   async function refresh(force = false) {
@@ -116,6 +127,11 @@ async function main() {
         if (message.action === 'archive' || message.action === 'restore') {
           await request({ action:message.action, requestId:message.requestId,
             expectedPolicyVersion:message.expectedPolicyVersion })
+          await refresh(true)
+        } else if (message.action === 'memory.set') {
+          if (disconnected || message.instance!==state.instance || message.projectId!==state.projectId)
+            throw new Error('主机或项目已变化，请重新核对')
+          await request(message)
           await refresh(true)
         } else if (message.action === 'select') {
           const before = selected

@@ -15,6 +15,7 @@ namespace NexCode
         public bool live, archived, workerInput;
         public string[] accounts;
         public ManagedAccount[] managedAccounts;
+        public ProjectRule[] projectRules;
         public Work[] plan;
         public Session[] sessions;
         public Session session;
@@ -50,10 +51,18 @@ namespace NexCode
         public int? reportVersion, generation;
     }
 
+    public class ProjectRule
+    {
+        public string topic, body;
+        public int version, policyVersion;
+    }
+
     public class ContextUsage
     {
         public int generation;
         public long? used, capacity, threshold, version;
+        public int? restoredVersion;
+        public string recovery;
         public bool compacted;
         public string state;
     }
@@ -114,7 +123,7 @@ namespace NexCode
     }
     public class Inventory { public string[] models; public ServiceInfo[] servers; }
     public class ServiceInfo { public string name; public int tools; public bool connected; }
-    public class Reply { public State state; public string accepted, error, fatal, accountResult; public bool invalidated, accountFailed; }
+    public class Reply { public State state; public string accepted, error, fatal, accountResult, waitingForHost; public bool invalidated, accountFailed; }
 
     sealed class Runtime : IDisposable
     {

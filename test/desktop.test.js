@@ -1,7 +1,53 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import { client } from '../src/ipc.js'
 import { isolate } from '../support/isolated-host.js'
+
+test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不发送请求，关闭窗口即退出等待', {timeout:10000}, async t => {
+  const dir = join(isolate(t), '.nexcode', 'demo')
+  mkdirSync(dir, {recursive:true})
+  const id = randomUUID()
+  const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\nexcode-' + id : join(dir, 'host.sock')
+  const descriptor = join(dir, 'host.json')
+  const hello = {hello:id, live:false, apiVersion:2}
+  let received = false
+  const server = createServer(socket => {
+    socket.on('error', () => socket.destroy())
+    socket.on('data', () => { received = true })
+    socket.write(JSON.stringify(hello) + '\n')
+  })
+  server.listen(endpoint)
+  await once(server,'listening')
+  writeFileSync(descriptor, JSON.stringify({id, token:randomUUID()}))
+  try {
+    const read = () => client()({action:'state'})
+    hello.live = true
+    await assert.rejects(read, /身份或运行模式/)
+    hello.live = false
+    hello.hello = randomUUID()
+    await assert.rejects(read, /身份或运行模式/)
+    hello.hello = id
+    hello.apiVersion = 999
+    await assert.rejects(read, /新版 NexCode/)
+    hello.apiVersion = 2
+    const child = spawn(process.execPath, ['src/desktop.js'], {windowsHide:true, timeout:5000})
+    const exit = once(child, 'exit')
+    const [line] = await once(child.stdout, 'data')
+    assert.match(JSON.parse(line).waitingForHost, /协议 v2，/)
+    child.stdin.end()
+    assert.deepEqual(await exit, [0,null])
+    assert.equal(received,false)
+  } finally {
+    unlinkSync(descriptor)
+    server.close()
+  }
+})
 
 test('客户端演示通过桌面管道收到完整 JSON，汇总包含两份审查报告', t => {
   isolate(t)

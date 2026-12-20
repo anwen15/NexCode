@@ -6,6 +6,7 @@ import { resolveDemoAgent } from './demo.js'
 import { accountKey, parsePlan } from './workflow.js'
 import { coordinationPlan } from './coordinator.js'
 import { memoryChannel } from './mem.js'
+import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
 import { accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts,
   checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
 import { baselines, configure, policy } from './projects.js'
@@ -64,6 +65,7 @@ export class RuntimeHost {
 
   state(project, id, plan) {
     const view = snapshot(this.db, project, id, plan, this.live)
+    view.projectRules = projectRules(this.db,project)
     if (this.live) {
       this.checkAccountClients()
       view.managedAccounts = listAccounts(this.db)
@@ -106,17 +108,18 @@ export class RuntimeHost {
     const { id, taskId, dispatchId, sessionId, text, requestId, expectedPolicyVersion, instance } = command
     const db = this.db
     let send
-    const result = db.receipt(project, 'steer', requestId, [id, taskId, dispatchId, sessionId, text, expectedPolicyVersion], () => {
+    const result = db.receipt(project, 'steer', requestId, [id, taskId, dispatchId, sessionId, text, expectedPolicyVersion,command.generation], () => {
       if (instance !== db.ownerId || expectedPolicyVersion !== config.version) throw new Error('项目或主机已变化，请重新选择 Worker')
       send = this.workers.get(dispatchId)
-      const target = db.get(`SELECT d.agent,d.account FROM sessions s JOIN dispatches d USING(dispatch_id,run_id)
+      const target = db.get(`SELECT d.agent,d.account,s.generation FROM sessions s JOIN dispatches d USING(dispatch_id,run_id)
         JOIN runs r ON r.run_id=s.run_id AND r.project_id=s.project_id WHERE s.project_id=? AND s.run_id=? AND s.session_id=?
         AND s.kind='worker' AND d.task_id=? AND d.dispatch_id=? AND d.phase='running'
         AND d.released_at IS NULL AND r.state='running' AND d.owner_id=?`, project,id,sessionId,taskId,dispatchId,instance)
-      if (!send || !target) {
+      if (!send || !target || target.generation!==(command.generation??1)) {
         throw new Error('Worker 已结束或派发已变化，未插入消息')
       }
       checkBinding(db,accountKey(target),{runId:id})
+      verifyRules(db,project,dispatchId)
       if (!hasAccess(db,dispatchId)) throw new Error('项目账号池授权已撤销')
       if (db.get("SELECT 1 FROM turns WHERE session_id=? AND state IN ('steering','steer_unknown')",sessionId)) {
         throw new Error('上一条介入消息尚未确认')
@@ -203,6 +206,7 @@ export class RuntimeHost {
     }
     policy(db, project, ['policy','state','runs','inspectCluster','inspect','events','receipt','recover','history'].includes(action))
     switch (action) {
+      case 'memory.set': return changeRule(db,project,message)
       case 'pool.set': {
         if (!this.live) throw new Error('请在 Codex 模式管理项目账号池')
         const result=changeMember(db,project,message)
@@ -528,6 +532,12 @@ export class RuntimeHost {
     return checkBinding(this.db,key,target)
   }
 
+  async beforeResume(adapter,binding,target) {
+    if (this.closed) throw new Error('主机已经关闭')
+    const account=await this.verifyAccount(adapter,binding,target)
+    if (this.closed || (account && snapshotOf(account)?.blocked)) throw new Error('恢复前账号不可用或额度已受限')
+  }
+
   async execute(id, runId) {
     const db = this.db
     let running, account
@@ -550,7 +560,10 @@ export class RuntimeHost {
           q?.blocked ? null : quote(db,run,task,a,q,id)
         if (!lines) return deferForQuota(db,id)
         const prepared=prepare(db,id)
-        if (prepared) startBudget(db,id,lines)
+        if (prepared) {
+          prepared.task=attachRules(db,run.project_id,id,prepared.task)
+          startBudget(db,id,lines)
+        }
         return prepared
       })
       if (!call) return
@@ -559,6 +572,8 @@ export class RuntimeHost {
       running = adapter.execute(task, inputs, {
         cwd, demoInteractive:this.demoRuns.has(runId),
         memory:memoryChannel(db,{dispatchId:id}),
+        beforeResume:()=>this.beforeResume(adapter,binding,{runId}),
+        onRotating:()=>this.workers.delete(id),
         onProfile: (model,effort) => {
           if (this.closed || !this.active.has(id) || !hasAccess(db,id)) return false
           db.write(()=>matchProfile(db,id,model,effort))
@@ -645,16 +660,22 @@ export class RuntimeHost {
       const target = {runId:t.source_run_id,sessionId:t.session_id}
       account = await this.verifyAccount(adapter,{agent:'codex',account:t.account},target)
       if (this.closed) return
-      const { task, cwd, report } = prepareTurn(db,t)
+      const prepared = prepareTurn(db,t)
+      const { cwd, report } = prepared
       db.write(() => {
         const a = checkBinding(db,'codex:'+t.account,target)
         if (snapshotOf(a)?.blocked) throw new Error('账号额度受限，本轮未发送。请在账号管理中刷新额度后重试。')
+        prepared.task=attachRules(db,t.project_id,t.turn_id,prepared.task)
         db.run("UPDATE turns SET state='running' WHERE turn_id=?", t.turn_id)
         db.run(`UPDATE sessions SET generation=generation+1, external_ref=NULL
-          WHERE session_id=? AND external_ref IS NOT NULL`,t.session_id)
+          WHERE session_id=? AND (external_ref IS NOT NULL OR EXISTS (
+            SELECT 1 FROM mem_rotations r WHERE r.session_id=sessions.session_id AND r.generation=sessions.generation))`,t.session_id)
         turnEvent(db,t.session_id,t.turn_id,'turn.running')
       })
-      try { output = await adapter.execute(task, {}, { cwd, memory:memoryChannel(db,{turnId:t.turn_id}) }) }
+      try {
+        output = await adapter.execute(prepared.task, {}, { cwd, memory:memoryChannel(db,{turnId:t.turn_id}),
+          beforeResume:()=>this.beforeResume(adapter,{agent:'codex',account:t.account},target) })
+      }
       finally { if (account) this.refreshAfterEvent(account) }
       if (typeof output !== 'string' || !output.trim()) throw new Error('执行器未返回内容')
       if (!this.live) output = `离线演示收到「${t.input}」。${report || '启用 Codex 模式后可获得真实回复。'}`

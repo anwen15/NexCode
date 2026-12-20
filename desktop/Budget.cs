@@ -16,7 +16,7 @@ namespace NexCode
             if (account == null) return;
             if (account.account == AutoAccount)
                 editor.Children.Add(Text("候选账号：" + String.Join("、",state.managedAccounts.Where(a=>a.poolWeight>0).Select(a=>a.account)) +
-                    "。样本不足时请填写各窗口上界。   ",12,Violet));
+                    "。样本不足时请填写各窗口上界。   ",12,Accent));
             var q = account.quota;
             var bucket = q == null ? null : q.buckets.FirstOrDefault(b => b.limitId == "codex");
             if (bucket == null || bucket.windows.Length == 0) {

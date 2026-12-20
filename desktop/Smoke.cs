@@ -58,6 +58,17 @@ class Smoke
             System.Windows.Automation.AutomationProperties.GetItemStatus(context) == status;
     }
 
+    static void CheckColumns(StackPanel panel)
+    {
+        foreach (string task in new[] { "architecture", "testing", "lead" }) {
+            var context = Node(panel, "context-worker:" + task);
+            var worker = Node(panel, "agent-worker:" + task);
+            var a = context.TranslatePoint(new Point(context.ActualWidth / 2, context.ActualHeight), panel);
+            var b = worker.TranslatePoint(new Point(worker.ActualWidth / 2, 0), panel);
+            Check(Math.Abs(a.X - b.X) <= 1 && a.Y < b.Y, "context directly above " + task);
+        }
+    }
+
     static void Capture(string name = "desktop-preview")
     {
         var settled = Stopwatch.StartNew();
@@ -85,6 +96,17 @@ class Smoke
             var first = client.state.session;
             Check(client.Window.Title.StartsWith("NexCode") && client.state.project == "NexCode", "desktop identity");
             Check(first.tasks.Length == 3 && first.status == "completed", "demo");
+            bool editorOpened=false;
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(()=>{
+                var editor=client.Window.OwnedWindows.OfType<Window>().FirstOrDefault(w=>w.Title.StartsWith("项目记忆"));
+                if (editor==null) return;
+                var form=editor.Content as StackPanel;
+                editorOpened=form!=null && form.Children.OfType<TextBox>().Count()==2 &&
+                    form.Children.OfType<ComboBox>().Single().SelectedIndex==0;
+                editor.Close();
+            }));
+            Click(client.Find<Button>("ProjectMemory"));
+            Check(editorOpened && client.state.projectRules.Length==0,"memory editor does not share drafts");
             var peer = new Client(args[0], Environment.CurrentDirectory, false, null, args[1]);
             peer.Window.ShowInTaskbar = false;
             peer.Window.ShowActivated = false;
@@ -106,10 +128,49 @@ class Smoke
                 "cluster shows only the topology");
             Check(Lit(panel, "lead", ""), "selection alone never indicates activity");
             Capture();
+            CheckColumns(panel);
             var roles = first.cluster.roles.Where(r => r.kind == "worker").ToArray();
+            var expert = client.Find<Button>("Expert");
+            var panes = client.Find<StackPanel>("Panes");
+            var composer = client.Find<TextBox>("Input");
+            composer.Text = "主会话草稿";
+            Click(expert);
+            Wait(() => panes.Children.Count == 1 && Node(panes, "pane-root") != null);
+            Check(Grid.GetRow(client.Find<Border>("PanelFrame")) == 1, "expert cluster above conversations");
+            Capture("desktop-expert-start");
+            CheckColumns(panel);
             roles[0].state = roles[1].state = "active";
-            Click(Node(panel, "context-worker:lead"));
+            Click(Node(panel, "agent-worker:architecture"));
             Wait(() => Lit(panel, "architecture", "执行中") && Lit(panel, "testing", "执行中") && Lit(panel, "lead", ""));
+            Click(Node(panel, "context-worker:testing"));
+            Click(Node(panel, "agent-worker:testing"));
+            Wait(() => panes.Children.Count == 3 && Node(panes.Children[2], "pane-testing") != null);
+            Check(composer.IsReadOnly && composer.Text == "", "new pane selects a read-only worker once");
+            var paneTarget = client.Find<TextBlock>("Target").Text;
+            client.MovePane(2, 0);
+            Wait(() => Node(panes.Children[0], "pane-testing") != null);
+            Check(client.Find<TextBlock>("Target").Text == paneTarget, "moving panes keeps target");
+            Click(client.Find<Button>("Motion"));
+            Check(Lit(panel, "testing", "执行中"), "pausing animation preserves live state");
+            Click(client.Find<Button>("Motion"));
+            client.Window.Width = client.Window.MinWidth;
+            client.Window.Height = client.Window.MinHeight;
+            Wait(() => client.Find<ScrollViewer>("ExpertScroll").ScrollableWidth > 0);
+            Capture("desktop-expert-compact");
+            CheckColumns(panel);
+            client.Window.Width = 1440;
+            client.Window.Height = 900;
+            Click(Node(panes, "close-pane-root"));
+            Click(Node(panes, "close-pane-architecture"));
+            Click(Node(panes, "close-pane-testing"));
+            Check(panes.Children.Count == 0 && !composer.IsVisible && !client.Find<Button>("Send").IsEnabled,
+                "closing last pane disables composer");
+            Click(client.Find<Button>("Reopen"));
+            Check(composer.Text == "主会话草稿" && panes.Children.Count == 1, "reopen coordinator draft");
+            Click(expert);
+            Wait(() => client.Find<ScrollViewer>("ChatScroll").IsVisible && panes.Children.Count == 0);
+            Check(client.state.session == first && first.messages.Length == 0, "layout never dispatches work");
+            composer.Clear();
             roles[0].state = "uncertain";
             roles[1].state = "stopped";
             Click(Node(panel, "agent-worker:testing"));
@@ -183,19 +244,38 @@ class Smoke
             var lastId = client.state.session.id;
             var owner = client.state.instance;
             Wait(() => client.state.session.tasks[1].canSteer);
+            Click(expert);
             Click(Node(history, "worker-testing"));
             var intervene = client.Find<Button>("Intervene");
             Check(input.IsReadOnly && intervene.IsEnabled, "worker defaults to observation");
             Click(intervene);
             input.Text = "请补充并发边界测试";
+            client.MovePane(1, 0);
+            Check(!input.IsReadOnly && input.Text == "请补充并发边界测试", "move preserves active intervention");
+            client.MovePane(0, 1);
+            Click(Node(panes, "close-pane-testing"));
+            Check(input.Text == "" && !intervene.IsVisible, "close worker returns to main");
+            Click(Node(panel, "context-worker:testing"));
+            Check(input.Text == "请补充并发边界测试" && input.IsReadOnly, "closed draft restored without intervention");
             Click(Node(history, "worker-architecture"));
             Check(input.IsReadOnly && input.Text == "", "switching worker exits intervention");
             Click(Node(history, "worker-testing"));
             Check(input.Text == "请补充并发边界测试" && input.IsReadOnly, "worker draft restored safely");
+            Capture("desktop-expert");
+            client.Window.Height = client.Window.MinHeight;
+            var mainScroll = client.Find<ScrollViewer>("ChatScroll");
+            Wait(() => mainScroll.ScrollableHeight > 0 && mainScroll.VerticalOffset == 0);
             Click(intervene);
             Click(client.Find<Button>("Send"));
             Wait(() => client.state.session.tasks[1].messages.Any(m => m.delivery == "steered"));
+            Wait(() => {
+                var workerScroll = ((DockPanel)((Border)panes.Children[1]).Child).Children.OfType<ScrollViewer>().Single();
+                return workerScroll.ScrollableHeight > 0 && workerScroll.ScrollableHeight - workerScroll.VerticalOffset < 8;
+            });
+            Check(mainScroll.VerticalOffset == 0, "worker send should not scroll coordinator");
+            client.Window.Height = 900;
             Check(client.state.session.tasks[0].messages.Length == 0 && client.state.session.messages.Length == 0, "only selected worker receives input");
+            Click(expert);
             Capture("desktop-worker");
             client.Window.Close();
             client = new Client(args[0], Environment.CurrentDirectory, false, null, args[1]);
@@ -226,11 +306,11 @@ class Smoke
             if (!panel.IsVisible) Click(client.Find<Button>("Cluster"));
             Wait(() => Node(panel,"agent-worker:verify") != null);
             Check(Node(panel,"agent-worker:coord-0")==null, "single coordinator root");
-            Check(run.tasks.Single(t=>t.id=="verify").context.version==1 &&
-                Node(panel,"context-worker:verify").ToolTip.ToString().Contains("快照 v1 已校验"),"private snapshot metadata");
+            Check(run.tasks.Single(t=>t.id=="verify").context.generation==2 &&
+                Node(panel,"context-worker:verify").ToolTip.ToString().Contains("从快照 v1 恢复"),"restored context metadata");
             Capture("desktop-dynamic");
             Click(Node(thread,"task-verify"));
-            Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("快照 v1 已校验")));
+            Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("从快照 v1 恢复")));
             Capture("desktop-memory");
             Click(Node(thread,"task-coord-1"));
             Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("交叉验证")));
@@ -321,7 +401,7 @@ class Smoke
             Check(client.Find<Button>("Send").IsEnabled,"autonomous bindings selected");
             Click(client.Find<Button>("NewChat"));
             Check(client.Find<ComboBox>("Accounts").Items.Count == 2, "account choices independent of example aliases");
-            Console.WriteLine("WPF smoke passed: shared host, tree, contexts, report, review, suggestions, chat, drafts, follow-up, worker steering, close and reconnect.");
+            Console.WriteLine("WPF smoke passed: shared host, tree, expert panes, contexts, report, review, suggestions, chat, drafts, follow-up, worker steering, close and reconnect.");
             return 0;
         } catch (Exception error) {
             Console.Error.WriteLine(error);

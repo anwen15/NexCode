@@ -27,6 +27,13 @@ export function resolveDemoAgent(name) {
           const requestId=memory?.usage({modelContextWindow:100000,last:{totalTokens:task.id==='verify'?72000:24000}})
           if (requestId) memory.save({requestId,goal:task.title,completed:['已核对模拟报告'],
             evidence:task.dependsOn,decisions:[],pending:['核对异常路径'],inFlight:[],nextAction:'核对后交付模拟结论'})
+          if (requestId) {
+            const next=memory.rotate(task.prompt)
+            const claim=next.claim(task.prompt)
+            next.open('demo-resumed-'+task.id,'demo-turn-2')
+            next.confirm(task.prompt,claim.confirm)
+            next.usage({modelContextWindow:100000,last:{totalTokens:9000}})
+          }
           return new Promise(resolve=>setTimeout(()=>resolve(output),800))
         })
       }

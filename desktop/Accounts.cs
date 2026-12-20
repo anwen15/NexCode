@@ -110,7 +110,7 @@ namespace NexCode
                 string health = a.health == "signed-out" ? "已退出" : a.health == "changed" ? "身份已变化" :
                     a.health != "signed-in" ? "登录状态待核实" : a.identityVerified ? "已核实身份" : "已登录，身份未核实";
                 row.Children.Add(Text("Codex   ·   " + health + "   ·   绑定版本 " + a.bindingVersion, 13, Muted));
-                if (a.sharedWith.Length > 0) row.Children.Add(Text("共享执行位置   " + String.Join("、", a.sharedWith), 13, Violet));
+                if (a.sharedWith.Length > 0) row.Children.Add(Text("共享执行位置   " + String.Join("、", a.sharedWith), 13, Accent));
                 if (enabled && a.health == "signed-in") DrawQuota(row, a.quota);
                 if (a.poolWeight > 0 || (enabled && a.identityVerified)) PoolControls(row, a, ready);
                 var actions = new WrapPanel { Margin = new Thickness(0, 9, 0, 0) };
@@ -143,7 +143,7 @@ namespace NexCode
                     add("logout","退出登录",idle);
                 }
                 row.Children.Add(actions);
-                var card = Card(row,"#FAFAFE",Line,15,12);
+                var card = Card(row,"#F5F8F7",Line,15,12);
                 card.Margin = new Thickness(0,0,0,10);
                 list.Children.Add(card);
             }
@@ -184,14 +184,14 @@ namespace NexCode
                     double left = 100 - w.usedPercent;
                     var line = new DockPanel { Margin = new Thickness(0,4,0,3) };
                     var percentage = Text((old ? "上次剩余 " : "剩余 ") + left.ToString("0.#") + "%", 13,
-                        old ? Muted : left <= 10 ? warning : Violet, true);
+                        old ? Muted : left <= 10 ? warning : Accent, true);
                     DockPanel.SetDock(percentage, Dock.Right);
                     line.Children.Add(percentage);
                     line.Children.Add(Text(bucket.limitId + "  ·  " + Duration(w.windowDurationMins) + "  ·  " +
                         reset.ToString("MM-dd HH:mm") + " 重置", 13, Muted));
                     row.Children.Add(line);
                     row.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = left, Height = 5,
-                        Background = Color("#E7E8F3"), Foreground = Color(old ? "#A4A9BF" : left <= 10 ? "#DA9139" : "#7366DC"),
+                        Background = Color("#DFEBE8"), Foreground = Color(old ? "#6F9087" : left <= 10 ? "#DA9139" : "#007B67"),
                         BorderThickness = new Thickness(0) });
                     var b = w.balance;
                     if (!old && b != null) row.Children.Add(Text(String.Format(

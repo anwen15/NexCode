@@ -3,6 +3,7 @@ import { digest } from './store.js'
 import { accountKey } from './workflow.js'
 import { checkBinding, pinAccount } from './accounts.js'
 import { decide } from './coordinator.js'
+import { verifyRules, pendingRecovery } from './memory-store.js'
 import { baselines, policy } from './projects.js'
 import { createRoles, bindInstance, transition } from './cluster.js'
 import { endBudget, reserve } from './ledger.js'
@@ -170,6 +171,7 @@ export function prepare(db, id) {
     if (!expected.some(row => row.taskId === input.needs_id && row.dispatchId === input.source_dispatch_id &&
       row.reportVersion === input.report_version)) throw new Error('报告来源不一致')
     if (digest(input.output) !== input.payload_digest) throw new Error('报告摘要不一致')
+    verifyRules(db,d.project_id,input.source_dispatch_id)
     inputs.set(input.needs_id, input.output)
   }
   if (!pinned || pinned.root !== config.root || inputs.size !== expected.length ||
@@ -231,6 +233,15 @@ export function settle(db, id, output, error) {
     if (d.owner_id !== db.ownerId) throw new Error('STALE_DISPATCH')
     if (d.released_at || !['claimed', 'starting', 'running'].includes(d.phase)) throw new Error('STALE_DISPATCH')
     const cancel = run.state === 'cancelling'
+    const session=db.get('SELECT session_id FROM sessions WHERE dispatch_id=?',id)
+    if (!error && session && pendingRecovery(db,session.session_id)) error='上下文恢复未确认，拒绝交付'
+    if (!error && !cancel) {
+      try { verifyRules(db,run.project_id,id) }
+      catch (e) {
+        if (e.code!=='STALE_MEMORY') throw e
+        error=e.message
+      }
+    }
     if (!cancel && !error && plan.dynamic && plan.tasks.find(t=>t.id===d.task_id)?.coordinator) {
       const result = applyDecision(db,run,plan,d,output)
       output = result.report

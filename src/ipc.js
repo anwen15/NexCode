@@ -9,7 +9,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
 import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 9
+const apiVersion = 10
+const idleMs = 60000
+const sweepMs = 5000
+// Legacy hosts start their idle clock on connect, even when the handshake is rejected.
+export const upgradeWaitMs = idleMs + sweepMs + 1000
 const registry = live => join(homedir(), '.nexcode', live ? 'live' : 'demo')
 const pipe = (dir, id) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
 
@@ -34,9 +38,16 @@ function exchange(endpoint, payload, live) {
         text = text.slice(index+1)
         try {
           const packet = JSON.parse(line)
-          if (!submitted && packet.hello) {
-            if (packet.apiVersion !== apiVersion || packet.live !== live || packet.hello !== endpoint.id) {
-              throw new Error('Host 身份、模式或协议版本不兼容')
+          if (!submitted) {
+            if (!packet.hello || packet.hello !== endpoint.id || packet.live !== live) {
+              throw new Error('Host 身份或运行模式不匹配，已拒绝连接。请核对客户端和主机。')
+            }
+            if (packet.apiVersion !== apiVersion) {
+              if (!Number.isSafeInteger(packet.apiVersion) || packet.apiVersion < 1) throw new Error('Host 协议版本无效')
+              const error = new Error(`Host 协议 v${packet.apiVersion}，当前客户端 v${apiVersion}。` +
+                (packet.apiVersion < apiVersion ? '请关闭旧版客户端，等待主机空闲退出。' : '请打开新版 NexCode 客户端。'))
+              if (packet.apiVersion < apiVersion) error.code = 'OLD_HOST'
+              throw error
             }
             submitted = true
             socket.write(JSON.stringify({ apiVersion, live, token: endpoint.token, ...payload }) + '\n')
@@ -88,7 +99,6 @@ function serve(live) {
   if (process.platform !== 'win32') rmSync(endpoint, { force:true })
   let last = Date.now()
   const server = createServer(socket => {
-    last = Date.now()
     socket.setTimeout(30000, () => socket.destroy())
     socket.on('error', () => socket.destroy())
     socket.setEncoding('utf8')
@@ -102,6 +112,7 @@ function serve(live) {
       try {
         const msg = JSON.parse(data)
         if (msg.apiVersion !== apiVersion || msg.live !== live || msg.token !== token) throw new Error('主机连接校验失败')
+        last = Date.now()
         const cmd = msg.command
         if (['projects','preview','import','archive','restore','relocate'].includes(cmd.action)) {
           return socket.end(JSON.stringify({ value:projectCommand(host.db,cmd) }) + '\n')
@@ -135,10 +146,10 @@ function serve(live) {
   // Keep executing after the last client disconnects. Idle hosts can be rediscovered on demand.
   const timer = setInterval(() => {
     host.checkAccountClients()
-    if (host.active.size || host.refreshes.size || host.resets.size || Date.now()-last < 60000 || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
+    if (host.active.size || host.refreshes.size || host.resets.size || Date.now()-last < idleMs || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
     clearInterval(timer)
     server.close(() => host.close())
-  }, 5000)
+  }, sweepMs)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

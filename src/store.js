@@ -7,8 +7,9 @@ import { accountSchema } from './accounts.js'
 import { ledgerSchema } from './ledger.js'
 import { poolSchema } from './pool.js'
 import { memorySchema } from './mem.js'
+import { recoverySchema } from './memory-store.js'
 
-const schemaVersion = 10
+const schemaVersion = 11
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
 export const digest = input => createHash('sha256').update(input).digest('hex')
@@ -191,7 +192,7 @@ function migrate(store) {
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema][n - 1])
       if (n === 2) {
         for (const d of store.all('SELECT * FROM dispatches')) {
           const list = JSON.parse(d.inputs_json)

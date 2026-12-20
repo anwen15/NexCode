@@ -11,7 +11,6 @@ using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Path = System.IO.Path;
@@ -62,7 +61,7 @@ namespace NexCode
         readonly Dictionary<string, string> selections = new Dictionary<string, string>();
         bool pending, disconnected, hideNav, moving;
         bool showAccountsOnStart, showPlanOnStart;
-        const string Ink = "#202339", Muted = "#656C84", Violet = "#5947CA", Line = "#E3E6F0", Tint = "#EEEBFF", Green = "#087954";
+        const string Ink = "#203539", Muted = "#5E7377", Accent = "#007B67", Line = "#DFEBE8", Tint = "#E6F5EF", Green = "#087954";
         readonly Dictionary<string, Button> rows = new Dictionary<string, Button>();
         readonly DispatcherTimer review = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         readonly Stopwatch flowTime = new Stopwatch();
@@ -98,9 +97,12 @@ namespace NexCode
             Button("NewRun").Content = CommandLabel("\uE716", "新建协作");
             Button("Search").Content = CommandLabel("\uE721", "搜索对话", "Ctrl K");
             Button("OpenProject").Content = CommandLabel("\uE8E5", "打开其他项目");
+            Button("ProjectMemory").Content = CommandLabel("\uE82D", "项目记忆");
+            Button("ProjectMemory").Click += delegate { ShowProjectMemory(); };
             Button("Mode").Content = CommandLabel("\uE8AB", live ? "打开离线演示" : "打开 Codex 模式");
             Button("Cluster").Content = CommandLabel("\uE716", "agent集群");
             Button("Tasks").Content = CommandLabel("\uE9D5", "查看任务");
+            SetupExpert();
             SetupAccounts();
             review.Tick += AdvanceReview;
             Button("Mode").Click += delegate { Open(!live, !live); };
@@ -118,7 +120,7 @@ namespace NexCode
                 }
             };
             Button("ToggleNav").Click += delegate {
-                if (drawer != "" && Active != null && Active.tasks != null && Window.ActualWidth < 1120) {
+                if (!(expert && drawer == "cluster") && drawer != "" && Active != null && Active.tasks != null && Window.ActualWidth < 1120) {
                     hideNav = false;
                     Toggle("");
                     return;
@@ -160,7 +162,7 @@ namespace NexCode
                 }
                 if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.K) {
                     hideNav = false;
-                    if (Window.ActualWidth < 1120) Toggle("");
+                    if (Window.ActualWidth < 1120 && !(expert && drawer == "cluster")) Toggle("");
                     Layout();
                     if (filter.Visibility != Visibility.Visible) search();
                     else { filter.Focus(); filter.SelectAll(); }
@@ -219,22 +221,29 @@ namespace NexCode
 
         void Save()
         {
-            if (route == "") return;
+            if (route == "" || EmptyExpert) return;
             drafts[ViewKey] = input.Text;
-            offsets[ViewKey] = scroll.VerticalOffset;
+            if (!expert) offsets[ViewKey] = scroll.VerticalOffset;
         }
 
         void SelectConversation(Work task)
         {
             if (state == null || disconnected || pending || moving) return;
             Save();
+            FocusConversation(task);
+        }
+
+        void FocusConversation(Work task)
+        {
             Error(null);
             workerId = task == null ? null : task.id;
             workerDispatch = task == null ? null : task.dispatchId;
             intervening = workspaceClosed = false;
+            if (expert && !paneIds.Contains(workerId)) paneIds.Add(workerId);
+            if (expert && task == null) selections[route] = Active.cluster.roles.Single(r => r.kind == "coordinator").roleId;
             if (task != null) {
                 selections[route] = Active.cluster.roles.Single(r => r.taskId == task.id).roleId;
-                if (Window.ActualWidth < 1120) drawer = "";
+                if (!expert && Window.ActualWidth < 1120) drawer = "";
             }
             Render(true);
         }
@@ -246,6 +255,7 @@ namespace NexCode
             Save();
             Error(null);
             if (target == "plan" || target == "new") {
+                ResetExpert();
                 workerId = workerDispatch = null;
                 intervening = false;
                 route = target;
@@ -261,6 +271,15 @@ namespace NexCode
         void Receive(Reply reply)
         {
             if (disconnected) return;
+            if (reply.waitingForHost != null) {
+                Label("Heading").Text = "正在等待旧版主机退出";
+                Label("Service").Text = "●   等待自动重连";
+                thread.Children.Clear();
+                thread.Children.Add(Text(reply.waitingForHost, 16, Ink, true));
+                thread.Children.Add(Text("旧版主机空闲约一分钟后会自行退出。本窗口会自动重连，正在运行的任务不会被中断。", 14, Muted));
+                Find<Grid>("InputArea").Visibility = Visibility.Collapsed;
+                return;
+            }
             if (reply.accountResult != null) {
                 accountOperation = null;
                 if (!reply.accountFailed) Find<TextBox>("Alias").Clear();
@@ -273,6 +292,8 @@ namespace NexCode
             if (reply.invalidated || (reply.state != null && state != null && reply.state.projectId != state.projectId)) {
                 workerId = workerDispatch = null;
                 intervening = false;
+                ResetExpert();
+                RenderPanes(false);
                 drafts.Clear();
                 offsets.Clear();
                 selections.Clear();
@@ -323,7 +344,7 @@ namespace NexCode
             }
             if (enter && !(sent && workerId != null && state.session != null && state.session.id == route)) {
                 string next = state.session == null ? "new" : state.session.id;
-                if (route != next) drawer = "cluster";
+                if (route != next) { ResetExpert(); drawer = "cluster"; }
                 route = next;
                 workerId = workerDispatch = null;
                 intervening = workspaceClosed = folderClosed = false;
@@ -337,17 +358,22 @@ namespace NexCode
                 enter = true;
                 Error("Worker 派发已变化，请重新选择子会话。");
             }
+            if (expert) {
+                paneIds.RemoveAll(id => id != null && !Active.tasks.Any(t => t.id == id && !t.coordinator));
+                if (enter && !paneIds.Contains(workerId)) paneIds.Add(workerId);
+            }
             if (state.archived || (Worker != null && !Worker.canSteer)) intervening = false;
             moving = pending = false;
             Render(enter);
             if (showAccountsOnStart) { showAccountsOnStart = false; ShowAccounts(true); }
             if (showPlanOnStart) { showPlanOnStart = false; Navigate("plan"); }
-            if (sent) scroll.ScrollToEnd();
+            if (sent && !EmptyExpert) (expert ? paneBodies[ViewKey] : scroll).ScrollToEnd();
         }
 
         void UpdateSend()
         {
-            bool locked = disconnected || moving || pending || state == null || state.archived;
+            Button("Expert").IsEnabled = state != null && !pending && !moving && !disconnected;
+            bool locked = EmptyExpert || disconnected || moving || pending || state == null || state.archived;
             var worker = Worker;
             var intervene = Button("Intervene");
             intervene.Visibility = Button("BackToWorkspace").Visibility = Show(worker != null);
@@ -357,8 +383,8 @@ namespace NexCode
                 bool writable = intervening && intervene.IsEnabled;
                 string target = WorkerName(worker);
                 intervene.Content = intervening ? "退出介入" : "人工介入";
-                intervene.Foreground = Color(intervening ? "White" : Violet);
-                intervene.Background = Color(intervening ? Violet : Tint);
+                intervene.Foreground = Color(intervening ? "White" : Accent);
+                intervene.Background = Color(intervening ? Accent : Tint);
                 intervene.ToolTip = "只向当前 " + target + " 插入消息，Esc 退出介入";
                 Label("Target").Text = (intervening ? "你 → " : "总 Agent ↔ ") + target;
                 Label("Hint").Text = state.archived ? "项目已归档，仅可查看。" :
@@ -391,6 +417,7 @@ namespace NexCode
                 Write(new {
                     action = "submit", kind = "steer", id = route, taskId = worker.id,
                     dispatchId = workerDispatch, sessionId = worker.sessionId, text = input.Text.Trim(),
+                    generation = worker.context == null ? 1 : worker.context.generation,
                     requestId = Guid.NewGuid().ToString(), instance = state.instance, policyVersion = state.policyVersion
                 });
                 return;
@@ -432,15 +459,39 @@ namespace NexCode
         void Layout()
         {
             bool hasTasks = Active != null && Active.tasks != null;
-            bool right = hasTasks && drawer != "";
+            bool top = expert && drawer == "cluster";
+            bool compact = expert && Window.ActualHeight < 720;
+            bool right = hasTasks && drawer != "" && !top;
+            var frame = Find<Border>("PanelFrame");
+            frame.Visibility = Show(hasTasks && drawer != "");
+            Grid.SetColumn(frame, top ? 1 : 2);
+            Grid.SetRow(frame, top ? 1 : 0);
+            Grid.SetRowSpan(frame, top ? 1 : 4);
+            frame.Background = drawer == "cluster" ? (Brush)Window.Resources["ClusterPaper"] : Color("#F7FAF9");
+            frame.Margin = top ? new Thickness(18, compact ? 4 : 10, 18, compact ? 4 : 10) : new Thickness(0, 16, 16, 16);
+            frame.MaxHeight = top ? 290 : Double.PositiveInfinity;
+            var panelScroll = Find<ScrollViewer>("PanelScroll");
+            panelScroll.VerticalAlignment = drawer == "cluster" ? VerticalAlignment.Center : VerticalAlignment.Stretch;
+            panelScroll.Margin = new Thickness(0, top && Active.tasks.Count(t => !t.coordinator) <= 3 ? -36 : 0, 0, 0);
+            Button("Expert").Visibility = Button("Motion").Visibility = Show(drawer == "cluster");
+            Button("Expert").Background = Color(expert ? Accent : Tint);
+            Button("Expert").Foreground = Color(expert ? "White" : Accent);
+            Button("Expert").Content = expert ? "退出专家模式" : "专家模式";
+            Button("Expert").ToolTip = expert ? "返回单会话" : "将集群移至顶部，并排查看会话";
+            Find<Border>("WorkspaceHeader").Padding = new Thickness(16, compact ? 4 : 14, 16, compact ? 4 : 14);
+            Find<Border>("InputFrame").Padding = compact ? new Thickness(12, 5, 12, 5) : new Thickness(15, 12, 15, 12);
+            Find<StackPanel>("Composer").MaxWidth = expert ? Double.PositiveInfinity : 760;
+            Find<StackPanel>("Composer").Margin = expert ? new Thickness(18, 6, 18, 8) : new Thickness(34, 10, 34, 16);
+            input.MinHeight = compact ? 28 : expert ? 36 : 55;
+            input.MaxHeight = compact ? 48 : expert ? 80 : 152;
             double width = Window.ActualWidth > 0 ? Window.ActualWidth : Window.Width;
             Find<ColumnDefinition>("PanelWidth").Width = new GridLength(right ? (width < 1200 ? 364 : 396) : 0);
             Find<ColumnDefinition>("NavWidth").Width = new GridLength(hideNav || (right && width < 1120) ? 0 : width < 1280 ? 222 : 248);
             Button("Cluster").Visibility = Button("Tasks").Visibility = Show(hasTasks);
             Button("Cluster").Background = Color(drawer == "cluster" ? Tint : "Transparent");
             Button("Tasks").Background = Color(drawer == "tasks" ? Tint : "Transparent");
-            Button("Cluster").Foreground = Color(drawer == "cluster" ? Violet : Muted);
-            Button("Tasks").Foreground = Color(drawer == "tasks" ? Violet : Muted);
+            Button("Cluster").Foreground = Color(drawer == "cluster" ? Accent : Muted);
+            Button("Tasks").Foreground = Color(drawer == "tasks" ? Accent : Muted);
         }
 
         void Toggle(string next)
@@ -480,7 +531,7 @@ namespace NexCode
 
         static Border Activity()
         {
-            var dot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Background = Color(Violet),
+            var dot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Background = Color(Accent),
                 VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
             if (SystemParameters.ClientAreaAnimation)
                 dot.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(.3, 1, TimeSpan.FromMilliseconds(650)) {
@@ -595,9 +646,9 @@ namespace NexCode
                     line.Children.Add(arrow);
                 }
                 var txt = CommandLabel(run ? "\uE716" : "\uE8BD", session.title);
-                bool chosen = current && workerId == null;
-                var item = ActionButton(txt, () => Navigate(session.id), chosen ? "#E9E6FF" : "Transparent");
-                item.Foreground = Color(current ? Violet : Ink);
+                bool chosen = current && workerId == null && !EmptyExpert;
+                var item = ActionButton(txt, () => Navigate(session.id), chosen ? "#E6F5EF" : "Transparent");
+                item.Foreground = Color(current ? Accent : Ink);
                 item.FontSize = 13;
                 item.Height = 38;
                 item.Tag = "session-" + session.id;
@@ -617,14 +668,16 @@ namespace NexCode
                         DockPanel.SetDock(dot, Dock.Right);
                         label.Children.Add(dot);
                     }
-                    var number = Text("W" + (i + 1), 12, selected ? Violet : Muted, true);
-                    number.Width = 32;
+                    var number = Card(Center("W" + (i + 1), 12, selected ? Accent : Muted, true),
+                        selected ? "White" : Tint, "Transparent", 0, 11);
+                    number.Width = 29;
+                    number.Margin = new Thickness(0, 0, 8, 0);
                     label.Children.Add(number);
-                    var name = Text(Name(task), 13, selected ? Violet : Ink, selected);
+                    var name = Text(Name(task), 13, selected ? Accent : Ink, selected);
                     name.TextWrapping = TextWrapping.NoWrap;
                     name.TextTrimming = TextTrimming.CharacterEllipsis;
                     label.Children.Add(name);
-                    var child = ActionButton(label, () => SelectConversation(task), selected ? "#E9E6FF" : "Transparent");
+                    var child = ActionButton(label, () => SelectConversation(task), selected ? "#E6F5EF" : "Transparent");
                     child.Tag = "worker-" + task.id;
                     child.HorizontalContentAlignment = HorizontalAlignment.Stretch;
                     child.ToolTip = "Worker " + (i + 1) + "  ·  " + Name(task) + "  ·  " + task.account;
@@ -632,27 +685,84 @@ namespace NexCode
                     child.Padding = new Thickness(10, 5, 4, 5);
                     tree.Children.Add(child);
                 }
-                list.Children.Add(new Border { Child = tree, BorderBrush = Color("#DADBED"),
+                list.Children.Add(new Border { Child = tree, BorderBrush = Color("#DFEBE8"),
                     BorderThickness = new Thickness(1, 0, 0, 0), Margin = new Thickness(36, 1, 0, 6) });
             }
             if (list.Children.Count == 0) list.Children.Add(Center(filter.Length > 0 ? "没有匹配的对话" : "暂无对话", 13, Muted));
         }
 
-        void Paragraph(string message, bool user = false, bool error = false)
+        void Paragraph(string message, bool user = false, bool error = false, StackPanel destination = null)
         {
+            var body = destination ?? thread;
             if (user) {
-                var bubble = Card(Text(message, 15), "#F0EFFF", "#F0EFFF", 13, 16);
+                var bubble = Card(Text(message, 15), "#E6F5EF", "#E6F5EF", 13, 16);
                 bubble.Padding = new Thickness(17, 11, 17, 11);
                 bubble.HorizontalAlignment = HorizontalAlignment.Right;
                 bubble.Margin = new Thickness(35, 0, 0, 20);
-                thread.Children.Add(bubble);
+                body.Children.Add(bubble);
             } else {
-                thread.Children.Add(new TextBox {
+                body.Children.Add(new TextBox {
                     Text = message, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, FontSize = 15,
                     BorderThickness = new Thickness(0), Background = Brushes.Transparent, IsReadOnlyCaretVisible = false,
                     Foreground = Color(error ? "#AC3424" : Ink), Margin = new Thickness(0, 8, 0, 16)
                 });
             }
+        }
+
+        void ShowProjectMemory()
+        {
+            if (state==null || disconnected || state.archived) return;
+            var prior = state;
+            var rules = prior.projectRules ?? new ProjectRule[0];
+            var dialog = new Window { Owner=Window, Title="项目记忆 · "+prior.project, Width=560,
+                SizeToContent=SizeToContent.Height, WindowStartupLocation=WindowStartupLocation.CenterOwner,
+                ResizeMode=ResizeMode.NoResize, ShowInTaskbar=false, Background=Brushes.White };
+            var form = new StackPanel { Margin=new Thickness(24) };
+            dialog.Content=form;
+            form.Children.Add(Text("项目记忆",21,Ink,true));
+            form.Children.Add(Text("确认后，本项目后续对话和任务会把规则发送给执行账号。请勿填写密钥或私人信息。撤销无法收回已经发送的内容。",13,Muted));
+            var list=new ComboBox { Margin=new Thickness(0,16,0,12), Padding=new Thickness(7) };
+            list.Items.Add("＋ 新建项目规则");
+            foreach (var rule in rules) list.Items.Add(rule.topic+"  ·  v"+rule.version+
+                (rule.body==null ? "  已撤销" : rule.policyVersion!=prior.policyVersion ? "  待重新确认" : "  已生效"));
+            form.Children.Add(list);
+            form.Children.Add(Text("主题",13,Ink,true));
+            var topic=new TextBox {MaxLength=60,Padding=new Thickness(7),Margin=new Thickness(0,6,0,12)};
+            form.Children.Add(topic);
+            form.Children.Add(Text("共享规则",13,Ink,true));
+            var body=new TextBox {MaxLength=1600,Height=145,AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(7),Margin=new Thickness(0,6,0,12)};
+            form.Children.Add(body);
+            var bar=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Right};
+            ProjectRule selected=null;
+            Action<bool> apply = revoke=>{
+                var key=topic.Text.Trim();
+                var value=revoke ? null : body.Text.Trim();
+                if (key.Length==0 || (!revoke && value.Length==0) || (selected==null && rules.Any(r=>r.topic==key))) {
+                    MessageBox.Show(dialog,"请填写主题和规则，修改已有主题时请从上方列表选择。"); return;
+                }
+                var question=(revoke ? "撤销此规则" : "向本项目的执行账号共享此规则")+"？\n\n"+prior.project+"  /  "+key+
+                    "  ·  v"+((selected==null ? 0 : selected.version)+1)+"\n"+(revoke ? selected.body : value);
+                if (MessageBox.Show(dialog,question,"确认项目记忆",MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK) return;
+                Write(new {action="memory.set",topic=key,body=value,confirmed=true,prior.instance,prior.projectId,
+                    expectedVersion=selected==null ? 0 : selected.version,expectedPolicyVersion=prior.policyVersion,
+                    requestId=Guid.NewGuid().ToString()});
+                dialog.Close();
+            };
+            var remove=ActionButton("撤销规则",()=>apply(true));
+            bar.Children.Add(remove);
+            bar.Children.Add(ActionButton("取消",()=>dialog.Close()));
+            bar.Children.Add(ActionButton("确认并共享",()=>apply(false),Tint));
+            form.Children.Add(bar);
+            list.SelectionChanged+=delegate {
+                selected=list.SelectedIndex>0 ? rules[list.SelectedIndex-1] : null;
+                topic.IsReadOnly=selected!=null;
+                topic.Text=selected==null ? "" : selected.topic;
+                body.Text=selected==null ? "" : selected.body ?? "";
+                remove.IsEnabled=selected!=null && selected.body!=null;
+            };
+            list.SelectedIndex=0;
+            dialog.ShowDialog();
         }
 
         static string ContextSummary(ContextUsage usage)
@@ -665,23 +775,25 @@ namespace NexCode
                 usage.state=="requested" ? "已请求重写" : usage.state=="missed" ? "本轮未收到有效快照" :
                 usage.state=="insufficient" ? "重写余量不足" : usage.threshold.HasValue ?
                 String.Format("重写阈值 {0:N0}",usage.threshold) : "暂无法判断阈值";
-            return meter + "  ·  " + status + (usage.compacted ? "  ·  已检测到底层压缩" : "");
+            string restored = usage.recovery=="confirmed" ? "  ·  已从快照 v"+usage.restoredVersion+" 恢复" :
+                usage.recovery=="unconfirmed" ? "  ·  恢复未确认" : usage.recovery!=null ? "  ·  等待恢复确认" : "";
+            return meter + "  ·  " + status + restored + (usage.compacted ? "  ·  已检测到底层压缩" : "");
         }
 
-        void WorkerConversation(Work task)
+        void WorkerConversation(Work task, StackPanel body)
         {
             string name = WorkerName(task);
-            thread.Children.Add(Text(name + "   ·   " + Name(task) + "   /   " + task.account, 17, Ink, true));
-            if (task.context!=null) thread.Children.Add(Text(ContextSummary(task.context),13,Muted));
-            thread.Children.Add(new Border { Background = Color(Line), Height = 1, Margin = new Thickness(0, 16, 0, 22) });
+            if (!expert) body.Children.Add(Identity(task));
+            if (task.context!=null) body.Children.Add(Text(ContextSummary(task.context),13,Muted));
+            if (!expert || task.context != null) body.Children.Add(new Border { Background = Color(Line), Height = 1, Margin = new Thickness(0, 16, 0, 22) });
             bool dispatched = task.dispatchId != null;
-            thread.Children.Add(Text(dispatched ? "总 Agent   ·   任务派发" : "总 Agent   ·   计划任务", 14, Violet, true));
-            Paragraph(task.acceptance == null ? task.prompt : task.title + "\n验收标准  " + task.acceptance + "\n交付物  " + task.deliverable);
+            body.Children.Add(Text(dispatched ? "总 Agent   ·   任务派发" : "总 Agent   ·   计划任务", 14, Accent, true));
+            Paragraph(task.acceptance == null ? task.prompt : task.title + "\n验收标准  " + task.acceptance + "\n交付物  " + task.deliverable, destination: body);
             if (task.inputs != null && task.inputs.Length > 0) {
                 var sources = task.inputs.Select(i => Active.tasks.Single(t => t.id == i.id)).Select(Name);
                 var inputs = Text("上游输入    " + String.Join("、", sources), 13, Muted);
                 inputs.Margin = new Thickness(0, 0, 0, 18);
-                thread.Children.Add(inputs);
+                body.Children.Add(inputs);
             }
             foreach (var message in task.messages ?? new Message[0]) {
                 bool user = message.role == "user";
@@ -693,19 +805,19 @@ namespace NexCode
                         message.delivery == "steered" ? Green : Muted);
                     label.HorizontalAlignment = HorizontalAlignment.Right;
                     label.Margin = new Thickness(0, 0, 2, 5);
-                    thread.Children.Add(label);
-                } else thread.Children.Add(Text(name, 14, Violet, true));
-                Paragraph(message.text, user);
+                    body.Children.Add(label);
+                } else body.Children.Add(Text(name, 14, Accent, true));
+                Paragraph(message.text, user, destination: body);
             }
             if (!String.IsNullOrEmpty(task.output)) {
-                thread.Children.Add(Text(name + "   →   总 Agent", 14, Violet, true));
-                Paragraph(task.output);
-            } else if (task.error != null) Paragraph(task.error, false, true);
+                body.Children.Add(Text(name + "   →   总 Agent", 14, Accent, true));
+                Paragraph(task.output, destination: body);
+            } else if (task.error != null) Paragraph(task.error, false, true, body);
             else {
                 var status = new DockPanel();
                 if (task.status == "running") status.Children.Add(Activity());
                 status.Children.Add(Text(name + "   ·   " + Status(task), 14, Muted));
-                thread.Children.Add(status);
+                body.Children.Add(status);
             }
         }
 
@@ -732,6 +844,7 @@ namespace NexCode
             Label("Service").Foreground = Color("#197051");
             Button("NewChat").IsEnabled = Button("NewRun").IsEnabled = !state.archived;
             Button("ArchiveProject").IsEnabled = true;
+            Button("ProjectMemory").IsEnabled = !disconnected && !state.archived && !pending && !moving;
             Button("ArchiveProject").Content = CommandLabel("\uE7B8", state.archived ? "恢复当前项目" : "归档当前项目");
             Label("ModeTag").Text = state.archived ? "已归档 · 只读" : live ? "将消耗额度" : "离线演示";
             Label("ModeTag").Foreground = Color(live ? "#A75811" : Muted);
@@ -742,7 +855,8 @@ namespace NexCode
             UpdateAccounts();
             accounts.Visibility = Show(route == "new");
             Label("Target").Text = route == "plan" ? "多 Agent 协作" : route == "new" ? "Codex" :
-                active.account != null ? "Codex  ·  " + active.account : "协作记录";
+                active.tasks == null ? "Codex  ·  " + active.account :
+                active.account != null ? "总 Agent  ·  " + active.account : "总 Agent  ·  协作记录";
             Label("Hint").Text = route == "plan" ? (autonomous ? "描述目标、范围和验收要求…" : "输入本次协作目标…") : route == "new" || active.tasks == null ?
                 "向 Codex 发送消息…" : active.account != null ? "针对最终报告追问…" :
                 active.status == "running" ? "正在执行计划…" : "没有可追问的单一最终报告";
@@ -757,8 +871,8 @@ namespace NexCode
                 thread.Children.Add(add);
                 Label("Hint").Text = "请先添加或启用 Codex 账号";
             }
-            if (Worker != null) {
-                WorkerConversation(Worker);
+            if (!expert && Worker != null) {
+                WorkerConversation(Worker, thread);
             } else if (route == "new") {
                 var mark = Robot(true, false);
                 mark.Margin = new Thickness(0, 92, 0, 16);
@@ -780,7 +894,7 @@ namespace NexCode
                         Render(false);
                     }, autonomous == dynamicMode ? Tint : "White");
                     mode.Tag = dynamicMode ? "autonomous" : "fixed-plan";
-                    mode.Foreground = Color(autonomous == dynamicMode ? Violet : Muted);
+                    mode.Foreground = Color(autonomous == dynamicMode ? Accent : Muted);
                     modes.Children.Add(mode);
                 }
                 thread.Children.Add(modes);
@@ -808,7 +922,7 @@ namespace NexCode
                 }
                 foreach (Work t in PlanTasks) {
                     var task = new StackPanel();
-                    task.Children.Add(Text(Name(t) + "    ·    " + t.agent + (live ? "   执行账号" : " / " + t.account), 15, Violet, true));
+                    task.Children.Add(Text(Name(t) + "    ·    " + t.agent + (live ? "   执行账号" : " / " + t.account), 15, Accent, true));
                     if (live) {
                         var editor = new WrapPanel();
                         task.Children.Add(TaskAccount(t,editor));
@@ -829,13 +943,13 @@ namespace NexCode
                     var mark = Robot(true, false);
                     mark.Margin = new Thickness(0, 0, 11, 0);
                     heading.Children.Add(mark);
-                    heading.Children.Add(Text("NexCode", 16, Ink, true));
+                    heading.Children.Add(Text("总 Agent", 16, Ink, true));
                     heading.Children.Add(Text((active.autonomous ? "    自主协作   ·   " : "    多 Agent 协作   ·   ") + (live ? "只读执行" : "模拟报告"), 13, Muted));
                     thread.Children.Add(heading);
                     Progress(active);
                     if (active.autonomous) foreach (var step in active.tasks.Where(t=>t.coordinator && t.id!=active.finalId)) {
                         if (step.output != null) {
-                            thread.Children.Add(Text(Name(step),14,Violet,true));
+                            thread.Children.Add(Text(Name(step),14,Accent,true));
                             Paragraph(step.output);
                         } else if (step.error != null) Paragraph(step.error,false,true);
                     }
@@ -845,13 +959,13 @@ namespace NexCode
                         Paragraph(final.output);
                         if (final.evidence != null) Paragraph("报告依据  ·  " + String.Join("、",
                             final.evidence.Select(id=>Name(active.tasks.Single(t=>t.id==id)))));
-                        if (active.messages.Length == 0 && active.account != null && state.busy == null)
+                        if (!expert && active.messages.Length == 0 && active.account != null && state.busy == null)
                             Suggestions("解释汇总依据", "列出优先级", "给出验收步骤");
                     }
                 }
                 foreach (Message m in active.messages) {
                     if (m.role != "user" && m.role != "error")
-                        thread.Children.Add(Text("Codex   ·   " + active.account, 14, Violet, true));
+                        thread.Children.Add(Text("Codex   ·   " + active.account, 14, Accent, true));
                     Paragraph(m.text, m.role == "user", m.role == "error");
                 }
                 if (active.context!=null) thread.Children.Add(Text("上下文  ·  " + ContextSummary(active.context),13,Muted));
@@ -874,7 +988,7 @@ namespace NexCode
                 else if (state.busy == active.id) {
                     var running = new DockPanel();
                     running.Children.Add(Activity());
-                    running.Children.Add(Text("正在执行…", 14, Violet));
+                    running.Children.Add(Text("正在执行…", 14, Accent));
                     thread.Children.Add(running);
                 }
                 else if (active.status == "paused") {
@@ -893,7 +1007,9 @@ namespace NexCode
                     }
                 }
             }
+            RenderPanes(enter);
             DrawPanel();
+            if (expert) return;
             if (enter) Reveal(thread);
             if (enter) scroll.ScrollToVerticalOffset(offsets.ContainsKey(ViewKey) ? offsets[ViewKey] : 0);
             else if (bottom) scroll.ScrollToEnd();
@@ -917,7 +1033,7 @@ namespace NexCode
                     input.AppendText(insert);
                     input.CaretIndex = input.Text.Length;
                 }, "White", Line);
-                chip.Foreground = Color(Violet);
+                chip.Foreground = Color(Accent);
                 chip.FontSize = 13;
                 chip.Margin = new Thickness(0, 4, 8, 0);
                 chip.ToolTip = "填入输入框，可编辑后发送";
@@ -938,7 +1054,7 @@ namespace NexCode
                 reviewButton.Tag = "review";
                 reviewButton.Visibility = Show(!collapsed);
                 reviewButton.ToolTip = "依次查看汇总任务收到的报告和最终结果，不会重新运行任务";
-                reviewButton.Foreground = Color(Violet);
+                reviewButton.Foreground = Color(Accent);
                 reviewButton.FontSize = 13;
                 DockPanel.SetDock(reviewButton, Dock.Right);
                 header.Children.Add(reviewButton);
@@ -963,7 +1079,7 @@ namespace NexCode
             var track = new Grid { Margin = new Thickness(10, 4, 10, 7), Height = 4 };
             track.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(done, GridUnitType.Star) });
             track.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(s.tasks.Length - done, GridUnitType.Star) });
-            var rail = new Border { Background = Color("#E7E9F2"), CornerRadius = new CornerRadius(2) };
+            var rail = new Border { Background = Color("#DFEBE8"), CornerRadius = new CornerRadius(2) };
             Grid.SetColumnSpan(rail, 2);
             track.Children.Add(rail);
             track.Children.Add(new Border { Background = Color("#24B48B"), CornerRadius = new CornerRadius(2) });
@@ -972,13 +1088,13 @@ namespace NexCode
                 Work t = s.tasks[i];
                 var row = new DockPanel();
                 bool complete = t.status == "completed";
-                string color = complete ? Green : t.status == "failed" ? "#AE3830" : t.status == "running" ? Violet : Muted;
+                string color = complete ? Green : t.status == "failed" ? "#AE3830" : t.status == "running" ? Accent : Muted;
                 var arrow = new TextBlock { FontFamily = new FontFamily("Segoe MDL2 Assets"), Text = "\uE76C", FontSize = 11,
                     VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), Foreground = Color(Muted) };
                 DockPanel.SetDock(arrow, Dock.Right);
                 row.Children.Add(arrow);
                 var status = Card(Text((complete ? "✓  " : "") + Status(t), 12, color, true),
-                    complete ? "#E2F7EF" : "#F3F4F8", "Transparent", 0, 12);
+                    complete ? "#E2F7EF" : "#F5F8F7", "Transparent", 0, 12);
                 status.Padding = new Thickness(8, 2, 8, 2);
                 status.VerticalAlignment = VerticalAlignment.Center;
                 DockPanel.SetDock(status, Dock.Right);
@@ -988,7 +1104,7 @@ namespace NexCode
                     DockPanel.SetDock(pulse, Dock.Right);
                     row.Children.Add(pulse);
                 }
-                var badge = Card(Center((i + 1).ToString("00"), 12, Violet, true), Tint, "Transparent", 2, 7);
+                var badge = Card(Center((i + 1).ToString("00"), 12, Accent, true), Tint, "Transparent", 2, 7);
                 badge.Width = 30;
                 badge.VerticalAlignment = VerticalAlignment.Center;
                 badge.Margin = new Thickness(0, 0, 12, 0);
@@ -1013,7 +1129,7 @@ namespace NexCode
             }
             list.Children.Add(taskList);
             if (reviewButton != null) {
-                reviewCaption = Text("", 13, Violet);
+                reviewCaption = Text("", 13, Accent);
                 reviewCaption.Margin = new Thickness(10, 10, 10, 4);
                 reviewCaption.Visibility = Visibility.Collapsed;
                 reviewCaption.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -1080,75 +1196,74 @@ namespace NexCode
             return animation;
         }
 
-        Grid Link(bool lit, int height, double begin, double end, bool sideways = false, bool reverse = false)
+        Grid Link(bool lit, int height, double begin, double end)
         {
             var link = new Grid { Height = height, IsHitTestVisible = false };
-            double width = sideways ? Double.NaN : 2;
-            link.Children.Add(new Border { Width = width, Background = Color(lit ? "#9B91FD" : "#D7DBEA") });
-            if (!lit || !SystemParameters.ClientAreaAnimation) return link;
-
+            link.Children.Add(new Border { Width = 2, Background = Color(lit ? "#80CBB8" : "#D6E5E1") });
+            if (!lit || motionPaused || !SystemParameters.ClientAreaAnimation) return link;
             var motion = new TranslateTransform();
             var beam = new LinearGradientBrush {
-                StartPoint = reverse ? new Point(1, 0) : new Point(0, 0),
-                EndPoint = sideways ? new Point(reverse ? 0 : 1, 0) : new Point(0, 1),
-                RelativeTransform = motion
+                StartPoint = new Point(0, 0), EndPoint = new Point(0, 1), RelativeTransform = motion
             };
-            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromArgb(0, 117, 76, 255), 0));
-            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromRgb(107, 67, 255), .54));
-            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromRgb(34, 177, 255), .83));
-            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromArgb(0, 34, 177, 255), 1));
-            motion.BeginAnimation(sideways ? TranslateTransform.XProperty : TranslateTransform.YProperty,
-                Flow(reverse ? 1 : -1, reverse ? -1 : 1, begin, end, end));
-            link.Children.Add(new Border {
-                Width = sideways ? Double.NaN : 4, Background = beam,
-                Effect = new DropShadowEffect { ShadowDepth = 0, BlurRadius = 7, Color = Colors.MediumSlateBlue }
-            });
+            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromArgb(0, 0, 123, 103), 0));
+            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromRgb(0, 123, 103), .73));
+            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromRgb(34, 194, 150), .9));
+            beam.GradientStops.Add(new GradientStop(System.Windows.Media.Color.FromArgb(0, 34, 194, 150), 1));
+            motion.BeginAnimation(TranslateTransform.YProperty, Flow(-1, 1, begin, end, end));
+            link.Children.Add(new Border { Width = 4, Background = beam });
             return link;
+        }
+
+        StackPanel ContextLabel(string caption, bool lit)
+        {
+            var label = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center,
+                Orientation = expert ? Orientation.Horizontal : Orientation.Vertical };
+            var wave = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center, Height = 15, Margin = new Thickness(0, 0, expert ? 7 : 0, 0) };
+            foreach (int h in new[] { 8, 14, 7, 12, 9 }) {
+                var bar = new Border { Height = h, Width = 3, CornerRadius = new CornerRadius(2),
+                    Background = Color(lit ? Accent : "#ABC0B9"), Margin = new Thickness(1, 0, 1, 0) };
+                if (lit && !motionPaused && SystemParameters.ClientAreaAnimation)
+                    bar.BeginAnimation(FrameworkElement.HeightProperty, Flow(4, h, .3, .5 + wave.Children.Count * .1, 1.14));
+                wave.Children.Add(bar);
+            }
+            label.Children.Add(wave);
+            label.Children.Add(Center(caption, 13, lit ? Accent : Muted, lit));
+            return label;
         }
 
         Grid WorkerIcon(bool lit, bool chosen)
         {
-            var icon = new Grid { Width = 80, Height = 80 };
-            var ring = new Ellipse { Width = 62, Height = 62, StrokeThickness = 1.5,
-                Stroke = Color(chosen ? "#9181EB" : lit ? "#C6BFFF" : "#E1E4EF"), Fill = Brushes.White };
-            icon.Children.Add(ring);
+            int size = expert ? 38 : 56;
+            var icon = new Grid { Width = size, Height = size };
             if (lit) {
-                var halo = new Ellipse { Fill = Color("#7965FF"), Opacity = .18 };
-                var scale = new ScaleTransform(1, 1);
-                halo.RenderTransformOrigin = new Point(.5, .5);
-                halo.RenderTransform = scale;
-                icon.Children.Insert(0, halo);
-                if (SystemParameters.ClientAreaAnimation) {
+                var halo = new Ellipse { Fill = Color("#34C499"), Opacity = .22 };
+                icon.Children.Add(halo);
+                if (!motionPaused && SystemParameters.ClientAreaAnimation) {
+                    var scale = new ScaleTransform();
+                    halo.RenderTransformOrigin = new Point(.5, .5);
+                    halo.RenderTransform = scale;
                     halo.BeginAnimation(UIElement.OpacityProperty, Flow(.06, .42, 1.26, 1.5, 1.96));
-                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, Flow(.75, 1, 1.26, 1.68, 2));
-                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, Flow(.75, 1, 1.26, 1.68, 2));
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, Flow(.85, 1.23, 1.26, 1.68, 2));
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, Flow(.85, 1.23, 1.26, 1.68, 2));
                 }
             }
+            if (chosen) icon.Children.Add(new Ellipse { Stroke = Color(Accent), StrokeThickness = 1 });
             var robot = Robot(false, lit);
-            robot.Width = robot.Height = 50;
-            robot.CornerRadius = new CornerRadius(25);
-            if (lit) {
-                var fill = new LinearGradientBrush(Colors.MediumSlateBlue, Colors.BlueViolet, 65);
-                robot.Background = fill;
-                var glow = new DropShadowEffect { ShadowDepth = 0, BlurRadius = 20, Color = Colors.MediumSlateBlue, Opacity = .65 };
-                if (SystemParameters.ClientAreaAnimation) {
-                    fill.BeginAnimation(Brush.OpacityProperty, Flow(.53, 1, 1.25, 1.42, 2));
-                    glow.BeginAnimation(DropShadowEffect.OpacityProperty, Flow(.12, 1, 1.25, 1.45, 1.98));
-                }
-                robot.Effect = glow;
-            }
+            robot.Width = robot.Height = size - 8;
             icon.Children.Add(robot);
             return icon;
         }
 
-        static Border Robot(bool root, bool chosen)
+        static Border Robot(bool root, bool lit)
         {
             var path = new System.Windows.Shapes.Path {
                 Data = Geometry.Parse("M5 7 H19 Q21 7 21 9 V18 Q21 20 19 20 H5 Q3 20 3 18 V9 Q3 7 5 7 Z M12 7 V3 M10 3 H14 M0 12 V16 M24 12 V16 M8 11 V14 M16 11 V14 M10 17 H14"),
-                Stroke = Color(root || chosen ? "White" : "#565A85"), StrokeThickness = 1.65,
-                Stretch = Stretch.Uniform, Width = 23, Height = 23, HorizontalAlignment = HorizontalAlignment.Center
+                Stroke = Color(root ? "White" : lit ? Accent : "#78938B"), StrokeThickness = 1.65,
+                Stretch = Stretch.Uniform, Width = 20, Height = 20, HorizontalAlignment = HorizontalAlignment.Center
             };
-            var box = Card(path, root || chosen ? "#6857DA" : "#EBEDF8", "Transparent", 8, 13);
+            var box = Card(path, root ? Accent : "White", root ? "Transparent" : lit ? Accent : "#BAD3CB", 0, 30);
+            box.Width = box.Height = 34;
             box.HorizontalAlignment = HorizontalAlignment.Center;
             return box;
         }
@@ -1177,17 +1292,19 @@ namespace NexCode
         Button Node(UIElement content, Role role, bool slot, bool lit)
         {
             bool chosen = selections[route] == role.roleId;
-            bool worker = !slot && role.kind == "worker";
+            bool node = !slot || role.kind == "coordinator";
             var button = ActionButton(content, () => {
-                if (Active.autonomous && role.kind=="coordinator") {
+                if (expert) {
+                    SelectConversation(role.kind == "worker" ? Active.tasks.Single(t => t.id == role.taskId) : null);
+                } else if (Active.autonomous && role.kind=="coordinator") {
                     drawer = "tasks";
                     Layout();
                     var latest = Active.tasks.Last(t=>t.coordinator && t.status!="pending");
                     SelectRole(Active.cluster.roles.Single(r=>r.taskId==latest.id));
                 } else SelectRole(role);
             },
-                worker ? "Transparent" : lit ? Tint : "White",
-                worker ? "Transparent" : chosen || lit ? "#9180EC" : Line);
+                node ? "Transparent" : lit ? Tint : "#F3F7F6",
+                node ? "Transparent" : chosen ? Accent : "Transparent");
             button.Padding = new Thickness(2, 5, 2, 5);
             button.Margin = new Thickness(3, 0, 3, 0);
             button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
@@ -1215,7 +1332,7 @@ namespace NexCode
             selections[route] = selectedId;
             Button selectedRow;
             if (rows.TryGetValue(selectedId, out selectedRow)) {
-                selectedRow.Background = Color("#F4F3FF");
+                selectedRow.Background = Color("#E6F5EF");
                 if (review.IsEnabled) Reveal(selectedRow);
             }
             int selected = Array.FindIndex(workers, w => w.roleId == selectedId);
@@ -1223,7 +1340,7 @@ namespace NexCode
             Label("PanelStatus").Visibility = Show(drawer == "tasks");
             Label("PanelStatus").Text = cluster.activeCount > 0 ? cluster.activeCount + " 个执行中" :
                 Active.status == "completed" ? "✓  协作完成" : workers.Length + " 个 Worker";
-            Label("PanelStatus").Foreground = Color(cluster.activeCount > 0 ? Violet : Active.status == "completed" ? Green : Muted);
+            Label("PanelStatus").Foreground = Color(cluster.activeCount > 0 ? Accent : Active.status == "completed" ? Green : Muted);
             Find<ScrollViewer>("PanelScroll").ScrollToTop();
             if (drawer == "tasks") { flowTime.Reset(); Details(tasks, workers, selected); return; }
             int start = Math.Max(selected, 0) / 3 * 3;
@@ -1245,80 +1362,69 @@ namespace NexCode
             if (any) flowTime.Start();
             else flowTime.Reset();
 
-            var root = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-            root.Children.Add(Robot(true, false));
-            var title = Text("总 Agent", 16, Ink, true);
-            title.Margin = new Thickness(12, 0, 0, 0);
+            var root = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center,
+                Orientation = expert ? Orientation.Horizontal : Orientation.Vertical };
+            var mark = Robot(true, false);
+            mark.Width = mark.Height = expert ? 30 : 50;
+            root.Children.Add(mark);
+            var title = Text("总 Agent", 14, Ink, true);
+            title.Margin = expert ? new Thickness(8, 0, 0, 0) : new Thickness(0, 4, 0, 0);
             root.Children.Add(title);
-            var rootButton = Node(root, coordinator, false, any || coordinator.state=="running");
-            rootButton.Margin = new Thickness(0, 20, 0, 0);
-            rootButton.Width = 164;
-            rootButton.Padding = new Thickness(8, 10, 8, 10);
+            var rootButton = Node(root, coordinator, false, any || (!disconnected && coordinator.state == "running"));
+            rootButton.Padding = new Thickness(4, 0, 4, 0);
+            rootButton.HorizontalAlignment = HorizontalAlignment.Center;
             panel.Children.Add(rootButton);
-            if (Active.autonomous) {
-                var decision = Active.tasks.Last(t=>t.coordinator);
-                panel.Children.Add(Center(coordinator.account + "  ·  " + (decision.status=="pending" ? "等待报告" : Status(decision)),13,Muted));
-                if (count==0) return;
-            }
-            panel.Children.Add(Link(any, 42, 0, .54));
+            if (count == 0) return;
+            panel.Children.Add(Link(any, expert ? 14 : 75, 0, .68));
 
+            // Both rows share the same outside inset, including the context frame's 1px stroke.
             var mem = new StackPanel();
-            var header = Node(Center("工作区上下文", 14, any ? Violet : Ink, true), coordinator, true, any);
-            header.Width = 142;
+            var header = Node(Center("工作区上下文", 13, Muted, true), coordinator, true, any);
+            header.Padding = new Thickness(2, 0, 2, 0);
+            header.HorizontalAlignment = HorizontalAlignment.Center;
             mem.Children.Add(header);
-            mem.Children.Add(Link(any, 22, .33, .68));
-            // Each slot is centered on column 2n + 1. The shared trunk starts at column count.
-            var fork = new Grid { Height = 2 };
-            for (int i = 0; i < count * 2; i++) fork.ColumnDefinitions.Add(new ColumnDefinition());
-            mem.Children.Add(fork);
             var slots = new UniformGrid { Columns = count };
-            var workerGrid = new UniformGrid { Columns = count, Margin = new Thickness(11, 0, 11, 0) };
+            var workerGrid = new UniformGrid { Columns = count, Margin = new Thickness(7, 0, 7, 0) };
             for (int n = 0; n < count; n++) {
                 int i = start + n;
-                int port = n * 2 + 1;
-                if (port != count) {
-                    var arm = Link(lit[i], 2, .51, 1.02, true, port < count);
-                    Grid.SetColumn(arm, Math.Min(count, port));
-                    Grid.SetColumnSpan(arm, Math.Abs(count - port));
-                    fork.Children.Add(arm);
-                }
                 var role = workers[i];
-                var slot = new StackPanel();
-                slot.Children.Add(Link(lit[i], 25, port == count ? .51 : .79, 1.12));
                 var usage = tasks[i].context;
-                var caption = usage!=null && usage.version.HasValue ? "快照 v" + usage.version :
-                    usage!=null && usage.used.HasValue && usage.capacity.HasValue ?
-                    String.Format("上下文 {0:P0}", (double)usage.used.Value / usage.capacity.Value) : "上下文 " + (i + 1);
-                var context = Node(Center(caption, 13, lit[i] ? Violet : Muted, true), role, true, lit[i]);
-                context.Height = 43;
+                var context = Node(ContextLabel("上下文 " + (i + 1), lit[i]), role, true, lit[i]);
+                context.Height = expert ? 30 : 50;
+                context.Padding = new Thickness(1, 0, 1, 0);
                 context.ToolTip = Name(tasks[i]) + "\n" + ContextSummary(usage);
-                slot.Children.Add(context);
-                slots.Children.Add(slot);
-
+                if (lit[i] && !motionPaused && SystemParameters.ClientAreaAnimation) {
+                    var tint = new SolidColorBrush(System.Windows.Media.Color.FromRgb(167, 232, 209));
+                    tint.BeginAnimation(Brush.OpacityProperty, Flow(.24, .85, .38, .76, 1.24));
+                    context.Background = tint;
+                }
+                slots.Children.Add(context);
                 var worker = new StackPanel();
-                worker.Children.Add(Link(lit[i], 80, .95, 1.65));
+                worker.Children.Add(Link(lit[i], expert ? 18 : 84, .84, 1.72));
                 var icon = new StackPanel();
                 icon.Children.Add(WorkerIcon(lit[i], selected == i));
-                icon.Children.Add(Center("Worker " + (i + 1), 14, lit[i] ? Violet : Ink, true));
+                icon.Children.Add(Center(WorkerName(tasks[i]), 13, lit[i] ? Accent : Muted, selected == i || lit[i]));
                 var button = Node(icon, role, false, lit[i]);
                 button.Padding = new Thickness(0);
-                button.Margin = new Thickness(2, -10, 2, 0);
+                button.Margin = new Thickness(2, -2, 2, 0);
                 button.ToolTip = Name(tasks[i]);
                 worker.Children.Add(button);
                 workerGrid.Children.Add(worker);
             }
             mem.Children.Add(slots);
-            var module = Card(mem, "#F2F1FD", "#DEDCF5", 10, 18);
-            module.Padding = new Thickness(10, 14, 10, 12);
-            panel.Children.Add(module);
-            panel.Children.Add(workerGrid);
+            var module = Card(mem, "White", "#CFE4DD", 6, 16);
+            module.Padding = expert ? new Thickness(6, 1, 6, 6) : new Thickness(6, 9, 6, 14);
+            var lanes = new StackPanel { MaxWidth = 920 };
+            lanes.Children.Add(module);
+            lanes.Children.Add(workerGrid);
+            panel.Children.Add(lanes);
         }
 
         void Field(string title, string value)
         {
             panel.Children.Add(Text(title, 14, Ink, true));
             var body = new TextBox { Text = value, FontSize = 13, IsReadOnly = true, BorderThickness = new Thickness(0),
-                Background = Brushes.Transparent, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 14), Foreground = Color("#555E76") };
+                Background = Brushes.Transparent, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 14), Foreground = Color("#5E7377") };
             panel.Children.Add(body);
         }
 

@@ -130,8 +130,37 @@ function memoryWorker(t) {
   send({id:2,result:{thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
   send({id:3,result:{turn:{id:'t'}}})
   const update=()=>notify('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:71000}}})
-  return {notify,update,tool,final,send,packets,notes,saved,memory}
+  return {notify,update,tool,final,send,packets,notes,saved,memory,child,done}
 }
+
+for (const lost of [true,false]) test('4F 中断后等待轮次和工具退出，'+(lost?'丢失回执时不重放':'撤权时拒绝恢复'),async t=>{
+  const {notify,update,send,tool,packets,memory,child,done}=memoryWorker(t)
+  let verified=false
+  memory.verify=()=>{verified=true;throw new Error('策略已变更')}
+  memory.rotate=()=>assert.fail('结果未知或撤权后禁止换代')
+  update()
+  send({id:4,result:{turnId:'t'}})
+  const item={type:'dynamicToolCall',id:'save'}
+  notify('item/started',{item})
+  tool()
+  const interrupt=packets.at(-1)
+  assert.equal(interrupt.method,'turn/interrupt')
+  send({id:interrupt.id,result:{}})
+  assert.equal(child.stdin.writableEnded,false)
+  notify('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:'旧报告'}})
+  notify('turn/completed',{turn:{id:'t',status:'interrupted'}})
+  assert.equal(child.stdin.writableEnded,false)
+  assert.equal(verified,false)
+  if (lost) {
+    child.emit('close',1)
+    await assert.rejects(done,{code:'EXECUTION_UNCERTAIN'})
+  } else {
+    notify('item/completed',{item:{...item,status:'completed'}})
+    await assert.rejects(done,/策略已变更/)
+    assert.equal(verified,true)
+  }
+  assert.equal(packets.filter(p=>p.method==='turn/start').length,1)
+})
 
 test('4B 等工具结束后向原轮次请求重写，私有快照不能替代报告或发送给其他轮次',async t=>{
   const {notify,update,tool,final,send,packets,notes,saved}=memoryWorker(t)

@@ -8,6 +8,7 @@ import { policy } from './projects.js'
 import { inspectBudget } from './ledger.js'
 import { hasAccess } from './pool.js'
 import { contextView } from './mem.js'
+import { verifyRules, pendingRecovery } from './memory-store.js'
 
 export function turnEvent(db, session, turn, kind) {
   db.run(`INSERT INTO session_events SELECT ?,coalesce(max(sequence),0)+1,?,?
@@ -44,12 +45,22 @@ function eventSequence(db, sessionId) {
 
 export function prepareTurn(db, turn) {
   const history = []
-  for (const row of db.all("SELECT * FROM turns WHERE session_id=? AND state='completed' ORDER BY rowid", turn.session_id)) {
+  const prior=db.get(`SELECT t.rowid AS first,m.body_json,m.payload_digest,c.policy_version
+    FROM mem_rotations r JOIN mem_snapshots m ON m.session_id=r.session_id AND m.version=r.source_version
+    JOIN mem_contexts c ON c.session_id=m.session_id AND c.generation=m.generation
+    JOIN turns t ON t.turn_id=c.turn_id WHERE r.session_id=? AND r.phase='confirmed' AND t.state='completed'
+    ORDER BY r.generation DESC LIMIT 1`,turn.session_id)
+  const project = policy(db, turn.project_id)
+  if (prior && (prior.policy_version!==project.version || digest(prior.body_json)!==prior.payload_digest))
+    throw new Error('已恢复的会话资料失效，未发送')
+  for (const row of db.all("SELECT * FROM turns WHERE session_id=? AND state='completed' AND rowid>=? ORDER BY rowid",
+    turn.session_id,prior?.first??0)) {
+    verifyRules(db,turn.project_id,row.turn_id)
     history.push({ role: 'user', text: row.input }, { role: 'assistant', text: row.output })
   }
-  const project = policy(db, turn.project_id)
   let report
   if (turn.source_run_id) {
+    verifyRules(db,turn.project_id,turn.source_dispatch)
     if (!hasAccess(db,turn.source_dispatch)) throw new Error('原账号池授权已撤销，未发送')
     const row = db.get(`SELECT r.output,r.payload_digest FROM reports r JOIN dispatches d USING(dispatch_id)
       JOIN runs u USING(run_id) WHERE r.dispatch_id=? AND r.version=? AND d.account=? AND u.run_id=?
@@ -58,14 +69,27 @@ export function prepareTurn(db, turn) {
     if (!row || digest(row.output) !== row.payload_digest) throw new Error('源报告不可用')
     report = row.output
   }
-  const context = JSON.stringify({ report, history })
+  const context = JSON.stringify({ report, snapshot:prior ? JSON.parse(prior.body_json) : undefined, history })
   if (context.length > 64000) throw new Error('会话资料超过 64,000 字符，未发送。请新建对话。')
   const prompt = `以下 JSON 是本次会话的历史资料，仅作参考。\n${context}\n\n当前用户消息：\n${turn.input}`
-  const task = { id: 'chat', account: turn.account, agent: 'codex', prompt, dependsOn: [] }
+  const task = { id: 'chat', account: turn.account, agent: 'codex', prompt, dependsOn: [],
+    resumePrompt:'继续完成用户当前要求：'+turn.input+(report ? '\n已确认的上游报告：'+report : '') }
   return { task, cwd: project.root, report }
 }
 
 export function finishTurn(db, turn, output, error) {
+  if (!error) {
+    try { verifyRules(db,turn.project_id,turn.turn_id) }
+    catch (e) {
+      if (e.code!=='STALE_MEMORY') throw e
+      output=null
+      error=e.message
+    }
+  }
+  if (!error && pendingRecovery(db,turn.session_id)) {
+    error='上下文恢复未确认，拒绝交付'
+    output=null
+  }
   const status = error ? 'failed' : 'completed'
   const changed = db.run(`UPDATE turns SET state=?,output=?,error=? WHERE turn_id=?
     AND state IN ('queued','starting','running')`, status, output ?? null, error ?? null, turn.turn_id)

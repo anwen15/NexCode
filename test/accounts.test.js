@@ -198,7 +198,7 @@ test('v5 旧会话与已领取任务保留历史，未绑定版本的输入不�
   const run=h.run('queued','alpha')
   const row=h.db.get('SELECT * FROM runs WHERE run_id=?',run)
   h.db.write(()=>claim(h.db,row,JSON.parse(row.plan_json).tasks[0]))
-  h.db.db.exec(`DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  h.db.db.exec(`DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members;
     DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage;
     DROP TABLE session_accounts; DROP TABLE run_accounts; DROP TABLE managed_accounts;
@@ -359,9 +359,9 @@ test('v6 升级只新增观测字段，保留账号 ID、绑定版本与历史�
   const [before]=h.accounts()
   const run=h.run('before-v7','alpha')
   await until(()=>h.inspect(run).state==='completed')
-  h.db.db.exec('DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
+  h.db.db.exec('DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
   h.restart()
-  assert.equal(h.db.get('PRAGMA user_version').user_version,10)
+  assert.equal(h.db.get('PRAGMA user_version').user_version,11)
   assert.deepEqual(h.accounts(),[before])
   const chat=h.chat('alpha','after-v7',run)
   await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')

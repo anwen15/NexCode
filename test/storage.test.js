@@ -32,11 +32,32 @@ function v1(t, inputs) {
   return { dir, file }
 }
 
-test('v9 → v10 自动备份一次，保留历史会话且不伪造快照',t=>{
+test('v10 → v11 旧快照与上下文内容原样保留，未伪造换代确认',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-v10-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
+  const old=new Store(dir)
+  old.db.exec(`DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations;
+    INSERT INTO projects(project_id,name,state) VALUES('p','demo','active');
+    INSERT INTO sessions(session_id,project_id,kind,agent,account,state) VALUES('old','p','direct','codex','alpha','idle');
+    INSERT INTO mem_contexts(session_id,generation,thread_ref,turn_ref,account_id,binding_version,policy_version,state,request_id,base_version)
+      VALUES('old',1,'th','turn','acc',1,1,'saved','req',0);
+    INSERT INTO mem_snapshots VALUES('old',1,1,'req','digest','{"goal":"legacy"}',1);
+    PRAGMA user_version=10;`)
+  old.close()
+  const db=new Store(dir)
+  try {
+    assert.equal(db.get('PRAGMA user_version').user_version,11)
+    assert.equal(db.get('SELECT body_json FROM mem_snapshots').body_json,'{"goal":"legacy"}')
+    assert.equal(db.get('SELECT count(*) n FROM mem_rotations').n,0)
+    assert.equal(db.get('PRAGMA foreign_key_check'),undefined)
+  } finally { db.close() }
+})
+
+test('v9 → v11 自动备份一次，保留历史会话且不伪造快照',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v9-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
   const old=new Store(dir)
-  old.db.exec(`DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  old.db.exec(`DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     INSERT INTO projects(project_id,name,state) VALUES('p','demo','active');
     INSERT INTO sessions(session_id,project_id,kind,agent,account,state) VALUES('old','p','direct','codex','alpha','idle');
     PRAGMA user_version=9;`)
@@ -44,7 +65,7 @@ test('v9 → v10 自动备份一次，保留历史会话且不伪造快照',t=>{
   for(let i=0;i<2;i++) {
     const db=new Store(dir)
     try {
-      assert.equal(db.get('PRAGMA user_version').user_version,10)
+      assert.equal(db.get('PRAGMA user_version').user_version,11)
       assert.equal(db.get("SELECT generation FROM sessions WHERE session_id='old'").generation,1)
       assert.equal(db.get('SELECT count(*) n FROM mem_snapshots').n,0)
       assert.equal(db.get('PRAGMA foreign_key_check'),undefined)
@@ -53,11 +74,11 @@ test('v9 → v10 自动备份一次，保留历史会话且不伪造快照',t=>{
   assert.equal(readdirSync(dir).filter(name=>name.startsWith('before-v9-') && name.endsWith('.sqlite')).length,1)
 })
 
-test('v1 → v10 固定两份输入，重复启动与会话归属约束',t=>{
+test('v1 → v11 固定两份输入，重复启动与会话归属约束',t=>{
   const {dir}=v1(t,sources)
   for(let i=0;i<2;i++) {
     const db=new Store(dir)
-    assert.equal(db.get('PRAGMA user_version').user_version,10)
+    assert.equal(db.get('PRAGMA user_version').user_version,11)
     assert.equal(db.all('SELECT * FROM dispatch_inputs').length,2)
     const cluster = inspectCluster(db,'p','r')
     assert.equal(cluster.activeCount,0)
@@ -126,7 +147,7 @@ test('v4 升级保留运行、派发与占用，不把未确认启动重新标�
   prior.close()
   // Recreate the exact v4 shape in the temporary fixture, including a lost startup acknowledgement.
   const db=new DatabaseSync(file)
-  db.exec(`DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  db.exec(`DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members;
     DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage;
     DROP TABLE session_accounts;
