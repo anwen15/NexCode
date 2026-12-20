@@ -78,7 +78,7 @@ export function Accounts({
       bindingVersion: a?.bindingVersion ?? 0,
       poolVersion: state.poolVersion,
       weight,
-      holder: a?.interruptedOperation,
+      holder: a?.interruptedOperation ?? undefined,
       evidence: a?.interruptedOperation ? evidence[a.interruptedOperation]?.trim() : undefined
     })
   }

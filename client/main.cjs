@@ -152,7 +152,7 @@ app.whenReady().then(() => {
   const root = resolve(home, '../..')
   const cwd = process.cwd()
   const project = resolve(
-    param('--project') || (cwd === home && existsSync(join(root, 'src/desktop.js')) ? root : cwd)
+    param('--project') || (cwd === home && existsSync(join(root, 'src/desktop.ts')) ? root : cwd)
   )
   const initialView = argv.includes('--accounts')
     ? 'accounts'

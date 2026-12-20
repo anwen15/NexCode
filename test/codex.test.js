@@ -72,7 +72,7 @@ test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文�
   })
   let steer, changes=0
   const result = runCodex({account:'alpha',prompt:'初始要求',dependsOn:[]},{},{
-    cwd:process.cwd(), onReady:fn => { steer=fn }, onMessage:msg => notes.push(msg), onLimitsChanged:()=>changes++
+    cwd:process.cwd(), memory:{verify(){},open(){}}, onReady:fn => { steer=fn }, onMessage:msg => notes.push(msg), onLimitsChanged:()=>changes++
   })
   const send = value => child.stdout.write(JSON.stringify(value)+'\n')
   send({id:1,result:{}})
@@ -107,6 +107,7 @@ function memoryWorker(t,handoff) {
   child.stdin.on('end',()=>child.emit('close',0))
   t.mock.method(childProcess,'spawn',()=>child)
   const memory={
+    verify(){}, checkRecovery(){},
     open(thread,turn){assert.deepEqual([thread,turn],['th','t'])},
     usage(info){assert.equal(info.last.totalTokens,71000);return 'private-request'},
     canRewrite(id){return id==='private-request'},
@@ -196,7 +197,8 @@ for (const lost of [true,false]) test('4F 中断后等待轮次和工具退出�
 })
 
 test('4B 等工具结束后向原轮次请求重写，私有快照不能替代报告或发送给其他轮次',async t=>{
-  const {notify,update,tool,final,send,packets,notes,saved}=memoryWorker(t)
+  const {notify,update,tool,final,send,packets,notes,saved,memory}=memoryWorker(t)
+  memory.checkRecovery=()=>{throw new Error('恢复材料不完整')}
   notify('thread/tokenUsage/updated',{turnId:'old'})
   notify('thread/tokenUsage/updated',{threadId:'foreign'})
   const item={type:'commandExecution',id:'cmd'}
@@ -215,7 +217,8 @@ test('4B 等工具结束后向原轮次请求重写，私有快照不能替代�
   tool('t','wrong-request')
   assert.equal(packets.at(-1).result.success,false)
   tool()
-  assert.equal(packets.at(-1).result.success,true)
+  assert.equal(packets.at(-1).result.success,false)
+  assert.match(packets.at(-1).result.contentItems[0].text,/快照已保存/)
   assert.equal(saved.length,1)
   assert.doesNotMatch(JSON.stringify(packets.at(-1)),/私有目标/)
   notify('item/completed',{item:{type:'agentMessage',phase:'commentary',text:'private-request 私有目标'}})
@@ -253,7 +256,7 @@ test('Worker 线程初始化后授权撤销，禁止发送任务正文和上游�
   child.stdin.on('end',()=>child.emit('close',0))
   t.mock.method(childProcess,'spawn',()=>child)
   const result=runCodex({account:'alpha',prompt:'private',dependsOn:['upstream']},{upstream:'confidential'},
-    {cwd:process.cwd(),onProfile:()=>false,onReady:()=>assert.fail('不应开启轮次')})
+    {cwd:process.cwd(),memory:{verify(){}},onProfile:()=>false,onReady:()=>assert.fail('不应开启轮次')})
   child.stdout.write(JSON.stringify({id:1,result:{}})+'\n')
   child.stdout.write(JSON.stringify({id:2,result:{thread:{id:'t'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})+'\n')
   await assert.rejects(result,{code:'POOL_REVOKED_BEFORE_TURN'})
@@ -261,27 +264,60 @@ test('Worker 线程初始化后授权撤销，禁止发送任务正文和上游�
   assert.doesNotMatch(JSON.stringify(packets),/private|confidential/)
 })
 
-test('Codex 调用固定账号和只读参数，提示及上游内容经 stdin 传递', async t => {
-  const exec = childProcess.execFile
-  t.mock.method(childProcess, 'execFile', (file, args, options, callback) => {
-    assert.equal(file, 'codex')
-    assert.deepEqual(args, ['-c', 'cli_auth_credentials_store="keyring"', 'exec', '--sandbox', 'read-only', '--ephemeral', '-'])
-    assert.equal(options.env.CODEX_HOME, accountEnv('alpha').CODEX_HOME)
+test('Codex 临时线程固定账号和只读策略，提示及上游资料只经 stdin 传递',async t=>{
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const packets=[]
+  child.stdin.on('data',data=>packets.push(JSON.parse(data)))
+  child.stdin.on('end',()=>child.emit('close',0))
+  t.mock.method(childProcess,'spawn',(file,args,options)=>{
+    assert.equal(file,'codex')
+    assert.deepEqual(args,['-c','cli_auth_credentials_store="keyring"','app-server','--listen','stdio://'])
+    assert.deepEqual(options.stdio,['pipe','pipe','ignore'])
+    assert.equal(options.env.CODEX_HOME,accountEnv('alpha').CODEX_HOME)
     assert.ok(!options.shell)
-    return exec(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], options, callback)
+    return child
   })
-  const task = { account: 'alpha', prompt: '合并两个报告', dependsOn: ['one', 'two'] }
-  const inputs = { one: '审查 A', two: '审查 B\n"$HOME"' }
-  const output = await runCodex(task, inputs)
-  assert.ok(output.startsWith(task.prompt))
-  assert.ok(output.endsWith(JSON.stringify(inputs)))
+  const task={account:'alpha',prompt:'合并两个报告',dependsOn:['one','two']}
+  const inputs={one:'审查 A',two:'审查 B\n"$HOME"'}
+  const result=runCodex(task,inputs,{cwd:process.cwd(),memory:{verify(){},open(){}}})
+  const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
+  send({id:1,result:{}})
+  const {sandbox,approvalPolicy,ephemeral}=packets.at(-1).params
+  assert.deepEqual({sandbox,approvalPolicy,ephemeral},{sandbox:'read-only',approvalPolicy:'never',ephemeral:true})
+  assert.doesNotMatch(JSON.stringify(packets),/合并两个报告|审查 A/)
+  send({id:2,result:{thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  const {text}=packets.at(-1).params.input[0]
+  assert.ok(text.startsWith(task.prompt))
+  assert.ok(text.endsWith(JSON.stringify(inputs)))
+  send({id:3,result:{turn:{id:'t'}}})
+  send({method:'item/completed',params:{threadId:'th',turnId:'t',item:{type:'agentMessage',text:'汇总'}}})
+  send({method:'turn/completed',params:{threadId:'th',turn:{id:'t',status:'completed'}}})
+  assert.equal(await result,'汇总')
 })
 
-test('子进程报错时不把 stderr 里的敏感内容写入结果', async t => {
-  const exec = childProcess.execFile
-  t.mock.method(childProcess, 'execFile', (file, args, options, callback) =>
-    exec(process.execPath, ['-e', 'console.error("private"); process.exitCode = 1'], options, callback)
-  )
-  await assert.rejects(runCodex({ account: 'alpha', prompt: 'test', dependsOn: [] }, {}),
-    { message: 'Codex 执行失败 (1)' })
+test('App Server 失败时不把协议错误中的敏感内容写入结果',async t=>{
+  const {send,done}=memoryWorker(t)
+  send({id:4,error:{message:'private'}})
+  await assert.rejects(done,{message:'Codex App Server 请求失败，请检查登录状态和版本'})
+})
+
+test('缺少上下文通道时在启动执行器之前拒绝任务',async t=>{
+  t.mock.method(childProcess,'spawn',()=>assert.fail('没有执行上下文时禁止启动'))
+  await assert.rejects(runCodex({account:'alpha',prompt:'private',dependsOn:[]},{}),/缺少执行上下文/)
+})
+
+test('格式异常的最终消息不作为报告交付',async t=>{
+  const {notify,done}=memoryWorker(t)
+  notify('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:{private:true}}})
+  await assert.rejects(done,{code:'EXECUTION_UNCERTAIN'})
+})
+
+test('撤权后的迟到报告和本地工具请求均不再生效',async t=>{
+  const {memory,update,tool,packets,final,saved}=memoryWorker(t)
+  memory.usage=()=>{throw Object.assign(new Error('已撤权'),{code:'MEM_REVOKED'})}
+  update()
+  tool()
+  assert.equal(packets.at(-1).error.code,-32601)
+  assert.deepEqual(saved,[])
+  await assert.rejects(final(),/授权已失效/)
 })

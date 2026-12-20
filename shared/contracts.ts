@@ -1,10 +1,10 @@
 export type Message = { role: string; text: string; delivery?: string }
 export type Usage = {
-  used?: number
-  capacity?: number
-  threshold?: number
+  used?: number | null
+  capacity?: number | null
+  threshold?: number | null
   state?: string
-  version?: number
+  version?: number | null
   generation?: number
   restoredVersion?: number
   recovery?: string
@@ -45,11 +45,11 @@ export type Task = PlanTask & {
   evidence?: string[]
   handoff?: {
     original: string
-    successor?: string
+    successor?: string | null
     state: string
     cause: string
     epoch: number
-    progressVersion?: number
+    progressVersion?: number | null
   }
   allocation?: string
   budget?: Record<string, number>
@@ -57,17 +57,17 @@ export type Task = PlanTask & {
   costs?: {
     minutes: number
     slot: string
-    actual?: number
-    predicted?: number
+    actual?: number | null
+    predicted?: number | null
     source: string
     count: number
-    low?: number
-    high?: number
+    low?: number | null
+    high?: number | null
     floor: number
     learnable: number
-    started?: number
-    delta?: number
-    ended?: number
+    started?: number | null
+    delta?: number | null
+    ended?: number | null
     resets: number
     pending: number
     future: number
@@ -158,23 +158,23 @@ export type Account = {
   occupancy: string
   identityVerified: boolean
   sharedWith: string[]
-  interruptedOperation?: string
+  interruptedOperation?: string | null
   poolWeight: number
-  quota?: {
+  quota?: null | {
     checkedAt: number
-    observedAt?: number
+    observedAt?: number | null
     partial: boolean
     status: string
     unavailable: boolean
     expired: boolean
     blocked: boolean
-    inventory?: {
+    inventory?: null | {
       models: string[] | null
       servers: { name: string; connected: boolean; tools: number }[] | null
     }
     buckets: {
       limitId: string
-      reason?: string
+      reason?: string | null
       windows: {
         type: string
         windowDurationMins: number

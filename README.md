@@ -140,7 +140,7 @@ Host 按最近一次模型调用的 token 数估算占用。默认触发点取�
 | `npm test` | 离线回归测试 |
 | `npm run test:development` | 本机 Codex 对接回环模拟模型，验证写入、原进程退出后接替与双复核 |
 
-后端使用 Node.js ESM。运行时源码按模块迁入 TypeScript，迁移期由同一次编译处理剩余 JS 文件。测试和便携包均使用编译结果。要单独运行某个测试文件，先执行 `npm run build:runtime`。桌面命令、消息与状态定义见[共享契约](shared/contracts.ts)。运行时仍负责校验外部输入、权限与目标版本。
+后端源码统一使用严格模式 TypeScript。构建时编译为 Node.js ESM，测试和便携包均使用同一份编译结果。普通会话、总 Agent 和 Worker 都通过 [Codex 适配器](src/codex.ts)启动独立的 `codex app-server` 临时线程，执行契约见[适配器注册表](src/agents.ts)。要单独运行某个测试文件，先执行 `npm run build:runtime`。桌面命令、消息与状态定义见[共享契约](shared/contracts.ts)。运行时仍负责校验外部输入、权限与目标版本。
 
 [客户端界面](client/app.tsx) · [窗口主进程](client/main.cjs) · [桌面桥接](src/desktop.ts) · [共享主机](src/host.ts) · [构建脚本](client/build.mjs)
 

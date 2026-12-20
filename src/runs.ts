@@ -1,6 +1,6 @@
 import type { TaskSpec, RunRow, DispatchRow, DispatchPhase, Baseline, RunPlan, DynamicPlan, HandoffPolicy, Control, ReportInput, TaskRow, RepoRow, AccountRow } from './domain.js'
 import type { Store } from './store.js'
-import { failure, isDynamic, taskOf } from './domain.js'
+import { reportInputs, failure, isDynamic, taskOf } from './domain.js'
 import { randomUUID } from 'node:crypto'
 import { digest } from './store.js'
 import { accountKey } from './workflow.js'
@@ -24,7 +24,7 @@ export function getRun(db: Store, project: string, id: string) {
   return row
 }
 
-export function createRun(db: Store, project: string, tasks: TaskSpec[], goal: string, requestId: string, hash: string, repositories: Baseline[], expected?: number, dynamic = false, review=false, handoff?: HandoffPolicy, changes?: ReturnType<typeof import("./worktrees.js").developmentPlan>) {
+export function createRun(db: Store, project: string, tasks: TaskSpec[], goal: string, requestId: string, hash: string, repositories: Baseline[], expected?: number, dynamic = false, review=false, handoff?: HandoffPolicy, changes?: import('./worktrees.js').ChangeSet) {
   const config = policy(db, project)
   if (expected != null && expected !== config.version) throw new Error('STALE_POLICY')
   const id = randomUUID()
@@ -145,7 +145,7 @@ export function deferForQuota(db: Store,id: string,revokedBeforeTurn=false) {
   advance(db,d.run_id)
 }
 
-export function claim(db: Store, run: RunRow, task: TaskSpec, reservations: unknown[]=[]) {
+export function claim(db: Store, run: RunRow, task: TaskSpec, reservations: import('./ledger.js').Reservation[]=[]) {
   if (!db.get(`SELECT 1 FROM tasks t JOIN runs r USING(run_id) WHERE run_id=? AND t.task_id=?
     AND r.state='running' AND t.status='ready' AND r.plan_version=?`, run.run_id, task.id, run.plan_version)) {
     throw new Error('STALE_TARGET')
@@ -188,9 +188,9 @@ export function prepare(db: Store, id: string) {
     if (item.answerDispatch) verifyRules(db,d.project_id,item.answerDispatch)
     verifyRules(db,d.project_id,item.dispatchId)
   }
-  if (task.automatic) task.account=d.account
+  if (!task.automatic && task.account!==d.account) throw new Error('任务账号与派发不一致')
   const inputs = new Map<string,string>()
-  const expected: ReportInput[] = JSON.parse(d.inputs_json)
+  const expected = reportInputs(d.inputs_json)
   for (const input of db.all<{needs_id:string;source_dispatch_id:string;report_version:number;account:string;payload_digest:string;output:string}>(`SELECT i.needs_id,i.source_dispatch_id,i.report_version,d.account,r.output,r.payload_digest FROM dispatch_inputs i
     JOIN dispatches d ON i.source_dispatch_id=d.dispatch_id JOIN reports r ON r.dispatch_id=d.dispatch_id
     AND r.version=i.report_version WHERE i.dispatch_id=?`, id)) {
@@ -211,7 +211,7 @@ export function prepare(db: Store, id: string) {
     VALUES(?,?,'worker',?,?,?,?,'starting',?)`, randomUUID(),d.project_id,d.run_id,id,d.agent,d.account,Date.now())
   transition(db,id,'starting')
   db.event(d.run_id, 'dispatch.starting', { ownerId: db.ownerId }, id)
-  return { task, inputs: Object.fromEntries(inputs), cwd: config.root }
+  return { task:{...task,account:d.account}, inputs: Object.fromEntries(inputs), cwd: config.root }
 }
 
 // Called inside settle's transaction. A decision and all its dispatchable work commit together.
@@ -378,7 +378,7 @@ export function control(db: Store, project: string, command: Control) {
       const config = policy(db, project)
       if (!run.policy_json || JSON.parse(run.policy_json).version !== config.version) throw new Error('策略已变化，不能直接继续')
       const saved = db.all<RepoRow>('SELECT * FROM run_repositories WHERE run_id=? ORDER BY repo_id', id)
-      if (!saved.length || saved.length !== repos.length || saved.some((s,i) =>
+      if (!repos || !saved.length || saved.length !== repos.length || saved.some((s,i) =>
         s.binding_version !== repos[i].binding_version || s.checkout_path !== repos[i].checkout_path ||
         s.base_ref !== repos[i].ref || s.dirty !== repos[i].dirty)) throw new Error('仓库基线已变化')
       if (!db.get(`SELECT 1 FROM tasks t LEFT JOIN dispatches d ON t.run_id=d.run_id AND t.task_id=d.task_id
@@ -387,7 +387,9 @@ export function control(db: Store, project: string, command: Control) {
       }
       next = 'running'
     } else if (action === 'retry' && ['running','paused'].includes(next)) {
+      if (!taskId) throw new Error('STALE_TARGET')
       if (db.get('SELECT 1 FROM handoffs WHERE run_id=? AND task_id=?',id,taskId)) throw new Error('接替任务不可直接重试，请核对后重新发起')
+      if (!dispatchId) throw new Error('STALE_TARGET')
       const d = db.get<DispatchRow>('SELECT * FROM dispatches WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1', id, taskId)
       if (!d || d.dispatch_id !== dispatchId || d.phase !== 'failed' || !d.released_at ||
           expectedStatus !== 'failed' || !evidence?.trim()) throw new Error('STALE_TARGET')
@@ -412,6 +414,7 @@ export function control(db: Store, project: string, command: Control) {
       db.run(`UPDATE tasks SET status='cancelled',version=version+1 WHERE run_id=? AND status IN ('pending','ready','running','waiting','approval')
         AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.run_id=tasks.run_id AND d.task_id=tasks.task_id AND d.released_at IS NULL)`, id)
     } else if (action === 'resolve') {
+      if (!dispatchId) throw new Error('需要待核对派发和已确认停止的证据')
       const d = db.get<DispatchRow>("SELECT * FROM dispatches WHERE run_id=? AND dispatch_id=? AND phase='uncertain' AND released_at IS NULL", id, dispatchId)
       if (!d || d.task_id !== taskId || expectedStatus !== 'uncertain' || !evidence?.trim()) throw new Error('需要待核对派发和已确认停止的证据')
       release(db, d, 'failed', 'operator-confirmed')

@@ -1,7 +1,14 @@
+import type { Store } from './store.js'
+import type { AccountRow } from './domain.js'
+import type { Expected } from './protocol.js'
+import type { Observation } from './quota.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { checkName } from './workflow.js'
 import { quotaView, saveObservation } from './quota.js'
 import { attachBalances } from './ledger.js'
+
+export type AccountTarget = {runId:string;sessionId?:string} | {runId?:string;sessionId:string}
+type Pin = {account_id:string;version:number}
 
 export const accountSchema = `
 CREATE TABLE managed_accounts (
@@ -23,47 +30,49 @@ CREATE TABLE session_accounts (
   account_id TEXT NOT NULL REFERENCES managed_accounts(account_id), version INTEGER NOT NULL
 );`
 
-const current = (db,key) => db.get("SELECT * FROM managed_accounts WHERE account_key=? AND state!='removed'", key)
+const current = (db: Store,key:string) => db.get<AccountRow>("SELECT * FROM managed_accounts WHERE account_key=? AND state!='removed'", key)
 
-export function checkSelection(db,account,expected) {
+export function checkSelection(db: Store,account: unknown,expected: Expected) {
   checkName(account)
   const a = current(db,'codex:'+account)
-  if (expected.instance !== db.ownerId || (a?.account_id ?? null) !== expected.accountId ||
+  if (expected.instance !== db.ownerId || (a?.account_id ?? null) !== (expected.accountId ?? null) ||
       (a?.version ?? 0) !== expected.bindingVersion) throw new Error('账号已变化，请重新选择后再操作')
 }
 
-function register(db, key, enabled) {
+function register(db: Store, key: string, enabled: boolean) {
   const existing = current(db,key)
   if (existing) return existing
   db.run("INSERT INTO managed_accounts(account_id,account_key,version,state,health) VALUES(?,?,1,?,'unknown')",
     randomUUID(),key,enabled ? 'enabled' : 'disabled')
-  return current(db,key)
+  const created=current(db,key)
+  if (!created) throw new Error('账号登记未完成')
+  return created
 }
 
 // Two aliases of the same verified user compete for the same execution slot.
 // Keep the alias claim itself for recovery, including after an interrupted login.
-export function occupied(db,key) {
-  return db.get(`SELECT c.* FROM claims c WHERE c.account_key=? OR c.account_key IN (
+export function occupied(db: Store,key: string) {
+  return db.get<{kind:string;holder:string;account_key:string;uncertain:number}>(`SELECT c.* FROM claims c WHERE c.account_key=? OR c.account_key IN (
     SELECT b.account_key FROM managed_accounts a JOIN managed_accounts b USING(identity_hash)
     WHERE a.account_key=? AND a.state!='removed' AND b.state!='removed') LIMIT 1`,key,key)
 }
 
-export function listAccounts(db) {
-  return db.all("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key").map(a => {
+export function listAccounts(db: Store) {
+  return db.all<AccountRow>("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key").map(a => {
     const [agent,account] = a.account_key.split(':')
     const claim = occupied(db,a.account_key)
     return { agent, account, accountId:a.account_id, bindingVersion:a.version, quota:attachBalances(db,quotaView(a)),
       interruptedOperation:claim?.uncertain && claim.kind==='account' && claim.account_key===a.account_key
         ? claim.holder : null,
       state:a.state, health:a.health, identityVerified:!!a.identity_hash && a.health==='signed-in',
-      sharedWith:a.identity_hash ? db.all(`SELECT account_key FROM managed_accounts
+      sharedWith:a.identity_hash ? db.all<{account_key:string}>(`SELECT account_key FROM managed_accounts
         WHERE identity_hash=? AND account_id!=? AND state!='removed' ORDER BY account_key`,
         a.identity_hash,a.account_id).map(row=>row.account_key) : [],
       occupancy:claim?.uncertain ? 'uncertain' : claim?.kind ?? 'idle' }
   })
 }
 
-export function changeAccount(db,account,remove) {
+export function changeAccount(db: Store,account: string,remove: boolean) {
   checkName(account)
   const key = 'codex:' + account
   const a = current(db,key)
@@ -78,7 +87,7 @@ export function changeAccount(db,account,remove) {
   return { account, accountId:a.account_id, state:remove ? 'removed' : 'disabled' }
 }
 
-export function acquireAccount(db,account,operation) {
+export function acquireAccount(db: Store,account: string,operation: string) {
   checkName(account)
   const key = 'codex:' + account
   if (occupied(db,key)) throw new Error('账号占用中或待核对')
@@ -99,21 +108,21 @@ export function acquireAccount(db,account,operation) {
   return { holder }
 }
 
-export function accountLease(db,holder) {
-  const lease = db.get(`SELECT c.account_key,a.operation FROM claims c LEFT JOIN managed_accounts a
+export function accountLease(db: Store,holder: string) {
+  const lease = db.get<{account_key:string;operation:string|null}>(`SELECT c.account_key,a.operation FROM claims c LEFT JOIN managed_accounts a
     ON a.account_key=c.account_key AND a.state!='removed' WHERE c.holder=? AND c.kind='account' AND c.uncertain=0`,holder)
   if (!lease) throw new Error('原账号占用已失效')
   return lease
 }
 
 // Never persist the raw provider user ID, email, access tokens or CLI output.
-function identityHash(key, observation) {
+function identityHash(key: string, observation: Observation | null | undefined) {
   const id = observation?.userId
   if (typeof id !== 'string' || !id.trim()) return null
   return createHash('sha256').update(JSON.stringify([key.split(':')[0],id])).digest('hex')
 }
 
-export function releaseAccount(db,holder,observation) {
+export function releaseAccount(db: Store,holder: string,observation: Observation | null | undefined) {
   const {account_key:key,operation} = accountLease(db,holder)
   let error
   if (operation === 'import' && !observation?.loggedIn) {
@@ -122,8 +131,9 @@ export function releaseAccount(db,holder,observation) {
     error = '无法确认受管目录中的登录身份，未导入账号'
   } else if (operation) {
     const a = current(db,key)
+    if (!a) throw new Error("原账号已不存在")
     let {state,version,identity_hash:identity} = a
-    let health = a.health === 'signed-out' ? 'signed-out' : 'unknown'
+    let health: AccountRow['health'] = a.health === 'signed-out' ? 'signed-out' : 'unknown'
     const observed = identityHash(key,observation)
     if (operation === 'logout' && observation?.loggedIn === false) {
       health = 'signed-out'
@@ -151,7 +161,7 @@ export function releaseAccount(db,holder,observation) {
   return { released:true, error }
 }
 
-export function checkEnabled(db,key) {
+export function checkEnabled(db: Store,key: string) {
   const a = current(db,key)
   if (a && (a.state !== 'enabled' || a.operation)) {
     throw Object.assign(new Error('账号已停用、正在变更或绑定已过期，请确认后重新提交'),{code:'STALE_ACCOUNT'})
@@ -159,19 +169,18 @@ export function checkEnabled(db,key) {
   return a
 }
 
-/** @param {{runId?: string, sessionId?: string}} target */
-export function pinAccount(db,key,target) {
+export function pinAccount(db: Store,key: string,target: AccountTarget) {
   const {runId,sessionId}=target
   const a = checkEnabled(db,key) ?? register(db,key,true)
   if (runId) db.run('INSERT INTO run_accounts VALUES(?,?,?,?)',runId,key,a.account_id,a.version)
-  else db.run('INSERT INTO session_accounts VALUES(?,?,?)',sessionId,a.account_id,a.version)
+  else if (sessionId) db.run('INSERT INTO session_accounts VALUES(?,?,?)',sessionId,a.account_id,a.version)
+  else throw new Error('缺少账号绑定目标')
 }
 
-/** @param {{runId?: string, sessionId?: string}} target */
-export function checkBinding(db,key,target) {
+export function checkBinding(db: Store,key: string,target: AccountTarget) {
   const {runId,sessionId}=target
-  const pin = runId ? db.get('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key)
-    : db.get('SELECT * FROM session_accounts WHERE session_id=?',sessionId)
+  const pin = runId ? db.get<Pin>('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key)
+    : sessionId && db.get<Pin>('SELECT * FROM session_accounts WHERE session_id=?',sessionId)
   const a = checkEnabled(db,key)
   if (!a || !pin || pin.account_id !== a.account_id || pin.version !== a.version) {
     throw Object.assign(new Error('账号绑定已过期或缺少历史绑定，请确认后重新提交'),{code:'STALE_ACCOUNT'})
@@ -179,7 +188,7 @@ export function checkBinding(db,key,target) {
   return a
 }
 
-export function verifyIdentity(db,key,target,observation,prior) {
+export function verifyIdentity(db: Store,key: string,target: AccountTarget,observation: Observation | null | undefined,prior: AccountRow) {
   const a = checkBinding(db,key,target)
   const identity = identityHash(key,observation)
   if (!observation?.loggedIn || (a.identity_hash && identity !== a.identity_hash)) {
@@ -196,7 +205,7 @@ export function verifyIdentity(db,key,target,observation,prior) {
   }
 }
 
-export function updateObservation(db,prior,observation) {
+export function updateObservation(db: Store,prior: AccountRow,observation: Observation | null | undefined) {
   const a = current(db,prior.account_key)
   if (!a || a.account_id!==prior.account_id || a.version!==prior.version || a.operation ||
       a.state!=='enabled' || a.identity_hash!==prior.identity_hash) return '账号绑定已变化，已忽略旧观测'

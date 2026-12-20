@@ -1,14 +1,14 @@
+export type Sample = {actual:number; predicted:number|null; base:number|null}
 // Costs are percentage points of ONE metered window. No token conversion.
-export function budgetOf(input) {
+export function budgetOf(input: unknown) {
   if (input == null) return null
   if (typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(k=>!['primary','secondary','buffer'].includes(k))) throw new Error('无效额度预算')
-  /** @type {Record<string,number>} */
-  const result = {}
+  const result: Record<string,number> = {}
   for (const key of ['primary','secondary','buffer']) {
-    const value = input[key]
+    const value:unknown = (input as Record<string,unknown>)[key]
     if (value == null) continue
-    if (!Number.isInteger(value) || value < (key==='buffer' ? 0 : 1) || value>100)
+    if (typeof value!=='number' || !Number.isInteger(value) || value < (key==='buffer' ? 0 : 1) || value>100)
       throw new Error('额度上界应为 1 到 100 的整数百分点，安全余量可为 0')
     result[key] = value
   }
@@ -21,13 +21,13 @@ export function budgetOf(input) {
   return result
 }
 
-function quantile(values,p) {
+function quantile(values: number[],p: number) {
   return values[Math.ceil(values.length*p)-1]
 }
 
 // Replay the actual decisions, including their original unadjusted forecasts.
 // The floor survives changes to the rolling 20-sample window.
-export function estimate(history,upper=null) {
+export function estimate(history: Sample[],upper: number|null=null) {
   let floor=0,miss=0,streak=0
   for (const {actual,predicted,base} of history) {
     if (base==null || predicted==null) continue
@@ -50,8 +50,8 @@ export function estimate(history,upper=null) {
     source:upper && upper>=(high ?? 0) ? 'bound' : !count ? 'unknown' : count<20 ? 'max':'p90'}
 }
 
-export function replay(actuals,upper=null) {
-  const history=[]
+export function replay(actuals: number[],upper: number|null=null) {
+  const history: (Sample & ReturnType<typeof estimate>)[]=[]
   for (const actual of actuals) {
     if (!Number.isFinite(actual) || actual<=0 || actual>100) continue
     const forecast=estimate(history,upper)

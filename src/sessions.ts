@@ -1,7 +1,7 @@
-import type { SubmitRequest, Plan, RunPlan, TurnRow, ChatTurn, TaskRow, DispatchRow, ReportInput, RepoRow } from './domain.js'
+import type { SubmitRequest, Plan, RunPlan, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
 import type { Task, Session, Entry, State } from '../shared/contracts.js'
 import type { Store } from './store.js'
-import { failure } from './domain.js'
+import { reportInputs, failure } from './domain.js'
 import { changesView } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { checkName } from './workflow.js'
@@ -68,6 +68,7 @@ export function prepareTurn(db: Store, turn: ChatTurn) {
   }
   let report
   if (turn.source_run_id) {
+    if (!turn.source_dispatch || !turn.source_version) throw new Error('缺少上游派发')
     verifyRules(db,turn.project_id,turn.source_dispatch)
     if (!hasAccess(db,turn.source_dispatch)) throw new Error('原账号池授权已撤销，未发送')
     const row = db.get<{output:string;payload_digest:string}>(`SELECT r.output,r.payload_digest FROM reports r JOIN dispatches d USING(dispatch_id)
@@ -115,7 +116,7 @@ export function inspect(db: Store, project: string, id: string) {
   const tasks = plan.tasks.map(task => {
     const current = db.get<TaskRow>('SELECT * FROM tasks WHERE run_id=? AND task_id=?', id, task.id)
     if (!current) throw new Error('任务记录缺失')
-    const data: Task & {grants?:string[]} = { ...task, status: current.status, version: current.version }
+    const data: Task & {grants?:string[]} = { ...task, account: task.account??"自动分配", status: current.status, version: current.version }
     delete data.grants
     if (plan.handoff) {
       const move=db.get<NonNullable<Task["handoff"]>>(`SELECT h.original,h.cause,h.state,h.epoch,h.progress_version progressVersion,
@@ -145,7 +146,7 @@ export function inspect(db: Store, project: string, id: string) {
       data.dispatchId = d.dispatch_id
       data.costs = inspectBudget(db,d.dispatch_id)
       data.phase = d.phase
-      data.inputs = (JSON.parse(d.inputs_json) as ReportInput[]).map(i => ({ id: i.taskId, dispatchId: i.dispatchId, reportVersion: i.reportVersion }))
+      data.inputs = reportInputs(d.inputs_json).map(i => ({ id: i.taskId, dispatchId: i.dispatchId, reportVersion: i.reportVersion }))
       const r = db.get<{output:string;version:number}>('SELECT * FROM reports WHERE dispatch_id=?', d.dispatch_id)
       if (r) { data.output = r.output; data.reportVersion = r.version }
       if (d.phase === 'uncertain') data.diagnostic = '启动或退出未确认，保留资源等待核对'
@@ -157,7 +158,7 @@ export function inspect(db: Store, project: string, id: string) {
   const dispatches = db.all<DispatchRow>('SELECT * FROM dispatches WHERE run_id=? ORDER BY rowid', id).map(d => ({
     dispatchId:d.dispatch_id, taskId:d.task_id, agent:d.agent, account:d.account,
     status:d.phase === 'reported' ? 'completed' : d.phase,
-    inputDispatchIds:Object.fromEntries((JSON.parse(d.inputs_json) as ReportInput[]).map(i => [i.taskId,i.dispatchId]))
+    inputDispatchIds:Object.fromEntries(reportInputs(d.inputs_json).map(i => [i.taskId,i.dispatchId]))
   }))
   return { runId: id, projectId: project, state: run.state, planVersion: run.plan_version,
     changes:plan.tasks[0]?.files ? changesView(db,run) : undefined,
@@ -217,7 +218,8 @@ export function snapshot(db: Store, project: string, id: string | null | undefin
       if (direct.state !== 'idle') busy = id
     }
   }
+  const templates = plan.tasks.map(task=>({...task,account:task.account??"自动分配"}))
   return { instance: db.ownerId, revision: db.revision, project: config.name, projectId: project, archived:config.state === 'archived',
     repositories:db.all<{id:string;path:string}>('SELECT repo_id id,checkout_path path FROM repositories WHERE project_id=? ORDER BY repo_id',project),
-    policyVersion: config.version, live, busy, accounts: [...new Set(plan.tasks.map(t => t.account))], plan: plan.tasks, sessions, session }
+    policyVersion: config.version, live, busy, accounts: [...new Set(templates.map(t => t.account))], plan: templates, sessions, session }
 }

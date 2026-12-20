@@ -1,7 +1,7 @@
-import { getAgent } from './agents.js'
+import { getAgent, type AgentAdapter } from './agents.js'
 
-function demoDecision(round) {
-  const worker = (id,goal,dependsOn=[]) => ({id,goal,scope:'read-only',dependsOn,
+function demoDecision(round=0) {
+  const worker = (id:string,goal:string,dependsOn:string[]=[]) => ({id,goal,scope:'read-only',dependsOn,
     acceptance:'列明依据和未验证项',deliverable:'简短核查报告'})
   if (!round) return {action:'add',reason:'先分别检查实现与测试覆盖。',tasks:[
     {...worker('design','检查模块调用关系'),review:'independent'},
@@ -12,44 +12,47 @@ function demoDecision(round) {
     evidence:['design','coverage','verify'],memory:{topic:'核查流程',body:'对实现和测试覆盖的分歧，补充最小只读复现步骤。'}}
 }
 
-export function resolveDemoAgent(name) {
+export function resolveDemoAgent(name:string):AgentAdapter {
   const { capabilities } = getAgent(name)
   return {
     capabilities,
-    manageAccount() {},
-    execute(task, inputs, { demoInteractive, onReady, onMessage, memory, handoff, workspace } = {}) {
+    manageAccount() { return undefined },
+    execute(task, inputs, { demoInteractive, onReady, onMessage, memory, handoff, workspace }) {
+      const source=handoff && 'save' in handoff ? handoff : undefined
+      const target=handoff && 'claim' in handoff ? handoff : undefined
       if (task.files || task.writer || task.candidateReview) return new Promise(resolve=>setTimeout(resolve,80)).then(()=>{
-        if (handoff?.claim) handoff.confirm(handoff.claim().ack)
+        if (target) target.confirm(target.claim().ack)
         if (task.writer) {
+          if (!workspace) throw new Error('缺少演示工作区')
           workspace.write({content:'NexCode sample · '+task.id+'\n'})
           return '演示改动已写入独立样例仓库。未运行项目测试。'
         }
         if (task.candidateReview) return 'PASS\n离线模拟复核，仅用于演示差异与审批。'
         return JSON.stringify(task.round ? {action:'finish',answer:'样例差异已准备好，请核对后决定是否合入演示仓库。',evidence:['review-1','review-2']} :
-          {action:'add',reason:'按授权文件分工，完成后独立复核。',tasks:task.files.map(f=>({goal:'写入示例到 '+f.file}))})
+          {action:'add',reason:'按授权文件分工，完成后独立复核。',tasks:(task.files ?? []).map(f=>({goal:'写入示例到 '+f.file}))})
       })
       if (task.coordinator || task.acceptance) {
-        if (handoff?.save && (task.id==='coverage' || task.id==='coord-1')) {
+        if (source && (task.id==='coverage' || task.id==='coord-1')) {
           return new Promise(resolve=>setTimeout(resolve,450)).then(async()=>{
             memory.open('demo-source-'+task.id,'demo-turn')
             if (task.coordinator) throw Object.assign(new Error('模拟额度耗尽'),{code:'USAGE_LIMIT'})
-            await handoff.save({mode:'request',completed:'已核对正常路径',pending:'异常路径待验证',nextAction:'检查取消分支'})
+            await source.save({mode:'request',completed:'已核对正常路径',pending:'异常路径待验证',nextAction:'检查取消分支'})
             throw Object.assign(new Error('模拟主动交接'),{code:'HANDOFF_STOPPED'})
           })
         }
-        if (task.replyTo) return new Promise(resolve=>setTimeout(()=>resolve(JSON.stringify({
+        if (task.replyTo) return new Promise<string>(resolve=>setTimeout(()=>resolve(JSON.stringify({
           action:'reply',answer:'覆盖异常分支，标明无法实际验证的路径。'})),1000))
-        if (task.id==='design' && !task.resumed) return new Promise(resolve=>setTimeout(()=>resolve(JSON.stringify({
+        if (task.id==='design' && !task.resumed) return new Promise<string>(resolve=>setTimeout(()=>resolve(JSON.stringify({
           action:'ask',to:'coordinator',question:'异常分支也要核对吗？',progress:'已梳理主要调用关系，待确认核查范围。'})),400))
         const output = task.coordinator ? JSON.stringify(demoDecision(task.round)) :
           '模拟核查 · ' + task.title + (task.dependsOn.length ? '，已读取 ' + Object.keys(inputs).join('、') : '')
-        if (!demoInteractive && !handoff?.claim) return output
+        if (!demoInteractive && !target) return output
         return Promise.resolve().then(()=>{
           // Exercise the same Host-side ownership checks, after the dispatch is active.
           memory?.open('demo-'+task.id,'demo-turn')
-          if (handoff?.claim) handoff.confirm(handoff.claim().ack)
+          if (target) target.confirm(target.claim().ack)
           const requestId=memory?.usage({modelContextWindow:100000,last:{totalTokens:task.id==='verify'?72000:24000}})
-          if (requestId) memory.save({requestId,goal:task.title,completed:['已核对模拟报告'],
+          if (requestId) memory.save({requestId,goal:task.title ?? task.id,completed:['已核对模拟报告'],
             evidence:task.dependsOn,decisions:[],pending:['核对异常路径'],inFlight:[],nextAction:'核对后交付模拟结论'})
           if (requestId) {
             const next=memory.rotate(task.prompt)
@@ -58,7 +61,7 @@ export function resolveDemoAgent(name) {
             next.confirm(task.prompt,claim.confirm)
             next.usage({modelContextWindow:100000,last:{totalTokens:9000}})
           }
-          return new Promise(resolve=>setTimeout(()=>resolve(output),800))
+          return new Promise<string>(resolve=>setTimeout(()=>resolve(output),800))
         })
       }
       const report = task.dependsOn.length
@@ -66,10 +69,10 @@ export function resolveDemoAgent(name) {
         : `模拟报告 ${task.id} (${task.account})`
       if (!demoInteractive) return report
       return new Promise(resolve => {
-        const notes = []
-        onReady(text => {
+        const notes:string[] = []
+        onReady?.(async text => {
           notes.push(text)
-          onMessage('离线演示已收到补充要求。')
+          onMessage?.('离线演示已收到补充要求。')
         })
         setTimeout(() => resolve([report, ...notes.map(text => '模拟介入：' + text)].join('\n')), 12000)
       })

@@ -1,7 +1,7 @@
 import type { AccountOperation, DesktopCommand, State } from '../shared/contracts.js'
 import type { Control, Plan, SubmitRequest } from './domain.js'
 
-type Expected = { accountId?:string; bindingVersion:number; instance:string }
+export type Expected = { accountId?:string; bindingVersion:number; instance:string }
 type Scoped = { projectId?:string }
 type AccountAction = {account:string; expected:Expected}
 type ReadState = { action:'state'; plan:Plan; id?:string|null; ownerId?:string|null; revision?:number }
@@ -13,7 +13,7 @@ export type HostCommand = Scoped & (
   | ReadState
   | Control
   | {action:'policy'|'history'|'runs'|'backup'|'claims'|'accounts'}
-  | {action:'configure'; requestId:string; expectedPolicyVersion:number; settings:object}
+  | {action:'configure'; requestId:string; expectedPolicyVersion:number; settings:import('./projects.js').Settings}
   | {action:'inspect'|'inspectCluster'|'recover'; runId:string}
   | {action:'events'; runId:string; sessionId?:string; after?:number}
   | {action:'receipt'; scope:string; requestId:string}
@@ -30,7 +30,7 @@ export type Request = HostCommand | (Scoped & (
   | {action:'hello'}
   | {action:'projects'}
   | {action:'preview'|'import';path:string;directoryId?:string}
-  | {action:'relocate';projectId:string;path:string;requestId:string;expectedPolicyVersion:number}
+  | {action:'relocate';projectId:string;path:string;directoryId?:string;requestId:string;expectedPolicyVersion:number}
   | {action:'shutdown'; ownerId:string}
 ))
 type Submitted = {id:string}

@@ -1,3 +1,6 @@
+import type { DispatchRow } from './domain.js'
+import { reportInputs } from './domain.js'
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -10,11 +13,13 @@ import { memorySchema } from './mem.js'
 import { recoverySchema } from './memory-store.js'
 import { handoffSchema } from './handoff.js'
 
+type SqlRow = Record<string,SQLOutputValue>
+
 const schemaVersion = 13
 const changesSchema = 'CREATE TABLE changes(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), body TEXT NOT NULL)'
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
-export const digest = input => createHash('sha256').update(input).digest('hex')
+export const digest = (input:string|Buffer) => createHash('sha256').update(input).digest('hex')
 
 export const baseSchema = `CREATE TABLE projects (
   project_id TEXT PRIMARY KEY NOT NULL,
@@ -186,22 +191,18 @@ CREATE INDEX thread_history ON turns(session_id);
 CREATE INDEX active_tasks ON tasks(status,run_id);
 `
 
-function migrate(store) {
+function migrate(store: Store) {
   const { db } = store
-  const version = store.get('PRAGMA user_version').user_version
-  if (version > schemaVersion || version < 0) throw new Error('不支持的数据库版本 ' + version)
+  const version = store.get<{user_version:number}>('PRAGMA user_version')?.user_version
+  if (version===undefined || !Number.isSafeInteger(version) || version > schemaVersion || version < 0) throw new Error('不支持的数据库版本 ' + version)
   if (!version && store.get("SELECT 1 FROM sqlite_master WHERE type='table'")) throw new Error('拒绝覆盖未登记的数据库')
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
       db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema][n - 1])
       if (n === 2) {
-        for (const d of store.all('SELECT * FROM dispatches')) {
-          const list = JSON.parse(d.inputs_json)
-          if (!Array.isArray(list)) throw new Error('输入清单不是数组')
-          for (const { taskId, dispatchId, reportVersion } of list) {
-            if (typeof taskId !== 'string' || !taskId || typeof dispatchId !== 'string' || !dispatchId ||
-                !Number.isSafeInteger(reportVersion) || reportVersion <= 0) throw new Error('无效的输入引用')
+        for (const d of store.all<DispatchRow>('SELECT * FROM dispatches')) {
+          for (const { taskId, dispatchId, reportVersion } of reportInputs(d.inputs_json)) {
             store.run('INSERT INTO dispatch_inputs VALUES(?,?,?,?,?,?)',
               d.run_id, d.task_id, d.dispatch_id, taskId, dispatchId, reportVersion)
           }
@@ -211,7 +212,7 @@ function migrate(store) {
           WHERE i.dispatch_id IS NULL LIMIT 1`)
         if (missing) throw new Error('输入清单缺少上游报告')
       }
-      if (store.get('PRAGMA foreign_key_check') || store.get('PRAGMA integrity_check').integrity_check !== 'ok') {
+      if (store.get('PRAGMA foreign_key_check') || store.get('PRAGMA integrity_check')?.integrity_check !== 'ok') {
         throw new Error('数据库完整性校验失败')
       }
       db.exec('PRAGMA user_version=' + n)
@@ -221,7 +222,12 @@ function migrate(store) {
 
 // A separate, permanently open transaction owns the scheduler. Business writes are short.
 export class Store {
-  constructor(dir) {
+  readonly dir?:string
+  readonly ownerId:string
+  readonly db:DatabaseSync
+  private readonly lock?:DatabaseSync
+
+  constructor(dir?:string) {
     this.dir = dir
     this.ownerId = randomUUID()
     try {
@@ -229,7 +235,7 @@ export class Store {
         mkdirSync(dir, { recursive: true, mode: 0o700 })
         this.lock = new DatabaseSync(join(dir, 'owner.sqlite'))
         try { this.lock.exec('BEGIN IMMEDIATE') } catch (e) {
-          if (e.errcode === 5) throw new Error('SCHEDULER_BUSY')
+          if (e instanceof Error && 'errcode' in e && e.errcode===5) throw new Error('SCHEDULER_BUSY')
           throw e
         }
       }
@@ -243,14 +249,24 @@ export class Store {
     }
   }
 
-  /** @template Row @returns {Row | undefined} */
-  get(sql, ...args) { return this.db.prepare(sql).get(...args) }
-  /** @template Row @returns {Row[]} */
-  all(sql, ...args) { return this.db.prepare(sql).all(...args) }
-  run(sql, ...args) { return this.db.prepare(sql).run(...args) }
-  get revision() { return Number(this.get("SELECT value FROM metadata WHERE key='revision'").value) }
+  get<Row=SqlRow>(sql:string, ...args:SQLInputValue[]):Row|undefined {
+    return this.db.prepare(sql).get(...args) as Row|undefined
+  }
 
-  transaction(fn, bump = false) {
+  all<Row=SqlRow>(sql:string, ...args:SQLInputValue[]):Row[] {
+    return this.db.prepare(sql).all(...args) as Row[]
+  }
+
+  run(sql:string, ...args:SQLInputValue[]) { return this.db.prepare(sql).run(...args) }
+
+  get revision() {
+    const row=this.get<{value:string}>("SELECT value FROM metadata WHERE key='revision'")
+    const value=Number(row?.value)
+    if (!Number.isSafeInteger(value) || value<0) throw new Error('运行记录版本无效')
+    return value
+  }
+
+  transaction<T>(fn:()=>T, bump = false):T {
     if (this.lock && this.lock.isTransaction === false) throw new Error('调度权已丢失')
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -264,34 +280,34 @@ export class Store {
     }
   }
 
-  /** @template T @param {() => T} fn @returns {T} */
-  write(fn) { return this.transaction(fn, true) }
+  write<T>(fn:()=>T) { return this.transaction(fn, true) }
 
-  /** @param {string | null} [dispatch] @returns {number} */
-  event(id, kind, details = {}, dispatch = null) {
-    const sequence = this.get('SELECT coalesce(max(sequence),0)+1 n FROM events WHERE run_id=?', id).n
+  event(id:string, kind:string, details:object = {}, dispatch:string|null = null) {
+    const sequence = this.get<{n:number}>('SELECT coalesce(max(sequence),0)+1 n FROM events WHERE run_id=?', id)!.n
     this.run('INSERT INTO events VALUES(?,?,?,?,?)', id, sequence, dispatch, kind, JSON.stringify(details))
     return sequence
   }
 
-  /** @template T, P
-   * @param {(hash:string, prepared:P) => T} fn
-   * @param {() => P} [prepare]
-   * @returns {T}
-   */
-  receipt(project, scope, requestId, payload, fn, prepare) {
+  receipt<T extends object>(project:string, scope:string, requestId:string, payload:unknown,
+    fn:(hash:string)=>T): T
+  receipt<T extends object,P>(project:string, scope:string, requestId:string, payload:unknown,
+    fn:(hash:string,prepared:P)=>T, prepare:()=>P): T
+  receipt<T extends object,P>(project:string, scope:string, requestId:string, payload:unknown,
+    fn:(hash:string,prepared:P)=>T, prepare?:()=>P): T {
     if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 200) throw new Error('缺少有效 requestId')
     const hash = digest(JSON.stringify(payload))
-    const saved = this.get('SELECT * FROM receipts WHERE project_id=? AND scope=? AND request_id=?', project, scope, requestId)
+    const saved = this.get<{decision:string;digest:string}>('SELECT * FROM receipts WHERE project_id=? AND scope=? AND request_id=?', project, scope, requestId)
     if (saved) {
       if (saved.digest !== hash) throw new Error('REQUEST_CONFLICT')
-      return JSON.parse(saved.decision)
+      const decision=JSON.parse(saved.decision)
+      if (!decision || typeof decision!=='object' || Array.isArray(decision)) throw new Error('请求回执格式错误')
+      return decision as T
     }
     // The owner serializes commands. Never keep the write transaction open
     // across external account checks or repository inspection.
     const prepared = prepare?.()
     return this.write(() => {
-      const result = fn(hash, prepared)
+      const result = fn(hash, prepared as P)
       this.run('INSERT INTO receipts VALUES(?,?,?,?,?)', project, requestId, scope, hash, JSON.stringify(result))
       return result
     })
@@ -313,11 +329,11 @@ export class Store {
   }
 }
 
-function checkCopy(file) {
+function checkCopy(file: string) {
   const copy = new DatabaseSync(file, { readOnly:true })
   try {
-    const version = copy.prepare('PRAGMA user_version').get().user_version
-    if (version < 1 || version > schemaVersion || copy.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok' ||
+    const version = copy.prepare('PRAGMA user_version').get()?.user_version
+    if (typeof version!=='number' || version < 1 || version > schemaVersion || copy.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' ||
         copy.prepare('PRAGMA foreign_key_check').get()) throw new Error('副本版本或完整性异常')
     const positions = copy.prepare('SELECT run_id,max(sequence) sequence FROM events GROUP BY run_id ORDER BY run_id').all()
     const runs = copy.prepare('SELECT run_id,state FROM runs ORDER BY run_id').all()
@@ -328,12 +344,13 @@ function checkCopy(file) {
 }
 
 // Inspection never installs a backup over live data or starts a scheduler.
-export function inspectBackup(file) {
+export function inspectBackup(file: string) {
   const manifest = JSON.parse(readFileSync(file + '.json', 'utf8'))
-  if (manifest.digest !== digest(readFileSync(file))) throw new Error('备份内容与清单不匹配')
+  if (!manifest || typeof manifest!=='object' || manifest.digest !== digest(readFileSync(file))) throw new Error('备份内容与清单不匹配')
   if (!Array.isArray(manifest.attachments) || manifest.attachments.length) throw new Error('附件缺失或未核实，不能恢复')
   const info = checkCopy(file)
-  if (manifest.version !== info.version || JSON.stringify(manifest.positions) !== JSON.stringify(info.positions)) {
+  if (manifest.version !== info.version || JSON.stringify(manifest.positions) !== JSON.stringify(info.positions) ||
+      JSON.stringify(manifest.runs) !== JSON.stringify(info.runs)) {
     throw new Error('备份位置或版本不匹配')
   }
   return { ...info, readOnly:true, requiresReconciliation:true, warning:'备份后可能已发生启动、撤权或交付，禁止自动续跑' }

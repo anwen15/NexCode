@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2023",
+    "target": "ES2024",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "types": [
@@ -9,8 +9,6 @@
     "rootDir": ".",
     "outDir": "dist/backend",
     "strict": true,
-    "allowJs": true,
-    "checkJs": false,
     "noEmitOnError": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -18,7 +16,6 @@
   },
   "include": [
     "src/*.ts",
-    "src/*.js",
     "shared/*.ts",
     "support/contract-check.ts"
   ]

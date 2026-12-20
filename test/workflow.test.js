@@ -5,7 +5,7 @@ import { fixture, simulate } from '../support/host-fixture.mjs'
 import { parsePlan } from '../dist/backend/src/workflow.js'
 import { accountEnv } from '../dist/backend/src/codex.js'
 
-async function runPlan(tasks, execute) {
+async function runTasks(tasks, execute) {
   return (await simulate({tasks},execute)).results
 }
 
@@ -36,7 +36,7 @@ test('不同账号并发，同账号串行，汇总只接收声明的直接依�
   const started = []
   let finishLeft
   const left = new Promise(resolve => { finishLeft = resolve })
-  const result = runPlan(tasks, ({ id }, inputs) => {
+  const result = runTasks(tasks, ({ id }, inputs) => {
     started.push(id)
     if (id === 'left') return left
     if (id === 'lead') return JSON.stringify(inputs)
@@ -59,7 +59,7 @@ test('不同 Agent 下同名账号互不阻塞，依赖结果可以跨 Agent 传
   const started = []
   let release
   const wait = new Promise(resolve => { release = resolve })
-  const report = runPlan(tasks, async ({ id, agent }, inputs) => {
+  const report = runTasks(tasks, async ({ id, agent }, inputs) => {
     started.push(id)
     if (id === 'first') await wait
     return id === 'lead' ? JSON.stringify(inputs) : agent
@@ -77,7 +77,7 @@ test('上游失败只阻断关联分支，空结果视为失败', async () => {
     task('final', 'a', 'dependent'), task('dependent', 'b', 'broken'),
     task('broken', 'a'), task('ok', 'a'), task('empty', 'b')
   ] })
-  const result = await runPlan(tasks, ({ id }) => {
+  const result = await runTasks(tasks, ({ id }) => {
     if (id === 'broken') throw new Error('offline')
     return id === 'empty' ? ' ' : id
   })

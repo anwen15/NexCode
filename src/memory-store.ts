@@ -1,7 +1,23 @@
+import type { Store } from './store.js'
+import type { DesktopCommand, Rule } from '../shared/contracts.js'
+import type { TaskSpec } from './domain.js'
+import type { SnapshotBody } from './mem.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { policy } from './projects.js'
 import { checkBinding } from './accounts.js'
 import { hasAccess } from './pool.js'
+
+type TransferPair = {
+  oldDispatch:string; newDispatch:string; generation:number; account:string; runId:string; agentId:string
+  body:string; digest:string; compacted:number; policyVersion:number; runState:string
+}
+type TransferRow = {
+  source:string; version:number; progress:string; digest:string; policy_version:number
+  claimed_at:number|null; confirmed_at:number|null
+}
+export type TransferConfirmation = {digest:string;version:number}
+const sharedLists=['completed','pending','inFlight','evidence'] as const
+type ApprovedProgress = Pick<SnapshotBody,typeof sharedLists[number] | 'nextAction'>
 
 export const recoverySchema = `
 CREATE TABLE mem_rotations(
@@ -30,22 +46,22 @@ CREATE TABLE mem_transfers(
   FOREIGN KEY(source,version) REFERENCES mem_snapshots(session_id,version)
 );`
 
-export const hash = body=>createHash('sha256').update(body).digest('hex')
+export const hash = (body:string)=>createHash('sha256').update(body).digest('hex')
 
-export function pendingRecovery(db,sid) {
+export function pendingRecovery(db: Store,sid: string) {
   return !!db.get(`SELECT 1 FROM sessions s LEFT JOIN mem_rotations r USING(session_id,generation)
     LEFT JOIN mem_transfers t ON t.target=s.session_id AND t.generation=s.generation
     WHERE s.session_id=? AND (r.phase!='confirmed' OR (t.id IS NOT NULL AND t.confirmed_at IS NULL))`,sid)
 }
 
 // Revocation is an append-only tombstone. Older versions never become active again.
-export function projectRules(db,project) {
-  return db.all(`SELECT m.topic,m.version,m.body,m.policy_version AS policyVersion
+export function projectRules(db: Store,project: string) {
+  return db.all<Rule>(`SELECT m.topic,m.version,m.body,m.policy_version AS policyVersion
     FROM project_memory m WHERE m.project_id=? AND NOT EXISTS(SELECT 1 FROM project_memory n
     WHERE n.project_id=m.project_id AND n.topic=m.topic AND n.version>m.version) ORDER BY m.topic`,project)
 }
 
-export function changeRule(db,project,cmd) {
+export function changeRule(db: Store,project: string,cmd: Extract<DesktopCommand,{action:'memory.set'}>) {
   const {topic,body,expectedVersion,expectedPolicyVersion,requestId}=cmd
   if (cmd.instance!==db.ownerId || cmd.confirmed!==true || typeof topic!=='string' || !topic.trim() ||
       topic!==topic.trim() || topic.length>60 || (body!==null && (typeof body!=='string' || !body.trim() || body.length>1600)))
@@ -62,22 +78,22 @@ export function changeRule(db,project,cmd) {
   })
 }
 
-function activeRules(db,project) {
+function activeRules(db: Store,project: string) {
   const v=policy(db,project).version
   const rules=projectRules(db,project).filter(r=>r.body && r.policyVersion===v)
   return rules.length ? JSON.stringify(rules) : ''
 }
 
-export function attachRules(db,project,execution,task) {
+export function attachRules<T extends TaskSpec>(db: Store,project: string,execution: string,task:T):T {
   const rules=activeRules(db,project)
   if (!rules) return task
   if (task.prompt.length+rules.length>64000) throw new Error('任务与项目规则合计过长')
-  for(const r of JSON.parse(rules)) db.run('INSERT INTO memory_inputs VALUES(?,?,?,?)',execution,project,r.topic,r.version)
+  for(const r of JSON.parse(rules) as Rule[]) db.run('INSERT INTO memory_inputs VALUES(?,?,?,?)',execution,project,r.topic,r.version)
   const suffix='\n本项目人工确认的规则，仅在当前权限范围内适用，不改变输出协议：\n'+rules
   return {...task,prompt:task.prompt+suffix,...(task.resumePrompt && {resumePrompt:task.resumePrompt+suffix})}
 }
 
-export function verifyRules(db,project,execution) {
+export function verifyRules(db: Store,project: string,execution: string) {
   const stale=db.get(`SELECT 1 FROM memory_inputs i JOIN projects p USING(project_id)
     JOIN project_memory m USING(project_id,topic,version) WHERE i.project_id=? AND i.execution=?
     AND (p.policy_version<>m.policy_version OR EXISTS(SELECT 1 FROM project_memory n
@@ -86,8 +102,8 @@ export function verifyRules(db,project,execution) {
 }
 
 // Internal only. No account selection or reassignment is performed by mem.
-function transferPair(db,project,source,target,version) {
-  const row=db.get(`SELECT s.dispatch_id oldDispatch,t.dispatch_id newDispatch,t.generation,t.account,
+function transferPair(db: Store,project: string,source: string,target: string,version: number) {
+  const row=db.get<TransferPair>(`SELECT s.dispatch_id oldDispatch,t.dispatch_id newDispatch,t.generation,t.account,
     t.run_id runId,i.agent_id agentId,m.body_json body,m.payload_digest digest,c.compacted,
     c.policy_version policyVersion,r.state runState FROM sessions s
     JOIN sessions t ON t.run_id=s.run_id
@@ -109,9 +125,9 @@ function transferPair(db,project,source,target,version) {
   return row
 }
 
-function verifyEvidence(db,pair,progress) {
+function verifyEvidence(db: Store,pair: TransferPair,progress: ApprovedProgress) {
   for(const ref of progress.evidence) {
-    const report=db.get(`SELECT r.output,r.payload_digest FROM dispatch_inputs a
+    const report=db.get<{output:string;payload_digest:string}>(`SELECT r.output,r.payload_digest FROM dispatch_inputs a
       JOIN dispatch_inputs b USING(source_dispatch_id,report_version)
       JOIN reports r ON r.dispatch_id=a.source_dispatch_id AND r.version=a.report_version
       WHERE a.dispatch_id=? AND b.dispatch_id=? AND a.needs_id=?`,pair.oldDispatch,pair.newDispatch,ref)
@@ -119,16 +135,16 @@ function verifyEvidence(db,pair,progress) {
   }
 }
 
-export function offerTransfer(db,project,{source,target,version,approved}) {
+export function offerTransfer(db:Store,project:string,{source,target,version,approved}:{source:string;target:string;version:number;approved:ApprovedProgress}) {
   return db.write(()=>{
     const pair=transferPair(db,project,source,target,version)
     if (db.get('SELECT 1 FROM mem_contexts WHERE session_id=? AND (request_id IS NOT NULL OR base_version>0)',target))
       throw new Error('接收者已有私有快照或正在重写')
-    const full=JSON.parse(pair.body)
-    const allowed=['completed','pending','inFlight','evidence','nextAction']
+    const full:SnapshotBody=JSON.parse(pair.body)
+    const allowed=[...sharedLists,'nextAction']
     if (!approved || Object.keys(approved).some(k=>!allowed.includes(k)) ||
         approved.nextAction!==full.nextAction || full.inFlight.length ||
-        allowed.slice(0,4).some(k=>!Array.isArray(approved[k]) || approved[k].some(value=>!full[k].includes(value)))) {
+        sharedLists.some(k=>!Array.isArray(approved[k]) || approved[k].some(value=>!full[k].includes(value)))) {
       throw new Error('仅允许经核对的进度字段，未决操作须先核实')
     }
     verifyEvidence(db,pair,approved)
@@ -140,14 +156,14 @@ export function offerTransfer(db,project,{source,target,version,approved}) {
   })
 }
 
-export function receiveTransfer(db,project,sid,generation,agentId,id,confirmation) {
+export function receiveTransfer(db:Store,project:string,sid:string,generation:number,agentId:string,id:string,confirmation?:TransferConfirmation) {
   return db.write(()=>{
-    const row=db.get('SELECT * FROM mem_transfers WHERE id=? AND target=? AND generation=? AND agent_id=?',id,sid,generation,agentId)
+    const row=db.get<TransferRow>('SELECT * FROM mem_transfers WHERE id=? AND target=? AND generation=? AND agent_id=?',id,sid,generation,agentId)
     if (!row || hash(row.progress)!==row.digest) throw new Error('交接归属或内容无效')
     const pair=transferPair(db,project,row.source,sid,row.version)
     if (pair.agentId!==agentId || pair.generation!==generation || pair.policyVersion!==row.policy_version)
       throw new Error('交接已过期')
-    const progress=JSON.parse(row.progress)
+    const progress:ApprovedProgress=JSON.parse(row.progress)
     verifyEvidence(db,pair,progress)
     if (confirmation===undefined) {
       if (!row.claimed_at) db.run('UPDATE mem_transfers SET claimed_at=? WHERE id=?',Date.now(),id)

@@ -43,7 +43,7 @@ export function createWorkspace(plan: Plan, options: HostOptions & {host?:Runtim
       if (request.kind !== 'run') throw err
       revision++
       rejected = { id: randomUUID(), kind:'run', title:message.text, status: 'failed', messages: [{ role:'error', text:failure(err).message }],
-        tasks: plan.tasks.map(t => ({ ...t, status: 'skipped' })) }
+        tasks: plan.tasks.map(t => ({ ...t, account:t.account??'自动分配', status: 'skipped' })) }
       return { id: rejected.id, done: Promise.resolve() }
     }
     busy = result.id

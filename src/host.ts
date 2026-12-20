@@ -5,7 +5,7 @@ import type { HostCommand } from './protocol.js'
 import { developmentPlan, openTree, finishTree, reviewInput, changeCommand, repositoryRoot } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { Store } from './store.js'
-import { getAgent, checkCapabilities } from './agents.js'
+import { getAgent, checkCapabilities, type AgentAdapter, type Steer } from './agents.js'
 import { inspectCluster, markUncertain, transition } from './cluster.js'
 import { resolveDemoAgent } from './demo.js'
 import { accountKey, parsePlan } from './workflow.js'
@@ -14,10 +14,10 @@ import { checkWaits } from './inbox.js'
 import { authorizeHandoff, handoffChannel, prepareStandby } from './handoff.js'
 import { memoryChannel } from './mem.js'
 import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
-import { accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts,
+import { type AccountTarget, accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts,
   checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
 import { baselines, configure, policy } from './projects.js'
-import { snapshotOf } from './quota.js'
+import { snapshotOf, readObservation, type QuotaSnapshot } from './quota.js'
 import { quote, startBudget, matchProfile, confirmBudget } from './ledger.js'
 import { budgetOf } from './estimation.js'
 import { authorizePool, changeMember, choose, evaluate, hasAccess, leadTask, members,
@@ -25,39 +25,20 @@ import { authorizePool, changeMember, choose, evaluate, hasAccess, leadTask, mem
 import { createRun, getRun, claim, deferForQuota, prepare, control, settle, advance } from './runs.js'
 import { createTurn, prepareTurn, finishTurn, turnEvent, snapshot, inspect } from './sessions.js'
 
-type Identity = Pick<TaskSpec,'agent'|'account'>
-type AccountTarget = {runId?:string;sessionId?:string}
-type Quota = NonNullable<Account['quota']>
-type Steer = (text:string)=>Promise<unknown>
+type Identity = {agent:string; account:string}
+type Quota = QuotaSnapshot
 type ScheduledRun = RunRow & {tasks:TaskSpec[];lead?:TaskSpec;protected?:boolean}
-type Adapter = {
-  manageAccount(action:'status',account:string):void
-  readIdentity?(account:string,scope:'quota'|'full'|'identity'):Promise<unknown>
-  execute(task:TaskSpec,inputs:Record<string,string>,options:{
-    cwd:string
-    demoInteractive?:boolean
-    handoff?:ReturnType<typeof handoffChannel>
-    workspace?:ReturnType<typeof openTree>
-    memory:ReturnType<typeof memoryChannel>
-    beforeResume():Promise<void>
-    onRotating?():void
-    onProfile?(model:string,effort:string):false|void
-    onLimitsChanged?():void
-    onReady?(send:Steer):void
-    onMessage?(text:string):void
-  }):unknown
-}
 export type HostOptions = {
   dir?:string
   live?:boolean
-  resolveAgent?:(name:string)=>Adapter
+  resolveAgent?:(name:string)=>AgentAdapter
   onFatal?:(error:unknown)=>void
 }
 
 export class RuntimeHost {
   readonly db: Store
   readonly live: boolean
-  private readonly resolve: (name:string)=>Adapter
+  private readonly resolve: (name:string)=>AgentAdapter
   private readonly onFatal?: HostOptions['onFatal']
   readonly active = new Set<string>()
   private readonly workers = new Map<string,Steer>()
@@ -112,11 +93,12 @@ export class RuntimeHost {
     const view:State = {...snapshot(this.db, project, id, plan, this.live),workerInput:true,projectRules:projectRules(this.db,project)}
     if (this.live) {
       this.checkAccountClients()
-      const managed:Account[] = listAccounts(this.db)
-      view.managedAccounts = managed
-      const pool:{account_id:string;weight:number}[]=members(this.db,project)
+      const pool=members(this.db,project)
       view.poolVersion=poolVersion(pool)
-      for (const a of managed) a.poolWeight=pool.find(m=>m.account_id===a.accountId)?.weight ?? 0
+      const managed:Account[] = listAccounts(this.db).map(a=>({
+        ...a,poolWeight:pool.find(m=>m.account_id===a.accountId)?.weight ?? 0
+      }))
+      view.managedAccounts = managed
       const now = Date.now()
       for (const a of managed) {
         if (!a.quota) continue
@@ -220,7 +202,7 @@ export class RuntimeHost {
     }, () => {
       if (expectedPolicyVersion != null && config.version !== expectedPolicyVersion) throw new Error('STALE_POLICY')
       if (command.bindings) {
-        const requested:(Identity & {id?:string;budget?:TaskSpec['budget']})[] = tasks ?? [{agent:'codex',account:account??''}]
+        const requested:(Pick<TaskSpec,"agent"|"account"> & {id?:string;budget?:TaskSpec['budget']})[] = tasks ?? [{agent:'codex',account:account??''}]
         if (!Array.isArray(command.bindings) || command.bindings.length!==requested.length ||
             command.bindings.some(b=>!b || typeof b!=='object')) throw new Error('请逐项核对账号')
         for (const task of requested) {
@@ -242,13 +224,14 @@ export class RuntimeHost {
       }
       if (!tasks) return
       const unique = new Map(tasks.filter(t=>!t.automatic).map(t => [accountKey(t), t]))
-      const adapters=new Map<string,Adapter>()
+      const adapters=new Map<string,AgentAdapter>()
       for (const t of tasks) {
         if (!adapters.has(t.agent)) adapters.set(t.agent,this.resolve(t.agent))
         checkCapabilities(t,adapters.get(t.agent))
       }
       for (const [key,t] of unique) {
         checkEnabled(db,key)
+        if (!t.account) throw new Error('缺少固定账号')
         if (!occupied(db,key)) adapters.get(t.agent)!.manageAccount('status', t.account)
       }
       const repos=baselines(db, project)
@@ -380,7 +363,7 @@ export class RuntimeHost {
         const {holder,success} = message
         const lease = accountLease(db,holder)
         const finish = (observation?:unknown) => {
-          const result = db.write(() => releaseAccount(db,holder,observation))
+          const result = db.write(() => releaseAccount(db,holder,readObservation(observation)))
           this.accountClients.delete(holder)
           this.wake()
           return result
@@ -453,7 +436,7 @@ export class RuntimeHost {
     const request = Promise.resolve().then(()=>this.resolve(agent).readIdentity?.(alias,'full'))
       .catch(()=>null).then(observation=>{
         if (this.closed) return {error:'主机已关闭'}
-        const error = this.db.write(()=>updateObservation(this.db,a,observation))
+        const error = this.db.write(()=>updateObservation(this.db,a,readObservation(observation)))
         if (!error) {
           const observer=this.handoffObservers.get(key)
           if (observer) observer()
@@ -511,7 +494,7 @@ export class RuntimeHost {
       const key = 'codex:' + t.account
       if (occupied(db,key)) continue
       const claimed = db.write(() => {
-        try { checkBinding(db,key,{runId:t.source_run_id,sessionId:t.session_id}) }
+        try { checkBinding(db,key,{runId:t.source_run_id??undefined,sessionId:t.session_id}) }
         catch (cause) {
           const error = failure(cause)
           if (error.code !== 'STALE_ACCOUNT') throw error
@@ -542,7 +525,8 @@ export class RuntimeHost {
       deadline=Math.min(deadline,checkWaits(db,r,plan,Date.now()))
       runs.push(r)
       r.lead=leadTask(r.tasks.filter(t=>!t.replyTo))
-      if (r.lead) r.protected=db.write(()=>protectLead(db,r,r.lead,schedule))
+      const lead=r.lead
+      if (lead) r.protected=db.write(()=>protectLead(db,r,lead,schedule))
     }
     if (Number.isFinite(deadline)) this.inboxTimer=setTimeout(()=>this.wake(),Math.max(1,deadline-Date.now())).unref()
     for (const r of runs) {
@@ -608,7 +592,7 @@ export class RuntimeHost {
     }
   }
 
-  async verifyAccount(adapter: Adapter,binding: Identity,target: AccountTarget) {
+  async verifyAccount(adapter: AgentAdapter,binding: Identity,target: AccountTarget) {
     const key = accountKey(binding)
     const prior = checkBinding(this.db,key,target)
     let observation
@@ -624,12 +608,12 @@ export class RuntimeHost {
       throw error
     }
     if (this.closed) return
-    const error = this.db.write(() => verifyIdentity(this.db,key,target,observation,prior))
+    const error = this.db.write(() => verifyIdentity(this.db,key,target,readObservation(observation),prior))
     if (error) throw new Error(error)
     return checkBinding(this.db,key,target)
   }
 
-  async beforeResume(adapter: Adapter,binding: Identity,target: AccountTarget) {
+  async beforeResume(adapter: AgentAdapter,binding: Identity,target: AccountTarget) {
     if (this.closed) throw new Error('主机已经关闭')
     const account=await this.verifyAccount(adapter,binding,target)
     if (this.closed || (account && snapshotOf(account)?.blocked)) throw new Error('恢复前账号不可用或额度已受限')
@@ -637,7 +621,7 @@ export class RuntimeHost {
 
   async execute(id: string, runId: string) {
     const db = this.db
-    let running:unknown, account:AccountRow|undefined, handoff:ReturnType<typeof handoffChannel>, observerKey:string|undefined, workspace:ReturnType<typeof openTree>|undefined
+    let running:ReturnType<AgentAdapter['execute']>, account:AccountRow|undefined, handoff:ReturnType<typeof handoffChannel>, observerKey:string|undefined, workspace:ReturnType<typeof openTree>|undefined
     try {
       const binding = db.get<Identity>("SELECT agent,account FROM dispatches WHERE dispatch_id=? AND phase='claimed'", id)
       if (!binding) return
@@ -798,7 +782,7 @@ export class RuntimeHost {
     let output:string|undefined, error:string|undefined, account:AccountRow|undefined
     try {
       const adapter = this.resolve('codex')
-      const target = {runId:t.source_run_id,sessionId:t.session_id}
+      const target = {runId:t.source_run_id??undefined,sessionId:t.session_id}
       account = await this.verifyAccount(adapter,{agent:'codex',account:t.account},target)
       if (this.closed) return
       const prepared = prepareTurn(db,t)

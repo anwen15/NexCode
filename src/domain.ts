@@ -2,7 +2,8 @@ import type { Binding, DesktopCommand, Item, PlanTask, TaskStatus } from '../sha
 import type { Store } from './store.js'
 
 export type FileScope = {repo:string; file:string}
-export type TaskSpec = PlanTask & {
+export type TaskSpec = Omit<PlanTask,'account'> & {
+  account:string|null
   automatic?:boolean
   grants?:string[]
   resumed?:boolean
@@ -64,14 +65,29 @@ export type DispatchRow = {
   inputs_json:string; owner_id:string; released_at:string|null; started_at:number
 }
 export type ReportInput = {taskId:string; dispatchId:string; reportVersion:number}
+
+// The same persisted references are consumed by migration, dispatch and inspection.
+export function reportInputs(json:string):ReportInput[] {
+  const list:unknown=JSON.parse(json)
+  if (!Array.isArray(list)) throw new Error('输入清单不是数组')
+  for (const item of list) {
+    if (!item || typeof item.taskId!=='string' || !item.taskId ||
+        typeof item.dispatchId!=='string' || !item.dispatchId ||
+        !Number.isSafeInteger(item.reportVersion) || item.reportVersion<=0)
+      throw new Error('无效的输入引用')
+  }
+  return list
+}
 export type AccountRow = {
-  account_id:string; account_key:string; version:number; operation:string|null; state:string; health:string
+  account_id:string; account_key:string; version:number; operation:string|null
+  state:'enabled'|'disabled'|'removed'; health:'unknown'|'signed-in'|'signed-out'|'changed'
+  identity_hash:string|null; observation_json:string|null
 }
 export type TurnRow = {
   turn_id:string; session_id:string; state:string; input:string; output:string|null; error:string|null
 }
 export type ChatTurn = TurnRow & {
-  project_id:string; account:string; source_run_id?:string; source_dispatch?:string; source_version?:number
+  project_id:string; account:string; source_run_id:string|null; source_dispatch:string|null; source_version:number|null
 }
 export type RepoRow = {repo_id:string; checkout_path:string; binding_version:number; dirty:number; base_ref:string|null}
 export type Baseline = Omit<RepoRow,'base_ref'> & {ref:string|null}

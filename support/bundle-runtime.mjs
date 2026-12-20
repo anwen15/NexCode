@@ -36,6 +36,7 @@ const modules = [
 export function bundleRuntime(destination) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('请在 Windows x64 上构建客户端')
   const runtime = join(destination, 'runtime')
+  rmSync(join(runtime, 'src'), { recursive: true, force: true })
   mkdirSync(join(runtime, 'src'), { recursive: true })
   mkdirSync(join(runtime, 'examples'), { recursive: true })
   const license = join(runtime, 'LICENSE-node.txt')
@@ -72,7 +73,6 @@ export function bundleRuntime(destination) {
   if (!current || !existsSync(node)) copyFileSync(process.execPath, node)
   writeFileSync(version, process.version)
   writeFileSync(join(runtime, 'package.json'), '{"private":true,"type":"module"}\n')
-  for (const retired of ['cli.js', 'runtime.js']) rmSync(join(runtime, 'src', retired), { force: true })
   for (const name of modules) copyFileSync(join(root, 'dist', 'backend', 'src', name + '.js'), join(runtime, 'src', name + '.js'))
   copyFileSync(join(root, 'examples', 'review.json'), join(runtime, 'examples', 'review.json'))
 }

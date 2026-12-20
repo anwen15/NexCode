@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { readLimits, quotaView, inventory } from '../dist/backend/src/quota.js'
+import { readLimits, quotaView, inventory, readObservation } from '../dist/backend/src/quota.js'
 import { readIdentity } from '../dist/backend/src/codex.js'
 import { getAgent, checkCapabilities } from '../dist/backend/src/agents.js'
 
@@ -24,6 +24,17 @@ test('按计量项读取多个窗口，兼容旧版且不重复计算镜像，�
   assert.equal(readLimits({rateLimits:{primary:week}}).buckets[0].limitId,'codex')
   assert.equal(readLimits({rateLimits:{primary:{...week,usedPercent:'100'}}}),null)
   assert.equal(readLimits({rateLimits:{primary:{...week,resetsAt:Date.now()}}}),null)
+})
+
+test('忽略观测中的非清单字段，拒绝损坏的已存额度窗口',()=>{
+  assert.equal(readObservation({loggedIn:'true'}),null)
+  const sample=readObservation({loggedIn:true,inventory:{
+    model:'test',effort:'medium',models:['test',null],privateField:'private',
+    servers:[{name:'docs',connected:true,tools:3,token:'secret'}]
+  }})
+  assert.deepEqual(sample.inventory,{model:'test',effort:'medium',models:['test'],servers:[{name:'docs',connected:true,tools:3}]})
+  const account={version:1,observation_json:JSON.stringify({bindingVersion:1,buckets:[{limitId:'codex',windows:[{}]}]})}
+  assert.throws(()=>quotaView(account),/额度观测记录无效/)
 })
 
 test('重置时间按秒处理，到期后标记过期，换绑后读不到旧快照',()=>{

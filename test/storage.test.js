@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Store, baseSchema, inspectBackup } from '../dist/backend/src/store.js'
 import { inspectCluster } from '../dist/backend/src/cluster.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { policy, registerProject } from '../dist/backend/src/projects.js'
 
 const sources = [
   { taskId:'a',dispatchId:'da',reportVersion:1 },
@@ -31,6 +34,58 @@ function v1(t, inputs) {
   db.close()
   return { dir, file }
 }
+
+test('v12 备份副本升级保留账号绑定、会话和回执，重复提交不创建新派发',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-backup-upgrade-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
+  const source=new RuntimeHost({dir:join(dir,'source')})
+  const project=registerProject(source.db,process.cwd())
+  const request={kind:'run',requestId:'before-upgrade',text:'review',plan:{tasks:[
+    {id:'review',account:'alpha',prompt:'review'}
+  ]}}
+  let id,backup,prior
+  try {
+    id=source.submit(project,request).id
+    for (let i=0;i<200 && source.active.size+Number(!!source.scheduled)>0;i++) await delay(10)
+    assert.equal(source.command(project,{action:'inspect',runId:id}).state,'completed')
+    prior=source.db.get('SELECT d.dispatch_id,s.session_id,a.account_id,a.version FROM dispatches d JOIN sessions s USING(dispatch_id) JOIN run_accounts a ON d.run_id=a.run_id')
+    assert.ok(prior.account_id)
+    source.db.db.exec('DROP TABLE changes; PRAGMA user_version=12;')
+    backup=source.db.backup()
+  } finally {source.close()}
+  const restored=mkdtempSync(join(dir,'restored-'))
+  copyFileSync(backup,join(restored,'workspace.sqlite'))
+  const host=new RuntimeHost({dir:restored})
+  try {
+    assert.equal(host.db.get('PRAGMA user_version').user_version,13)
+    assert.equal(host.submit(project,request).id,id)
+    const view=host.command(project,{action:'inspectCluster',runId:id})
+    const [attempt]=view.roles.find(r=>r.taskId==='review').history
+    assert.equal(attempt.accountId,prior.account_id)
+    assert.equal(attempt.bindingVersion,prior.version)
+    assert.equal(attempt.sessionId,prior.session_id)
+    assert.equal(attempt.dispatchId,prior.dispatch_id)
+    assert.equal(host.db.get('SELECT count(*) n FROM dispatches').n,1)
+    assert.equal(host.db.get('SELECT count(*) n FROM changes').n,0)
+    assert.equal(host.db.get('SELECT count(*) n FROM pool_members').n,0)
+    assert.equal(inspectBackup(backup).version,12)
+  } finally {host.close()}
+})
+
+test('持久化策略与回执损坏时拒绝继续，不重新执行操作',()=>{
+  const db=new Store()
+  try {
+    const project=registerProject(db,process.cwd())
+    db.write(()=>db.run('UPDATE projects SET policy_json=? WHERE project_id=?','{"allowCrossAccount":"false"}',project))
+    assert.throws(()=>policy(db,project),/无效的项目配置/)
+    let calls=0
+    const command=()=>db.receipt(project,'test','id',[],()=>({attempt:++calls}))
+    command()
+    db.write(()=>db.run("UPDATE receipts SET decision='null'"))
+    assert.throws(command,/回执格式错误/)
+    assert.equal(calls,1)
+  } finally {db.close()}
+})
 
 test('v12 → v13 备份旧库，历史运行不取得写入权',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v12-'))
@@ -168,6 +223,8 @@ test('过高版本拒绝写入，旧副本只能核对，缺失附件与损坏�
   assert.throws(()=>inspectBackup(backup),/附件/)
   writeFileSync(path,JSON.stringify({...info,digest:'wrong'}))
   assert.throws(()=>inspectBackup(backup),/清单/)
+  writeFileSync(path,JSON.stringify({...info,runs:[]}))
+  assert.throws(()=>inspectBackup(backup),/位置或版本/)
   store.db.exec('PRAGMA user_version=99')
   store.close()
   assert.throws(()=>new Store(dir),/版本/)

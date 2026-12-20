@@ -223,7 +223,7 @@ export function checkWaits(db: Store,run: RunRow,plan: RunPlan,now: number) {
   let deadline=Infinity
   for(const item of plan.dynamic?.inbox??[]) {
     if (item.state!=='coordinator') continue
-    const t=db.get<{status:string}>('SELECT status FROM tasks WHERE run_id=? AND task_id=?',run.run_id,item.replyId)
+    const t=item.replyId && db.get<{status:string}>('SELECT status FROM tasks WHERE run_id=? AND task_id=?',run.run_id,item.replyId)
     const expired=now>=(item.deadline??0)
     if (!t || expired || ['failed','blocked'].includes(t.status)) {
       db.write(()=>handToUser(db,run,plan,item,expired?'答疑超时，已转人工':'答疑不可用，已转人工'))

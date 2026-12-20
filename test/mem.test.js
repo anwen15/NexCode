@@ -13,7 +13,7 @@ import { offerTransfer, projectRules } from '../dist/backend/src/memory-store.js
 const usage = (totalTokens,modelContextWindow=100000)=>({
   modelContextWindow,last:{totalTokens},total:{totalTokens:1000000}
 })
-const snapshot = requestId=>({requestId,goal:'核查测试',completed:['确认调用方'],evidence:['src/host.js'],
+const snapshot = requestId=>({requestId,goal:'核查测试',completed:['确认调用方'],evidence:['src/host.ts'],
   decisions:['优先并发'],pending:['考虑取消'],inFlight:[],nextAction:'核对 test/host.test.js'})
 const task = (id,account='alpha',dependsOn=[])=>({id,account,prompt:'check',dependsOn})
 
