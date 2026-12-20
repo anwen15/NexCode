@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { accountEnv, manageAccount, readIdentity, runCodex } from '../src/codex.js'
+import { accountEnv, manageAccount, readIdentity, runCodex } from '../dist/backend/src/codex.js'
 import { isolate } from '../support/isolated-host.js'
 
 test('桌面授权在后台执行，取消时先等子进程关闭，输出与桌面消息隔离',async t=>{

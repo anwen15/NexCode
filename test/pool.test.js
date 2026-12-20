@@ -6,10 +6,10 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { RuntimeHost } from '../src/host.js'
-import { registerProject } from '../src/projects.js'
-import { members, poolVersion, choose } from '../src/pool.js'
-import { getRun, settle } from '../src/runs.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject } from '../dist/backend/src/projects.js'
+import { members, poolVersion, choose } from '../dist/backend/src/pool.js'
+import { getRun, settle } from '../dist/backend/src/runs.js'
 
 async function until(check) {
   for(let i=0;i<220;i++) {

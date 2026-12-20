@@ -1,5 +1,5 @@
 import { FolderOpen, GitBranch, Plus } from 'lucide-react'
-import { accountKey, duration, name, type State, type Send } from './model'
+import { accountKey, duration, name, type State, type Send, type Binding } from './model'
 
 type Choice = { key: string; budget: Record<string, number> }
 export type Plan = {
@@ -25,7 +25,7 @@ function roles(state: State, plan: Plan) {
 export function planBindings(state: State, plan: Plan) {
   if (!state.live) return []
   if (plan.handoff && plan.handoff !== state.poolVersion) return null
-  const bindings = []
+  const bindings: Binding[] = []
   for (const task of roles(state, plan)) {
     const choice = plan.choices[task.id]
     if (!choice) return null
@@ -42,6 +42,7 @@ export function planBindings(state: State, plan: Plan) {
       return null
     if (
       task.id !== 'coord-0' &&
+      state.poolVersion &&
       key === 'pool:' + state.poolVersion &&
       state.managedAccounts?.some((a) => a.poolWeight > 0)
     ) {

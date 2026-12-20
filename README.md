@@ -130,6 +130,8 @@ Host 按最近一次模型调用的 token 数估算占用。默认触发点取�
 | 开发脚本 | 用途 |
 | --- | --- |
 | `npm start` 或 `npm run ui` | 构建并打开 Electron 客户端 |
+| `npm run typecheck` | 严格检查前端、已迁移的后端模块与共享契约，不生成文件 |
+| `npm run build:runtime` | 从源码重新生成 `dist/backend/`，供测试和打包使用 |
 | `npm run build:electron` | 检查 TypeScript 并生成 `dist/NexCode-Electron/` 便携包 |
 | `npm run package:electron` | 在全新临时目录构建，使用 Windows 的 tar.exe 生成 `dist/NexCode-Electron-win-x64.zip` |
 | `node client/smoke.mjs --zip` | 将上述 ZIP 解压到临时目录，验证自带 Runtime 冷启动并运行客户端回归测试 |
@@ -138,6 +140,8 @@ Host 按最近一次模型调用的 token 数估算占用。默认触发点取�
 | `npm test` | 离线回归测试 |
 | `npm run test:development` | 本机 Codex 对接回环模拟模型，验证写入、原进程退出后接替与双复核 |
 
-[客户端界面](client/app.tsx) · [窗口主进程](client/main.cjs) · [桌面桥接](src/desktop.js) · [共享主机](src/host.js) · [构建脚本](client/build.mjs)
+后端使用 Node.js ESM。运行时源码按模块迁入 TypeScript，迁移期由同一次编译处理剩余 JS 文件。测试和便携包均使用编译结果。要单独运行某个测试文件，先执行 `npm run build:runtime`。桌面命令、消息与状态定义见[共享契约](shared/contracts.ts)。运行时仍负责校验外部输入、权限与目标版本。
+
+[客户端界面](client/app.tsx) · [窗口主进程](client/main.cjs) · [桌面桥接](src/desktop.ts) · [共享主机](src/host.ts) · [构建脚本](client/build.mjs)
 
 本地设计文档位于 `docs/architecture.md` 和 `docs/execution-plan.md`，不随 Git 仓库分发。

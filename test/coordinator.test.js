@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RuntimeHost } from '../src/host.js'
-import { registerProject } from '../src/projects.js'
-import { getRun, settle } from '../src/runs.js'
-import { decide, coordinationPlan } from '../src/coordinator.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject } from '../dist/backend/src/projects.js'
+import { getRun, settle } from '../dist/backend/src/runs.js'
+import { decide, coordinationPlan } from '../dist/backend/src/coordinator.js'
 
 const worker = (id,dependsOn=[])=>({id,scope:'read-only',goal:'检查 '+id,acceptance:'给出依据',deliverable:'文件位置',dependsOn})
 const add = (...tasks)=>JSON.stringify({action:'add',reason:'需要核查',tasks})

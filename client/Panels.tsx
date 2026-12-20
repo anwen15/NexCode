@@ -11,6 +11,7 @@ import {
   type Account,
   type Rule,
   type Send,
+  type AccountOperation,
   type Session,
   type State,
   type Task
@@ -57,7 +58,7 @@ export function Accounts({
         </button>
       </>
     )
-  function act(operation: string, a?: Account, weight?: number) {
+  function act(operation: AccountOperation, a?: Account, weight?: number) {
     const warning: Record<string, string> = {
       login: '重新登录会使原会话和排队任务失效。',
       disable: '停用后排队任务及原会话将失效。',
@@ -282,7 +283,7 @@ export function Memory({
   disabled
 }: {
   state: State
-  candidate?: Rule
+  candidate?: Pick<Rule, 'topic' | 'body'>
   send: Send
   disabled: boolean
 }) {
@@ -409,7 +410,7 @@ export function Changes({
     return <p>主机、目标或候选版本已变化，请重新打开差异与审批。</p>
   const items = changes.items.filter((t) => t.repo === repo)
   const cleanup = ['merged', 'cleaning'].includes(target.state)
-  if (confirming)
+  if (confirming && version && target.commit)
     return (
       <section>
         <h3>{cleanup ? '清理已合入的独立工作区' : '将目标仓库快进至已复核提交'}</h3>
@@ -642,7 +643,7 @@ export function TaskPanel({
                     className="soft"
                     onClick={() => {
                       if (
-                        confirm(
+                        task.dispatchId && c.delta != null && confirm(
                           task.account +
                             ' 的同期增量为 ' +
                             c.delta +

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
-import { client } from '../src/ipc.js'
+import { client } from '../dist/backend/src/ipc.js'
 
 // The shutdown receipt precedes SQLite close and release of the Windows working directory.
 export async function stopTestHost(send) {

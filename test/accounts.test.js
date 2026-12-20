@@ -7,9 +7,9 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
-import { RuntimeHost } from '../src/host.js'
-import { claim } from '../src/runs.js'
-import { registerProject } from '../src/projects.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { claim } from '../dist/backend/src/runs.js'
+import { registerProject } from '../dist/backend/src/projects.js'
 import { isolate } from '../support/isolated-host.js'
 
 function setup(t) {
@@ -218,7 +218,7 @@ test('v5 旧会话与已领取任务保留历史，未绑定版本的输入不�
 
 test('桌面账号管理在调用 Codex 前拒绝受管目录的父级链接，不留下无效登记', async t=>{
   const home=isolate(t)
-  const child=spawn(process.execPath,['src/desktop.js','--live'],{stdio:['pipe','pipe','inherit']})
+  const child=spawn(process.execPath,['dist/backend/src/desktop.js','--live'],{stdio:['pipe','pipe','inherit']})
   t.after(()=>{if(child.exitCode===null) child.kill()})
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const read=async()=>JSON.parse((await lines.next()).value)

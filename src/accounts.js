@@ -159,13 +159,17 @@ export function checkEnabled(db,key) {
   return a
 }
 
-export function pinAccount(db,key,{runId,sessionId}) {
+/** @param {{runId?: string, sessionId?: string}} target */
+export function pinAccount(db,key,target) {
+  const {runId,sessionId}=target
   const a = checkEnabled(db,key) ?? register(db,key,true)
   if (runId) db.run('INSERT INTO run_accounts VALUES(?,?,?,?)',runId,key,a.account_id,a.version)
   else db.run('INSERT INTO session_accounts VALUES(?,?,?)',sessionId,a.account_id,a.version)
 }
 
-export function checkBinding(db,key,{runId,sessionId}) {
+/** @param {{runId?: string, sessionId?: string}} target */
+export function checkBinding(db,key,target) {
+  const {runId,sessionId}=target
   const pin = runId ? db.get('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key)
     : db.get('SELECT * FROM session_accounts WHERE session_id=?',sessionId)
   const a = checkEnabled(db,key)

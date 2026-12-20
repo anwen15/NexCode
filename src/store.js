@@ -243,7 +243,9 @@ export class Store {
     }
   }
 
+  /** @template Row @returns {Row | undefined} */
   get(sql, ...args) { return this.db.prepare(sql).get(...args) }
+  /** @template Row @returns {Row[]} */
   all(sql, ...args) { return this.db.prepare(sql).all(...args) }
   run(sql, ...args) { return this.db.prepare(sql).run(...args) }
   get revision() { return Number(this.get("SELECT value FROM metadata WHERE key='revision'").value) }
@@ -262,14 +264,21 @@ export class Store {
     }
   }
 
+  /** @template T @param {() => T} fn @returns {T} */
   write(fn) { return this.transaction(fn, true) }
 
+  /** @param {string | null} [dispatch] @returns {number} */
   event(id, kind, details = {}, dispatch = null) {
     const sequence = this.get('SELECT coalesce(max(sequence),0)+1 n FROM events WHERE run_id=?', id).n
     this.run('INSERT INTO events VALUES(?,?,?,?,?)', id, sequence, dispatch, kind, JSON.stringify(details))
     return sequence
   }
 
+  /** @template T, P
+   * @param {(hash:string, prepared:P) => T} fn
+   * @param {() => P} [prepare]
+   * @returns {T}
+   */
   receipt(project, scope, requestId, payload, fn, prepare) {
     if (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 200) throw new Error('缺少有效 requestId')
     const hash = digest(JSON.stringify(payload))

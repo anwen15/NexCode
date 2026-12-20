@@ -6,9 +6,9 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RuntimeHost } from '../src/host.js'
-import { registerProject } from '../src/projects.js'
-import { resolveDemoAgent } from '../src/demo.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject } from '../dist/backend/src/projects.js'
+import { resolveDemoAgent } from '../dist/backend/src/demo.js'
 
 const git=(cwd,...args)=>execFileSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],
   {cwd,encoding:'utf8',windowsHide:true}).trim()

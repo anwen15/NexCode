@@ -7,9 +7,9 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RuntimeHost } from '../src/host.js'
-import { runCodex } from '../src/codex.js'
-import { registerProject } from '../src/projects.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { runCodex } from '../dist/backend/src/codex.js'
+import { registerProject } from '../dist/backend/src/projects.js'
 
 const dir=mkdtempSync(join(tmpdir(),'nexcode-offline-'))
 const handoff=process.argv.includes('--handoff')

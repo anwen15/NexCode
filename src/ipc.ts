@@ -1,3 +1,5 @@
+import { failure } from './domain.js'
+import type { Connection, Request, Response } from './protocol.js'
 import { randomUUID } from 'node:crypto'
 import { connect, createServer } from 'node:net'
 import { spawn } from 'node:child_process'
@@ -14,17 +16,17 @@ const idleMs = 60000
 const sweepMs = 5000
 // Legacy hosts start their idle clock on connect, even when the handshake is rejected.
 export const upgradeWaitMs = idleMs + sweepMs + 1000
-const registry = live => join(homedir(), '.nexcode', live ? 'live' : 'demo')
-const pipe = (dir, id) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
+const registry = (live:boolean) => join(homedir(), '.nexcode', live ? 'live' : 'demo')
+const pipe = (dir:string, id:string) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
 
-function exchange(endpoint, payload, live) {
-  return new Promise((resolve, reject) => {
+function exchange<T>(endpoint: {id:string;token:string}, payload: {command:Request;root:string}, live: boolean) {
+  return new Promise<T>((resolve, reject) => {
     const socket = connect(pipe(registry(live), endpoint.id))
     let text = '', connected = false, submitted = false
     socket.setTimeout(30000, () => socket.destroy(new Error('Host 响应超时，请查询原回执')))
     socket.on('error', error => {
-      if (!connected && ['ECONNREFUSED','ENOENT'].includes(error.code)) error.unavailable = true
-      if (submitted) error.unknown = true
+      if (!connected && ['ECONNREFUSED','ENOENT'].includes(failure(error).code??'')) Object.assign(error,{unavailable:true})
+      if (submitted) Object.assign(error,{unknown:true})
       reject(error)
     })
     socket.on('close', () => reject(Object.assign(new Error('Host 连接中断，请先核对原请求'), { unknown: submitted })))
@@ -46,7 +48,7 @@ function exchange(endpoint, payload, live) {
               if (!Number.isSafeInteger(packet.apiVersion) || packet.apiVersion < 1) throw new Error('Host 协议版本无效')
               const error = new Error(`Host 协议 v${packet.apiVersion}，当前客户端 v${apiVersion}。` +
                 (packet.apiVersion < apiVersion ? '请关闭旧版客户端，等待主机空闲退出。' : '请打开新版 NexCode 客户端。'))
-              if (packet.apiVersion < apiVersion) error.code = 'OLD_HOST'
+              if (packet.apiVersion < apiVersion) Object.assign(error,{code:'OLD_HOST'})
               throw error
             }
             submitted = true
@@ -62,20 +64,21 @@ function exchange(endpoint, payload, live) {
   })
 }
 
-export function client({ live = false, root = process.cwd() } = {}) {
+export function client({ live = false, root = process.cwd() } = {}):Connection {
   const dir = registry(live)
-  return async command => {
+  return async <C extends Request>(command:C) => {
     let started = false
     for (let i = 0; i < 100; ++i) {
       let descriptor
       try {
         descriptor = JSON.parse(readFileSync(join(dir, 'host.json'), 'utf8'))
-      } catch (error) {
+      } catch (cause) {
+        const error = failure(cause)
         if (error.code !== 'ENOENT') throw error
       }
       if (descriptor) {
-        try { return await exchange(descriptor, { root, command }, live) }
-        catch (error) { if (!error.unavailable) throw error }
+        try { return await exchange<Response<C>>(descriptor, { root, command }, live) }
+        catch (cause) { if (!failure(cause).unavailable) throw cause }
       }
       if (!started) {
         const child = spawn(process.execPath, [fileURLToPath(import.meta.url), live ? 'live' : 'demo'], {
@@ -90,7 +93,7 @@ export function client({ live = false, root = process.cwd() } = {}) {
   }
 }
 
-function serve(live) {
+function serve(live: boolean) {
   const dir = registry(live)
   const host = new RuntimeHost({ dir, live, onFatal: error => { console.error(error); process.exit(1) } })
   const id = host.db.ownerId
@@ -113,9 +116,16 @@ function serve(live) {
         const msg = JSON.parse(data)
         if (msg.apiVersion !== apiVersion || msg.live !== live || msg.token !== token) throw new Error('主机连接校验失败')
         last = Date.now()
-        const cmd = msg.command
-        if (['projects','preview','import','archive','restore','relocate'].includes(cmd.action)) {
-          return socket.end(JSON.stringify({ value:projectCommand(host.db,cmd) }) + '\n')
+        const cmd: Request = msg.command
+        if (!cmd || typeof cmd.action !== 'string') throw new Error('无效主机命令')
+        switch (cmd.action) {
+          case 'projects':
+          case 'preview':
+          case 'import':
+          case 'archive':
+          case 'restore':
+          case 'relocate':
+            return socket.end(JSON.stringify({ value:projectCommand(host.db,cmd) }) + '\n')
         }
         const project = registerProject(host.db, msg.root, cmd.projectId)
         let value
@@ -135,7 +145,7 @@ function serve(live) {
           value = { ...result, state: host.state(project, result.id, cmd.plan) }
         } else value = await host.command(project, cmd)
         socket.end(JSON.stringify({ value }) + '\n')
-      } catch (error) { socket.end(JSON.stringify({ error:error.message }) + '\n') }
+      } catch (cause) { socket.end(JSON.stringify({ error:failure(cause).message }) + '\n') }
     })
   })
   server.listen(endpoint, () => {

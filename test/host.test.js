@@ -7,11 +7,11 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isolate } from '../support/isolated-host.js'
-import { Store, inspectBackup } from '../src/store.js'
-import { RuntimeHost } from '../src/host.js'
-import { client } from '../src/ipc.js'
-import { registerProject } from '../src/projects.js'
-import { claim, prepare, getRun, settle } from '../src/runs.js'
+import { Store, inspectBackup } from '../dist/backend/src/store.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { client } from '../dist/backend/src/ipc.js'
+import { registerProject } from '../dist/backend/src/projects.js'
+import { claim, prepare, getRun, settle } from '../dist/backend/src/runs.js'
 
 const graph = { tasks: [
   { id: 'a', account: 'alpha', prompt: 'A' },
@@ -239,9 +239,9 @@ test('轮次丢失回执后锁定账号，核对后不重放原输入',async t=>
 test('真实进程中断后两个桌面桥接进程同时核对，启动未知不能自动重发', async t => {
   isolate(t)
   const fixture = `
-    import { RuntimeHost } from './src/host.js'
-    import { registerProject } from './src/projects.js'
-    import { getRun,claim,prepare } from './src/runs.js'
+    import { RuntimeHost } from './dist/backend/src/host.js'
+    import { registerProject } from './dist/backend/src/projects.js'
+    import { getRun,claim,prepare } from './dist/backend/src/runs.js'
     import { join } from 'node:path'
     import { homedir } from 'node:os'
     const h=new RuntimeHost({ dir:join(homedir(),'.nexcode','demo') })
@@ -255,7 +255,7 @@ test('真实进程中断后两个桌面桥接进程同时核对，启动未知�
   const {status,stdout,stderr} = spawnSync(process.execPath,['--input-type=module','-e',fixture],{encoding:'utf8'})
   assert.equal(status,37,stderr)
   const reconnect = async () => {
-    const child=promisify(execFile)(process.execPath,['src/desktop.js'])
+    const child=promisify(execFile)(process.execPath,['dist/backend/src/desktop.js'])
     child.child.stdin.end()
     return JSON.parse((await child).stdout).state.session
   }

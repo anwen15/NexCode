@@ -3,6 +3,7 @@ export function budgetOf(input) {
   if (input == null) return null
   if (typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(k=>!['primary','secondary','buffer'].includes(k))) throw new Error('无效额度预算')
+  /** @type {Record<string,number>} */
   const result = {}
   for (const key of ['primary','secondary','buffer']) {
     const value = input[key]

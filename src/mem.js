@@ -109,7 +109,9 @@ function receipt(db,ctx,body) {
 }
 
 // The adapter receives a capability bound to the original local execution, never a client-supplied owner.
-export function memoryChannel(db,{dispatchId,turnId}) {
+/** @param {{dispatchId?: string, turnId?: string}} execution */
+export function memoryChannel(db,execution) {
+  const {dispatchId,turnId}=execution
   const session = dispatchId ? db.get("SELECT * FROM sessions WHERE dispatch_id=? AND kind='worker'",dispatchId)
     : db.get("SELECT s.* FROM sessions s JOIN turns t USING(session_id) WHERE t.turn_id=? AND s.kind='direct'",turnId)
   if (!session) throw new Error('缺少上下文归属')

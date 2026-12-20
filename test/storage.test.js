@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { Store, baseSchema, inspectBackup } from '../src/store.js'
-import { inspectCluster } from '../src/cluster.js'
+import { Store, baseSchema, inspectBackup } from '../dist/backend/src/store.js'
+import { inspectCluster } from '../dist/backend/src/cluster.js'
 
 const sources = [
   { taskId:'a',dispatchId:'da',reportVersion:1 },

@@ -322,15 +322,15 @@ function App() {
   function submit() {
     if (!data || !enabled || !valid || !draft.trim() || request.current) return
     const base = {
-      action: 'submit',
+      action: 'submit' as const,
       text: draft.trim(),
-      id: active?.id,
       policyVersion: data.policyVersion,
       revision: data.revision
     }
     if (worker) {
-      if (writable)
+      if (writable && active && worker.sessionId && worker.dispatchId)
         send({
+          id: active.id,
           ...base,
           kind: 'steer',
           taskId: worker.id,
@@ -339,24 +339,25 @@ function App() {
           generation: worker.context?.generation ?? 1
         })
     } else {
-      const dynamic = mode === 'plan' && plan.dynamic
-      const a = selectedAccount
-      send({
-        ...base,
-        kind: mode === 'plan' ? 'run' : 'chat',
-        dynamic,
-        review: dynamic && plan.review,
-        account: active?.account || a?.account || account,
-        eventSequence: active?.eventSequence || 0,
-        development: dynamic ? plan.files : undefined,
-        handoff: dynamic && plan.handoff ? { poolVersion: data.poolVersion } : undefined,
-        bindings:
-          !data.live || active
-            ? undefined
-            : mode === 'plan'
-              ? bindings
-              : [{ account: a?.account, accountId: a?.accountId, bindingVersion: a?.bindingVersion }]
-      })
+      if (mode === 'plan') {
+        if (data.live && !bindings) return
+        send({
+          ...base, kind: 'run', dynamic: plan.dynamic, review: plan.dynamic && plan.review,
+          development: plan.dynamic ? plan.files : undefined,
+          handoff: plan.dynamic && plan.handoff ? { poolVersion: data.poolVersion } : undefined,
+          bindings: data.live ? bindings ?? undefined : undefined
+        })
+      } else {
+        const a = selectedAccount
+        if (data.live && !active && !a) return
+        send({
+          ...base, kind: 'chat', id: active?.id, account: active?.account || a?.account || account,
+          eventSequence: active?.eventSequence || 0,
+          bindings: data.live && !active && a
+            ? [{ account: a.account, accountId: a.accountId, bindingVersion: a.bindingVersion }]
+            : undefined
+        })
+      }
     }
   }
   function suggest(text: string) {

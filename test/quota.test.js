@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { readLimits, quotaView, inventory } from '../src/quota.js'
-import { readIdentity } from '../src/codex.js'
-import { getAgent, checkCapabilities } from '../src/agents.js'
+import { readLimits, quotaView, inventory } from '../dist/backend/src/quota.js'
+import { readIdentity } from '../dist/backend/src/codex.js'
+import { getAgent, checkCapabilities } from '../dist/backend/src/agents.js'
 
 const fiveHours={usedPercent:26,windowDurationMins:300,resetsAt:2000000000}
 const week={usedPercent:64,windowDurationMins:10080,resetsAt:2000060000}

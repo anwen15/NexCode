@@ -1,3 +1,6 @@
+import type { Packet, DesktopCommand, State } from '../shared/contracts.js'
+import { failure } from './domain.js'
+import type { Connection } from './protocol.js'
 import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
@@ -9,19 +12,23 @@ import { parsePlan } from './workflow.js'
 import { digest } from './store.js'
 import { getAgent } from './agents.js'
 
-async function accountCommand(request, {operation,account,accountId,bindingVersion,instance,holder:interrupted,evidence,poolVersion,weight}, signal) {
+async function accountCommand(request:Connection, {operation,account,accountId,bindingVersion,instance,holder:interrupted,evidence,poolVersion,weight}: Extract<DesktopCommand,{action:'account'}>, signal: AbortSignal) {
   const expected = {accountId,bindingVersion,instance}
-  if (operation==='pool') return request({action:'pool.set',expected,account,poolVersion,weight,requestId:randomUUID()})
+  if (operation==='pool') {
+    if (weight==null || !poolVersion) throw new Error('缺少账号池版本或权重')
+    return request({action:'pool.set',expected,account,poolVersion,weight,requestId:randomUUID()})
+  }
   if (operation === 'refresh') {
     const result = await request({action:'account.refresh',account,expected})
     if (result.error) throw new Error(result.error)
     return
   }
   if (operation === 'resolve') {
+    if (!interrupted || !evidence) throw new Error('缺少停止依据')
     return request({action:'resolve-claim',account,expected,holder:interrupted,evidence,requestId:randomUUID()})
   }
   if (operation === 'disable' || operation === 'remove') {
-    return request({action:'account.'+operation,account,expected})
+    return request({action:operation==='disable'?'account.disable':'account.remove',account,expected})
   }
   if (!['login','status','logout','enable'].includes(operation)) throw new Error('未知账号操作')
   const {holder} = await request({action:'account.acquire',operation,account,pid:process.pid,expected})
@@ -35,7 +42,7 @@ async function accountCommand(request, {operation,account,accountId,bindingVersi
   }
 }
 
-const send = value => process.stdout.write(JSON.stringify(value) + '\n')
+const send = (value:Packet) => process.stdout.write(JSON.stringify(value) + '\n')
 process.stdout.on('error', () => process.exit(1))
 
 async function main() {
@@ -44,10 +51,11 @@ async function main() {
   const plan = { tasks: parsePlan(raw) }
   for (const task of plan.tasks) getAgent(task.agent)
   const connect = client({ live: values.live })
-  let initial
+  let initial:State|undefined
   while (!initial) {
     try { initial = await connect({ action:'state', plan }) }
-    catch (error) {
+    catch (cause) {
+      const error = failure(cause)
       if (error.code !== 'OLD_HOST') throw error
       send({ waitingForHost:error.message })
       // Only retry the initial read. Keep the bridge alive only while its window is open.
@@ -56,8 +64,9 @@ async function main() {
       process.stdin.pause()
     }
   }
-  const request = cmd => connect({ ...cmd, projectId:initial.projectId })
-  let selected = null, state, disconnected = false, closed = false
+  const projectId=initial.projectId
+  const request:Connection = cmd => connect({ ...cmd, projectId })
+  let selected:string|null|undefined, state:State=initial, disconnected = false, closed = false
   async function refresh(force = false) {
     if (state?.nextQuotaReset && Date.now() >= state.nextQuotaReset) force = true
     const next = await request({ action:'state', plan, id:selected, ownerId:force ? null : state?.instance, revision:state?.revision })
@@ -79,7 +88,7 @@ async function main() {
   }
   await refresh(true)
   const input = createInterface({ input:process.stdin, crlfDelay:Infinity })
-  let authorization
+  let authorization:AbortController|null=null
   input.on('close',()=>authorization?.abort())
   // Serialize selection, submission and refresh so a delayed snapshot cannot replace a new selection.
   let pending = Promise.resolve()
@@ -87,7 +96,8 @@ async function main() {
     if (closed) return
     pending = pending.then(async () => {
       try { await refresh(disconnected); disconnected = false }
-      catch (error) {
+      catch (cause) {
+        const error = failure(cause)
         if (error.message === 'PROJECT_CHANGED' || /ENOENT|ENOTDIR/.test(error.message)) {
           closed = true
           send({ invalidated:true, fatal:'项目目录已变化，请重新打开项目。' })
@@ -100,8 +110,11 @@ async function main() {
   }
   setTimeout(poll, 250).unref()
   for await (const line of input) {
-    let message
-    try { message = JSON.parse(line) } catch { send({error:'无效桌面请求'}); continue }
+    let message:DesktopCommand
+    try {
+      message = JSON.parse(line)
+      if (typeof message?.action!=='string') throw new Error('缺少操作名称')
+    } catch { send({error:'无效桌面请求'}); continue }
     if (message.action === 'cancelLogin') { authorization?.abort(); continue }
     if (message.action === 'account') {
       if (!values.live || authorization || message.instance !== state.instance) {
@@ -109,14 +122,14 @@ async function main() {
         continue
       }
       authorization = new AbortController()
-      const done = error => {
+      const done = (error?:unknown) => {
         authorization = null
         if (closed) return
         pending = pending.then(async ()=>{
           try { await refresh(true) } catch (e) { error ??= e }
           const notice=message.operation==='pool' ? '当前项目的账号池已更新' :
             message.operation==='refresh' ? '额度与执行能力已重新核对' : '账号状态已更新'
-          send({accountResult:error?.message ?? notice,accountFailed:!!error})
+          send({accountResult:error ? failure(error).message : notice,accountFailed:!!error})
         })
       }
       accountCommand(request,message,authorization.signal).then(()=>done(),done)
@@ -128,7 +141,7 @@ async function main() {
           await request({ action:message.action, requestId:message.requestId,
             expectedPolicyVersion:message.expectedPolicyVersion })
           await refresh(true)
-        } else if (['inbox.respond','changes.merge','changes.cleanup'].includes(message.action)) {
+        } else if (message.action==='inbox.respond'||message.action==='changes.merge'||message.action==='changes.cleanup') {
           if (disconnected || !selected || selected!==message.runId || message.instance!==state.instance)
             throw new Error('协作已变化，请重新选择')
           await request(message)
@@ -150,33 +163,36 @@ async function main() {
         } else if (message.action === 'quota.confirm') {
           if (!values.live || message.instance !== state.instance || selected !== message.runId ||
               !state.session?.tasks?.some(t=>t.dispatchId===message.dispatchId)) throw new Error('请先选择要核对的任务')
-          await request({action:'quota.confirm',instance:message.instance,dispatchId:message.dispatchId,
+          await request({action:'quota.confirm',runId:selected,instance:message.instance,dispatchId:message.dispatchId,
             slot:message.slot,delta:message.delta,requestId:message.requestId})
           await refresh(true)
         } else if (message.action === 'resume' || message.action === 'cancel') {
           if (!selected || selected !== message.runId || message.instance !== state.instance) throw new Error('请重新选择协作')
-          await request({action:message.action,runId:selected,requestId:randomUUID(),expectedState:message.expectedState,
-            planVersion:message.planVersion,expectedControlSequence:message.controlSequence})
+          await request(message)
           await refresh(true)
         } else if (message.action === 'submit') {
           if (disconnected || message.instance !== state.instance) throw new Error('主机状态已变化，请核对后再提交')
+          if (message.kind==='steer' && (!message.id || !message.dispatchId || !message.taskId || !message.sessionId ||
+              !Number.isSafeInteger(message.generation) || message.generation<1)) throw new Error('缺少介入目标或上下文代次')
           const requestId = message.requestId || randomUUID()
           let assigned = plan
           if (values.live && !message.id) {
-            if (!Array.isArray(message.bindings)) throw new Error('请先选择账号')
+            const bindings='bindings' in message ? message.bindings : undefined
+            if (!Array.isArray(bindings)) throw new Error('请先选择账号')
             if (message.kind === 'run') assigned = {tasks:plan.tasks.map(t=>({
-              ...t, account:message.bindings.find(b=>b.taskId===t.id)?.account ?? t.account
+              ...t, account:bindings.find(b=>b.taskId===t.id)?.account ?? t.account
             }))}
             else if (message.kind !== 'chat') throw new Error('请重新选择可用账号')
           }
           const body = submission(assigned, { ...message, requestId,
             demoInteractive: !values.live && message.kind === 'run',
-            expectedEventSequence:message.id ? message.eventSequence : undefined,
+            expectedEventSequence:message.kind==="chat" && message.id ? message.eventSequence : undefined,
             expectedPolicyVersion:message.policyVersion ?? state.policyVersion },state.accounts)
           let result
           try {
             result = await request({ action:'desktop.submit', plan, message:body })
-          } catch (error) {
+          } catch (cause) {
+            const error = failure(cause)
             if (!error.unknown) throw error
             // Never re-submit an ambiguous input. Recover the original receipt first.
             const receipt = await request({ action:'receipt', scope:body.kind, requestId })
@@ -188,7 +204,8 @@ async function main() {
           send({ accepted:selected, requestId })
           send({ state })
         } else throw new Error('未知桌面请求')
-      } catch (error) {
+      } catch (cause) {
+        const error = failure(cause)
         send({ error:error.message })
         send({ state })
       }

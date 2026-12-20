@@ -5,10 +5,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { contextBudget, contextView } from '../src/mem.js'
-import { RuntimeHost } from '../src/host.js'
-import { registerProject } from '../src/projects.js'
-import { offerTransfer, projectRules } from '../src/memory-store.js'
+import { contextBudget, contextView } from '../dist/backend/src/mem.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject } from '../dist/backend/src/projects.js'
+import { offerTransfer, projectRules } from '../dist/backend/src/memory-store.js'
 
 const usage = (totalTokens,modelContextWindow=100000)=>({
   modelContextWindow,last:{totalTokens},total:{totalTokens:1000000}

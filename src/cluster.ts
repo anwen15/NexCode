@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import type { TaskSpec, DispatchRow, RunRow, RunPlan, ReportInput } from './domain.js'
+import type { Session, TaskStatus } from '../shared/contracts.js'
+import type { Store } from './store.js'
+type InstanceState = 'bound'|'starting'|'active'|'draining'|'uncertain'|'stopped'
+type RoleRow = {roleId:string; kind:string; taskId:string; taskStatus:TaskStatus; planVersion:number}
+type Role = NonNullable<Session['cluster']>['roles'][number] & RoleRow & {account:string|null;agentId:string|null;dispatchId:string|null}
+type Attempt = Role['history'][number] & {roleId:string;inputs?:ReportInput[]}
 
 export const clusterSchema = `
 ALTER TABLE projects ADD COLUMN directory_id TEXT;
@@ -40,7 +47,7 @@ INSERT INTO agent_instances
  FROM dispatches ORDER BY rowid;
 `
 
-export function createRoles(db, runId, tasks, version = 1) {
+export function createRoles(db: Store, runId: string, tasks: TaskSpec[], version = 1) {
   if (version === 1) db.run("INSERT INTO agent_roles VALUES (?,'coordinator','coordinator',NULL,NULL,1)", runId)
   else db.run("UPDATE agent_roles SET plan_version=? WHERE run_id=? AND kind='coordinator'",version,runId)
   for (const task of tasks) {
@@ -48,7 +55,7 @@ export function createRoles(db, runId, tasks, version = 1) {
   }
 }
 
-export function bindInstance(db, runId, taskId, dispatchId) {
+export function bindInstance(db: Store, runId: string, taskId: string, dispatchId: string) {
   const agentId = randomUUID()
   const roleId = 'worker:' + taskId
   db.run(`INSERT INTO agent_instances(run_id,agent_id,role_id,task_id,dispatch_id,state)
@@ -58,7 +65,7 @@ export function bindInstance(db, runId, taskId, dispatchId) {
 }
 
 // Lifecycle mutations share the dispatch transaction and never operate on a UI row index.
-const allowed = {
+const allowed: Partial<Record<InstanceState, InstanceState[]>> = {
   bound: ['starting','uncertain','stopped'],
   starting: ['active','uncertain','stopped'],
   active: ['draining','uncertain','stopped'],
@@ -66,8 +73,8 @@ const allowed = {
   uncertain: ['stopped']
 }
 
-export function transition(db, dispatchId, state, reason = null, endedAt = null) {
-  const item = db.get('SELECT * FROM agent_instances WHERE dispatch_id=?', dispatchId)
+export function transition(db: Store, dispatchId: string, state: InstanceState, reason: string|null = null, endedAt: string|null = null) {
+  const item = db.get<{state:InstanceState; run_id:string; role_id:string; agent_id:string;task_id:string}>('SELECT * FROM agent_instances WHERE dispatch_id=?', dispatchId)
   if (!item || !allowed[item.state]?.includes(state)) throw new Error('STALE_INSTANCE')
   if (state === 'stopped' && (!reason || !endedAt)) throw new Error('缺少停止证据')
   const result = db.run(`UPDATE agent_instances SET state=?,ended_at=?,stop_reason=?
@@ -79,11 +86,11 @@ export function transition(db, dispatchId, state, reason = null, endedAt = null)
   },dispatchId)
 }
 
-export function markUncertain(db, dispatchId, reason) {
-  const d = db.get('SELECT * FROM dispatches WHERE dispatch_id=? AND released_at IS NULL',dispatchId)
+export function markUncertain(db: Store, dispatchId: string, reason: string) {
+  const d = db.get<DispatchRow>('SELECT * FROM dispatches WHERE dispatch_id=? AND released_at IS NULL',dispatchId)
   if (!d) throw new Error('STALE_DISPATCH')
   // A v4 import already classifies in-flight instances as uncertain.
-  if (db.get('SELECT state FROM agent_instances WHERE dispatch_id=?',dispatchId).state !== 'uncertain') {
+  if (db.get<{state:InstanceState}>('SELECT state FROM agent_instances WHERE dispatch_id=?',dispatchId)?.state !== 'uncertain') {
     transition(db, dispatchId,'uncertain',reason)
   }
   db.run("UPDATE dispatches SET phase='uncertain' WHERE dispatch_id=?",dispatchId)
@@ -94,25 +101,30 @@ export function markUncertain(db, dispatchId, reason) {
 }
 
 // A single synchronous read on the owner connection. The cluster never returns prompts or report bodies.
-export function inspectCluster(db, project, runId) {
-  const run = db.get('SELECT plan_version,plan_json FROM runs WHERE project_id=? AND run_id=?',project,runId)
+export function inspectCluster(db: Store, project: string, runId: string) {
+  const run = db.get<RunRow>('SELECT plan_version,plan_json FROM runs WHERE project_id=? AND run_id=?',project,runId)
   if (!run) throw new Error('找不到项目内的运行')
-  const roles = db.all(`SELECT r.role_id roleId,r.kind,r.parent_role_id parentRoleId,r.task_id taskId,
+  const roles = db.all<RoleRow>(`SELECT r.role_id roleId,r.kind,r.parent_role_id parentRoleId,r.task_id taskId,
     t.status taskStatus FROM agent_roles r LEFT JOIN tasks t USING(run_id,task_id)
-    WHERE r.run_id=? ORDER BY r.rowid`,runId).map(role=>({
+    WHERE r.run_id=? ORDER BY r.rowid`,runId).map((role):Role=>({
     ...role, state:role.kind === 'coordinator' ? 'static' : 'unassigned',
     agentId:null,dispatchId:null,account:null,history:[]
   }))
   const byRole = new Map(roles.map(r=>[r.roleId,r]))
-  const plan = JSON.parse(run.plan_json)
+  function roleOf(id: string) {
+    const role = byRole.get(id)
+    if (!role) throw new Error('缺少集群角色 '+id)
+    return role
+  }
+  const plan: RunPlan = JSON.parse(run.plan_json)
   if (plan.dynamic) {
-    for (const t of plan.tasks) if (t.coordinator) byRole.get('worker:'+t.id).kind = 'decision'
-    const root = byRole.get('coordinator')
+    for (const t of plan.tasks) if (t.coordinator) roleOf('worker:'+t.id).kind = 'decision'
+    const root = roleOf('coordinator')
     root.account = plan.handoff?.lead ?? plan.tasks[0].account
     root.state = roles.some(r=>r.kind==='decision' && r.taskStatus==='running') ? 'running' :
-      byRole.get('worker:'+plan.tasks.at(-1).id).taskStatus
+      roleOf('worker:'+plan.tasks[plan.tasks.length-1].id).taskStatus
   }
-  const attempts = db.all(`SELECT i.role_id roleId,i.agent_id agentId,i.dispatch_id dispatchId,
+  const attempts = db.all<Attempt>(`SELECT i.role_id roleId,i.agent_id agentId,i.dispatch_id dispatchId,
       i.state,i.ended_at endedAt,i.stop_reason stopReason,d.agent,d.account,d.phase,d.started_at startedAt,
       s.session_id sessionId,s.generation,r.version reportVersion,
       a.account_id accountId,a.version bindingVersion
@@ -121,21 +133,22 @@ export function inspectCluster(db, project, runId) {
     LEFT JOIN sessions s ON s.run_id=i.run_id AND s.dispatch_id=i.dispatch_id AND s.project_id=?
     LEFT JOIN reports r ON r.dispatch_id=i.dispatch_id AND r.version=1
     WHERE i.run_id=? ORDER BY d.rowid`,project,runId)
-  const inputs = new Map()
-  for (const row of db.all(`SELECT dispatch_id,needs_id taskId,source_dispatch_id dispatchId,report_version reportVersion
+  const inputs = new Map<string,ReportInput[]>()
+  for (const row of db.all<ReportInput & {dispatch_id:string}>(`SELECT dispatch_id,needs_id taskId,source_dispatch_id dispatchId,report_version reportVersion
     FROM dispatch_inputs WHERE run_id=? ORDER BY rowid`,runId)) {
     const { dispatch_id, ...ref } = row
-    if (!inputs.has(dispatch_id)) inputs.set(dispatch_id,[])
-    inputs.get(dispatch_id).push(ref)
+    const refs=inputs.get(dispatch_id)??[]
+    refs.push(ref)
+    inputs.set(dispatch_id,refs)
   }
   for (const attempt of attempts) {
-    const role = byRole.get(attempt.roleId)
+    const role = roleOf(attempt.roleId)
     attempt.inputs = inputs.get(attempt.dispatchId) ?? []
     role.history.push(attempt)
     if (attempt.endedAt === null) Object.assign(role,attempt)
     else if (!role.agentId && !['ready','pending'].includes(role.taskStatus)) role.state = 'stopped'
   }
-  const sequence = db.get('SELECT coalesce(max(sequence),0) n FROM events WHERE run_id=?',runId).n
+  const sequence = db.get<{n:number}>('SELECT coalesce(max(sequence),0) n FROM events WHERE run_id=?',runId)!.n
   return { projectId:project,runId,planVersion:run.plan_version,sequence,
     activeCount:roles.filter(r=>r.state === 'active').length, roles }
 }

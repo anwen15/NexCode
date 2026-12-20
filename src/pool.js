@@ -102,7 +102,9 @@ export function evaluate(db,run,task,a,dispatchId) {
   return {rows,margins,margin:Math.min(...margins.map(m=>m.remaining))}
 }
 
-export function choose(db,run,task,{hold=false,schedule}={}) {
+/** @param {{hold?:boolean,schedule?:(a:import('./domain.js').AccountRow,q:NonNullable<import('../shared/contracts.js').Account['quota']>)=>void}} [settings] */
+export function choose(db,run,task,settings={}) {
+  const {hold=false,schedule}=settings
   const move=db.get("SELECT source_scope,source_identity FROM handoffs WHERE run_id=? AND task_id=? AND state='waiting'",run.run_id,task.id)
   const list=members(db,run.project_id).filter(a=>task.grants.includes(a.grant_id))
   const recent=db.all(`SELECT d.identity_hash FROM pool_decisions d JOIN runs r USING(run_id)
@@ -136,6 +138,7 @@ export function choose(db,run,task,{hold=false,schedule}={}) {
   return {winner,details,reason}
 }
 
+/** @param {string | null} [id] */
 export function recordDecision(db,run,task,decision,id=null) {
   db.run('DELETE FROM pool_decisions WHERE run_id=? AND task_id=? AND dispatch_id IS NULL',run.run_id,task.id)
   const {winner,reason,details}=decision

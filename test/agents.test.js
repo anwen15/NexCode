@@ -4,9 +4,9 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getAgent } from '../src/agents.js'
-import { manageAccount, runCodex } from '../src/codex.js'
-import { parsePlan } from '../src/workflow.js'
+import { getAgent } from '../dist/backend/src/agents.js'
+import { manageAccount, runCodex } from '../dist/backend/src/codex.js'
+import { parsePlan } from '../dist/backend/src/workflow.js'
 
 test('NexCode 按别名沿用旧账号目录，新目录优先', t => {
   const home = mkdtempSync(join(tmpdir(), 'nexcode-test-'))
@@ -17,7 +17,7 @@ test('NexCode 按别名沿用旧账号目录，新目录优先', t => {
   mkdirSync(join(legacy, 'codex-beta'), { recursive: true })
   mkdirSync(join(current, 'codex-beta'), { recursive: true })
   const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { accountEnv } from './src/codex.js'
+    import { accountEnv } from './dist/backend/src/codex.js'
     console.log(JSON.stringify(['alpha', 'beta', 'gamma'].map(id => accountEnv(id).CODEX_HOME)))
   `], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } })
   assert.equal(probe.status, 0, probe.stderr)
@@ -44,7 +44,7 @@ test('未接入的 Agent 在账号操作和整份计划预检时均被拒绝', t
     { id: 'second', account: 'alpha', prompt: 'check', agent: 'claude' }
   ] }))
   assert.throws(()=>getAgent('claude'),/未接入 Agent "claude"/)
-  const result = spawnSync(process.execPath, ['src/desktop.js','--live','--plan',file], {
+  const result = spawnSync(process.execPath, ['dist/backend/src/desktop.js','--live','--plan',file], {
     encoding: 'utf8', env: { ...process.env, HOME: dir, USERPROFILE: dir }
   })
   assert.equal(result.status,1)

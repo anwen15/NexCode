@@ -1,10 +1,15 @@
+import type { TaskSpec, DynamicPlan, FileScope } from './domain.js'
+import type { Binding } from '../shared/contracts.js'
 import { checkName, parsePlan } from './workflow.js'
 import { budgetOf } from './estimation.js'
+
+type Proposal = {action:'add'|'finish'; report:string; additions:TaskSpec[]; approval?:string|null; evidence?:string[]; memory?:{topic:string;body:string}}
+type WorkerProposal = {id:string; goal:string; acceptance:string; deliverable:string; scope:string; dependsOn:string[]; review?:string; estimate?:Record<string,number>}
 
 const maxRounds = 3
 const maxWorkers = 8
 
-export function allocationInstruction(template) {
+export function allocationInstruction(template: TaskSpec) {
   const mode=template.automatic?'已授权项目池自动分配':'固定账号'
   return '\nWorker 派发方式：'+mode+'。不得自行指定账号。'+(template.budget ?
     '每次执行的窗口上界（百分点）为 '+JSON.stringify(template.budget)+
@@ -12,7 +17,7 @@ export function allocationInstruction(template) {
     '没有用户给出的窗口上界，禁止臆测或指定额度。')
 }
 
-function instruction(goal, round, workers) {
+function instruction(goal: string, round: number, workers: TaskSpec[]) {
   const remaining = round < maxRounds ? maxWorkers - workers.length : 0
   const catalog = workers.map(({id, title, acceptance, deliverable, dependsOn,review}) => ({id, goal:title, acceptance, deliverable, dependsOn,review}))
   return [
@@ -29,16 +34,16 @@ function instruction(goal, round, workers) {
   ].join('\n')
 }
 
-export function developmentInstruction(goal,files) {
+export function developmentInstruction(goal: string,files: FileScope[]) {
   return '你是 NexCode 总 Agent，只规划。用户目标及逐项授权的文件为 '+JSON.stringify({goal,files})+
     '。按给定顺序为每个文件各规划一项独立任务，来自同一基线，不得改变顺序、数量或授权。只输出 JSON '+
     '{"action":"add","reason":"分工说明","tasks":[{"goal":"具体修改和验收要求"}]}。平台自动安排两项独立复核，合入由用户决定。'
 }
 
-function developmentTasks(plan,goal,current,proposal) {
+function developmentTasks(plan: DynamicPlan,goal: string,current: TaskSpec,proposal: {tasks:{goal:string}[];reason:string}): Proposal {
   const {worker}=plan.dynamic
   fields(proposal,['action','reason','tasks'])
-  if (current.round || !Array.isArray(proposal.tasks) || proposal.tasks.length!==current.files.length)
+  if (!current.files || current.round || !Array.isArray(proposal.tasks) || proposal.tasks.length!==current.files.length)
     throw new Error('开发计划必须与逐项文件授权一致')
   const writers=current.files.map((writer,i)=>{
     fields(proposal.tasks[i],['goal'])
@@ -52,17 +57,17 @@ function developmentTasks(plan,goal,current,proposal) {
     prompt:'独立只读复核组合差异的'+title+'。原始目标为 '+JSON.stringify(goal)+
       '。以差异为准，原目录仍是基线。不得引用其他复核者意见。第一行仅写 PASS 或 FAIL，下一行开始陈述证据及未验证项，最多 2000 字。'
   }))
-  const next={...current,id:'coord-1',round:1,dependsOn:[current.id,...writers.concat(reviews).map(t=>t.id)],
+  const next={...current,id:'coord-1',round:1,dependsOn:[current.id,...[...writers,...reviews].map(t=>t.id)],
     prompt:'只读汇总以下目标的实现、两份独立复核结论和未解决风险，不得声称已合入。目标为 '+JSON.stringify(goal)+
       '。只返回 JSON {"action":"finish","answer":"交付说明","evidence":["review-1","review-2"]}'}
   return {action:'add',report:content(proposal.reason,1500),additions:[...writers,...reviews,next]}
 }
 
 // Both bindings are authorized and pinned at submission. The template never becomes a dispatch.
-export function coordinationPlan(goal, bindings, live) {
+export function coordinationPlan(goal: string, bindings: Binding[] | undefined, live: boolean) {
   const selected = Array.isArray(bindings) ? bindings : []
-  const lead = live ? selected.find(b=>b?.taskId==='coord-0') : {account:'alpha'}
-  const worker = live ? selected.find(b=>b?.taskId==='worker-template') : {account:'beta'}
+  const lead = live ? selected.find(b=>b?.taskId==='coord-0') : {account:'alpha',automatic:false}
+  const worker = live ? selected.find(b=>b?.taskId==='worker-template') : {account:'beta',automatic:false}
   if (!lead?.account || lead.automatic || !worker) throw new Error('请选择固定总 Agent 账号和 Worker 账号或账号池')
   return parsePlan({tasks:[
     {id:'coord-0',account:lead.account,prompt:instruction(goal,0,[])},
@@ -70,28 +75,29 @@ export function coordinationPlan(goal, bindings, live) {
   ]})
 }
 
-function fields(item, names) {
+function fields(item: unknown, names: string[]) {
   if (!item || typeof item!=='object' || Array.isArray(item) ||
       Object.keys(item).length!==names.length || names.some(k=>!Object.hasOwn(item,k))) {
     throw new Error('决策字段缺失或含未授权字段')
   }
 }
 
-function content(value, limit) {
+function content(value: unknown, limit: number) {
   if (typeof value!=='string' || !value.trim() || value.length>limit) throw new Error('决策文本为空或过长')
   return value.trim()
 }
 
-function normalize(value) {
+function normalize(value: string) {
   return value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu,'')
 }
 
 // Validate the entire proposal before the caller changes any task, role or report.
-export function decide(plan, goal, output) {
+export function decide(plan: DynamicPlan, goal: string, output: string): Proposal {
   let proposal
   try { proposal = JSON.parse(content(output, 48000)) }
   catch { throw new Error('需要有效的 JSON 决策，最长 48000 字符') }
   const current = plan.tasks.at(-1)
+  if (!current || current.round==null) throw new Error('缺少当前协调轮次')
   const workers = plan.tasks.filter(t=>!t.coordinator)
   if (proposal?.action==='finish') {
     fields(proposal,['action','answer','evidence',...(Object.hasOwn(proposal,'memory')?['memory']:[])])
@@ -117,15 +123,15 @@ export function decide(plan, goal, output) {
   const report = content(proposal.reason,1500)
   if (!Array.isArray(proposal.tasks) || !proposal.tasks.length || current.round>=maxRounds ||
       workers.length+proposal.tasks.length>maxWorkers) throw new Error('需要非空任务，最多 3 批、8 个 Worker')
-  const goals = new Set(workers.map(t=>normalize(t.title)))
-  const added = proposal.tasks.map(t=>{
+  const goals = new Set(workers.map(t=>normalize(t.title??t.id)))
+  const added:TaskSpec[] = proposal.tasks.map((t:WorkerProposal)=>{
     fields(t,['id','goal','acceptance','deliverable','scope','dependsOn',
       ...['review','estimate'].filter(k=>t && Object.hasOwn(t,k))])
     checkName(t.id)
     if (t.id.startsWith('coord-') || ['worker-template','coordinator','user'].includes(t.id) || t.scope!=='read-only') throw new Error('保留标识或超出只读范围')
     if (!Array.isArray(t.dependsOn) || t.dependsOn.length>maxWorkers) throw new Error('依赖无效')
     t.dependsOn.forEach(checkName)
-    if (Object.hasOwn(t,'review') && !['independent','resolve'].includes(t.review)) throw new Error('未知复核方式')
+    if (Object.hasOwn(t,'review') && !['independent','resolve'].includes(t.review??'')) throw new Error('未知复核方式')
     if (t.review==='independent' && t.dependsOn.length) throw new Error('独立复核不得读取其他报告')
     if (t.review==='resolve' && (t.dependsOn.length!==2 ||
         !t.dependsOn.every(id=>workers.some(w=>w.id===id && w.review==='independent')))) throw new Error('需要两份已有的独立报告')
@@ -134,7 +140,7 @@ export function decide(plan, goal, output) {
     if (Object.hasOwn(t,'estimate')) {
       estimate=budgetOf(t.estimate)
       const allowed=plan.dynamic.worker.budget
-      if (!estimate || Object.hasOwn(t.estimate,'buffer') ||
+      if (!estimate || !t.estimate || Object.hasOwn(t.estimate,'buffer') ||
           Object.entries(estimate).some(([window,n])=>n>(allowed?.[window]??0))) throw new Error('任务估计超过已授权窗口预算或缺少上界')
     }
     const acceptance = content(t.acceptance,800)

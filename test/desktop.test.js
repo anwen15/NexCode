@@ -4,10 +4,11 @@ import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
-import { client } from '../src/ipc.js'
+import { client } from '../dist/backend/src/ipc.js'
 import { isolate } from '../support/isolated-host.js'
 
 test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不发送请求，关闭窗口即退出等待', {timeout:10000}, async t => {
@@ -37,7 +38,7 @@ test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不�
     hello.apiVersion = 999
     await assert.rejects(read, /新版 NexCode/)
     hello.apiVersion = 2
-    const child = spawn(process.execPath, ['src/desktop.js'], {windowsHide:true, timeout:5000})
+    const child = spawn(process.execPath, ['dist/backend/src/desktop.js'], {windowsHide:true, timeout:5000})
     const exit = once(child, 'exit')
     const [line] = await once(child.stdout, 'data')
     assert.match(JSON.parse(line).waitingForHost, /协议 v2，/)
@@ -50,9 +51,56 @@ test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不�
   }
 })
 
+test('桌面控制使用当前控制版本，阻止过期指令并按请求 ID 重放回执', {timeout:15000},async t=>{
+  isolate(t)
+  const send=client()
+  const {id}=await send({action:'submit',kind:'run',dynamic:true,review:true,text:'test',requestId:randomUUID()})
+  let run
+  for(let i=0;i<150;i++) {
+    run=await send({action:'inspect',runId:id})
+    if (run.tasks.some(task=>task.status==='approval')) break
+    await delay(40)
+  }
+  assert.ok(run.tasks.some(task=>task.status==='approval'))
+  await send({action:'pause',runId:id,expectedState:run.state,planVersion:run.planVersion,
+    expectedControlSequence:run.controlSequence,requestId:randomUUID()})
+  const child=spawn(process.execPath,['dist/backend/src/desktop.js'],{windowsHide:true,timeout:9000})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  const next=async()=>JSON.parse((await lines.next()).value)
+  const post=msg=>child.stdin.write(JSON.stringify(msg)+'\n')
+  try {
+    const {state}=await next()
+    assert.equal(state.session.status,'paused')
+    for (const [command,reason] of [
+      [{action:'unknown'},/未知桌面请求/],
+      [{action:'submit',kind:'steer',id,taskId:'design',sessionId:'old',text:'test',generation:1},/缺少介入目标/],
+      [{action:'changes.merge',runId:id,repo:'main',version:'expired'},/候选版本已变化/]
+    ]) {
+      post({...command,instance:state.instance,requestId:randomUUID()})
+      assert.match((await next()).error,reason)
+      assert.equal((await next()).state.session.status,'paused')
+    }
+    const resume={action:'resume',runId:id,expectedState:'paused',instance:state.instance,
+      planVersion:state.session.planVersion,expectedControlSequence:state.session.controlSequence,requestId:randomUUID()}
+    post({...resume,expectedControlSequence:0})
+    assert.equal((await next()).error,'STALE_CONTROL')
+    assert.equal((await next()).state.session.status,'paused')
+    post(resume)
+    const active=(await next()).state.session
+    assert.equal(active.status,'running')
+    post(resume)
+    assert.equal((await next()).state.session.controlSequence,active.controlSequence)
+    post({...resume,action:'cancel',expectedState:'running',expectedControlSequence:active.controlSequence,requestId:randomUUID()})
+    assert.equal((await next()).state.session.status,'cancelled')
+  } finally {
+    child.stdin.end()
+    if (child.exitCode===null) await once(child,'exit')
+  }
+})
+
 test('客户端演示通过桌面管道收到完整 JSON，汇总包含两份审查报告', t => {
   isolate(t)
-  const { status, stdout, stderr } = spawnSync(process.execPath, ['src/desktop.js'], {
+  const { status, stdout, stderr } = spawnSync(process.execPath, ['dist/backend/src/desktop.js'], {
     encoding: 'utf8', input:''
   })
   assert.equal(status, 0, stderr)
@@ -76,7 +124,7 @@ test('桌面管道登记第二仓库，保留主仓库并拒绝旧策略', {time
   const git=(...args)=>assert.equal(spawnSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd:path,windowsHide:true}).status,0)
   git('init','-b','main')
   git('commit','--allow-empty','-m','test')
-  const child=spawn(process.execPath,['src/desktop.js','--live'],{windowsHide:true,timeout:12000})
+  const child=spawn(process.execPath,['dist/backend/src/desktop.js','--live'],{windowsHide:true,timeout:12000})
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const next=async()=>JSON.parse((await lines.next()).value)
   try {

@@ -1,3 +1,7 @@
+import type { Plan, RunPlan, RunRow, TaskRow, TaskSpec, AccountRow, TurnRow, ChatTurn, SubmitRequest, DispatchRow } from './domain.js'
+import type { Account, State } from '../shared/contracts.js'
+import { failure, taskOf } from './domain.js'
+import type { HostCommand } from './protocol.js'
 import { developmentPlan, openTree, finishTree, reviewInput, changeCommand, repositoryRoot } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { Store } from './store.js'
@@ -21,19 +25,56 @@ import { authorizePool, changeMember, choose, evaluate, hasAccess, leadTask, mem
 import { createRun, getRun, claim, deferForQuota, prepare, control, settle, advance } from './runs.js'
 import { createTurn, prepareTurn, finishTurn, turnEvent, snapshot, inspect } from './sessions.js'
 
+type Identity = Pick<TaskSpec,'agent'|'account'>
+type AccountTarget = {runId?:string;sessionId?:string}
+type Quota = NonNullable<Account['quota']>
+type Steer = (text:string)=>Promise<unknown>
+type ScheduledRun = RunRow & {tasks:TaskSpec[];lead?:TaskSpec;protected?:boolean}
+type Adapter = {
+  manageAccount(action:'status',account:string):void
+  readIdentity?(account:string,scope:'quota'|'full'|'identity'):Promise<unknown>
+  execute(task:TaskSpec,inputs:Record<string,string>,options:{
+    cwd:string
+    demoInteractive?:boolean
+    handoff?:ReturnType<typeof handoffChannel>
+    workspace?:ReturnType<typeof openTree>
+    memory:ReturnType<typeof memoryChannel>
+    beforeResume():Promise<void>
+    onRotating?():void
+    onProfile?(model:string,effort:string):false|void
+    onLimitsChanged?():void
+    onReady?(send:Steer):void
+    onMessage?(text:string):void
+  }):unknown
+}
+export type HostOptions = {
+  dir?:string
+  live?:boolean
+  resolveAgent?:(name:string)=>Adapter
+  onFatal?:(error:unknown)=>void
+}
+
 export class RuntimeHost {
-  constructor({ dir, live = false, resolveAgent = live ? getAgent : resolveDemoAgent, onFatal } = {}) {
+  readonly db: Store
+  readonly live: boolean
+  private readonly resolve: (name:string)=>Adapter
+  private readonly onFatal?: HostOptions['onFatal']
+  readonly active = new Set<string>()
+  private readonly workers = new Map<string,Steer>()
+  private readonly demoRuns = new Set<string>()
+  private readonly accountClients = new Map<string,number>()
+  readonly refreshes = new Map<string,Promise<{error?:string|null}> & {followUp?:boolean}>()
+  private readonly handoffObservers = new Map<string,()=>void>()
+  readonly resets = new Map<string,NodeJS.Timeout & {at:number}>()
+  private inboxTimer?:NodeJS.Timeout
+  scheduled?:NodeJS.Immediate|null
+  closed=false
+
+  constructor({ dir, live = false, resolveAgent = live ? getAgent : resolveDemoAgent, onFatal }: HostOptions = {}) {
     this.db = new Store(dir)
     this.live = live
     this.resolve = resolveAgent
     this.onFatal = onFatal
-    this.active = new Set()
-    this.workers = new Map()
-    this.demoRuns = new Set()
-    this.accountClients = new Map()
-    this.refreshes = new Map()
-    this.handoffObservers = new Map()
-    this.resets = new Map()
     this.reconcile()
   }
 
@@ -44,12 +85,12 @@ export class RuntimeHost {
       db.run("UPDATE turns SET state='steer_unknown' WHERE state='steering'")
       // Only unstarted claims are safe for the new owner to settle after a failed preflight.
       db.run("UPDATE dispatches SET owner_id=? WHERE released_at IS NULL AND phase='claimed'", db.ownerId)
-      for (const d of db.all("SELECT * FROM dispatches WHERE released_at IS NULL AND phase IN ('starting','running')")) {
+      for (const d of db.all<DispatchRow>("SELECT * FROM dispatches WHERE released_at IS NULL AND phase IN ('starting','running')")) {
         markUncertain(db, d.dispatch_id, 'host-restart')
       }
       db.run(`UPDATE claims SET uncertain=1 WHERE kind!='dispatch' OR holder IN
         (SELECT dispatch_id FROM dispatches WHERE phase!='claimed')`)
-      for (const t of db.all("SELECT * FROM turns WHERE state IN ('starting','running','queued')")) {
+      for (const t of db.all<TurnRow>("SELECT * FROM turns WHERE state IN ('starting','running','queued')")) {
         if (t.state === 'queued') finishTurn(db, t, null, '主机中断，未投递。请确认后重新发送。')
         else {
           db.run("UPDATE turns SET state='uncertain',error='发送结果未知，请核对' WHERE turn_id=?", t.turn_id)
@@ -57,7 +98,7 @@ export class RuntimeHost {
           turnEvent(db, t.session_id, t.turn_id, 'turn.uncertain')
         }
       }
-      for (const r of db.all("SELECT * FROM runs WHERE state IN ('running','pausing','cancelling')")) {
+      for (const r of db.all<RunRow>("SELECT * FROM runs WHERE state IN ('running','pausing','cancelling')")) {
         if (r.state !== 'cancelling') {
           const seq = db.event(r.run_id, 'control.recoveryPause')
           db.run("UPDATE runs SET state='pausing', control_sequence=? WHERE run_id=?", seq, r.run_id)
@@ -67,17 +108,17 @@ export class RuntimeHost {
     })
   }
 
-  state(project, id, plan) {
-    const view = snapshot(this.db, project, id, plan, this.live)
-    view.projectRules = projectRules(this.db,project)
+  state(project: string, id: string | null | undefined, plan: Plan) {
+    const view:State = {...snapshot(this.db, project, id, plan, this.live),workerInput:true,projectRules:projectRules(this.db,project)}
     if (this.live) {
       this.checkAccountClients()
-      view.managedAccounts = listAccounts(this.db)
-      const pool=members(this.db,project)
+      const managed:Account[] = listAccounts(this.db)
+      view.managedAccounts = managed
+      const pool:{account_id:string;weight:number}[]=members(this.db,project)
       view.poolVersion=poolVersion(pool)
-      for (const a of view.managedAccounts) a.poolWeight=pool.find(m=>m.account_id===a.accountId)?.weight ?? 0
+      for (const a of managed) a.poolWeight=pool.find(m=>m.account_id===a.accountId)?.weight ?? 0
       const now = Date.now()
-      for (const a of view.managedAccounts) {
+      for (const a of managed) {
         if (!a.quota) continue
         for (const w of a.quota.buckets.flatMap(b=>b.windows)) {
           const time = w.resetsAt*1000
@@ -91,31 +132,31 @@ export class RuntimeHost {
           continue
         }
         if (task.automatic) continue
-        const a=this.db.get("SELECT * FROM managed_accounts WHERE account_key=? AND state='enabled'",accountKey(task))
+        const a=this.db.get<AccountRow>("SELECT * FROM managed_accounts WHERE account_key=? AND state='enabled'",accountKey(task))
         if (!a) continue
         const q=snapshotOf(a)
         const run={project_id:project,run_id:view.session.id}
         if (q?.blocked || !quote(this.db,run,task,a,q)) view.session.waitingForQuota=true
       }
-      view.accounts = view.managedAccounts.filter(a=>a.agent==='codex' && a.state==='enabled' &&
+      view.accounts = managed.filter(a=>a.agent==='codex' && a.state==='enabled' &&
         a.health==='signed-in' && !['uncertain','account'].includes(a.occupancy)).map(a=>a.account)
     }
-    view.workerInput = true
     for (const task of view.session?.tasks ?? []) {
-      task.canSteer = !view.archived && view.session.status === 'running' && this.workers.has(task.dispatchId) && hasAccess(this.db,task.dispatchId) &&
+      task.canSteer = !view.archived && view.session?.status === 'running' && !!task.dispatchId && this.workers.has(task.dispatchId) && hasAccess(this.db,task.dispatchId) &&
         !task.messages?.some(m => m.delivery === 'steering' || m.delivery === 'steer_unknown')
     }
     return view
   }
 
-  steer(project, config, command) {
+  steer(project: string, config: {version:number}, command: SubmitRequest) {
     const { id, taskId, dispatchId, sessionId, text, requestId, expectedPolicyVersion, instance } = command
     const db = this.db
-    let send
+    if (!id || !sessionId || !taskId || !dispatchId) throw new Error('缺少介入目标')
+    let send:Steer|undefined
     const result = db.receipt(project, 'steer', requestId, [id, taskId, dispatchId, sessionId, text, expectedPolicyVersion,command.generation], () => {
       if (instance !== db.ownerId || expectedPolicyVersion !== config.version) throw new Error('项目或主机已变化，请重新选择 Worker')
       send = this.workers.get(dispatchId)
-      const target = db.get(`SELECT d.agent,d.account,s.generation FROM sessions s JOIN dispatches d USING(dispatch_id,run_id)
+      const target = db.get<Identity & {generation:number}>(`SELECT d.agent,d.account,s.generation FROM sessions s JOIN dispatches d USING(dispatch_id,run_id)
         JOIN runs r ON r.run_id=s.run_id AND r.project_id=s.project_id WHERE s.project_id=? AND s.run_id=? AND s.session_id=?
         AND s.kind='worker' AND s.state='active' AND d.task_id=? AND d.dispatch_id=? AND d.phase='running'
         AND d.released_at IS NULL AND r.state='running' AND d.owner_id=?`, project,id,sessionId,taskId,dispatchId,instance)
@@ -135,19 +176,20 @@ export class RuntimeHost {
     })
     // A replayed receipt must never repeat a write to an external turn.
     if (send) {
-      const finish = status => {
+      const finish = (status:string) => {
         if (!this.closed) db.write(() => {
           db.run("UPDATE turns SET state=? WHERE turn_id=? AND state='steering'",status,result.turnId)
           turnEvent(db,sessionId,result.turnId,'worker.' + status)
         })
       }
-      Promise.resolve().then(() => send(text)).then(() => finish('steered'),
+      const steer = send
+      Promise.resolve().then(() => steer(text)).then(() => finish('steered'),
         error => finish(error?.rejected ? 'steer_rejected' : 'steer_unknown')).catch(error => this.fail(error))
     }
     return result
   }
 
-  submit(project, command) {
+  submit(project: string, command: SubmitRequest) {
     const db = this.db
     const config = policy(db, project)
     const { kind, requestId, id, account, expectedPolicyVersion, expectedEventSequence } = command
@@ -159,11 +201,11 @@ export class RuntimeHost {
     if (dynamic && (kind !== 'run' || command.plan)) throw new Error('自主协作由平台创建计划')
     const tasks = dynamic ? coordinationPlan(text,command.bindings,this.live) : kind === 'run' ? parsePlan(command.plan) : null
     if (tasks && id) throw new Error('不允许指定新运行 ID')
-    const payload = [id, kind === 'chat' ? account : null, text, tasks, expectedPolicyVersion, expectedEventSequence]
+    const payload:unknown[] = [id, kind === 'chat' ? account : null, text, tasks, expectedPolicyVersion, expectedEventSequence]
     if (command.bindings) payload.push(command.bindings)
     if (dynamic) payload.push('dynamic')
     if (dynamic && command.review===true) payload.push('review')
-    let changes
+    let changes: ReturnType<typeof developmentPlan>|undefined
     if (command.development!=null) {
       if (!dynamic) throw new Error('隔离开发仅在自主协作中开放')
       payload.push({development:command.development})
@@ -172,12 +214,13 @@ export class RuntimeHost {
     const result = db.receipt(project, kind, requestId, payload, (hash, repositories) => {
       if (kind === 'chat') return createTurn(db, project, { id, account, text, expectedEventSequence })
       if (command.handoff && !dynamic) throw new Error('自动接替只在自主协作中开放')
+      if (!tasks || !repositories) throw new Error('缺少协作计划或仓库')
       const handoff=command.handoff ? authorizeHandoff(db,project,config,tasks,command.handoff,this.live) : undefined
       return createRun(db, project, tasks, text, requestId, hash, repositories, expectedPolicyVersion, dynamic, command.review===true,handoff,changes)
     }, () => {
       if (expectedPolicyVersion != null && config.version !== expectedPolicyVersion) throw new Error('STALE_POLICY')
       if (command.bindings) {
-        const requested = tasks ?? [{agent:'codex',account}]
+        const requested:(Identity & {id?:string;budget?:TaskSpec['budget']})[] = tasks ?? [{agent:'codex',account:account??''}]
         if (!Array.isArray(command.bindings) || command.bindings.length!==requested.length ||
             command.bindings.some(b=>!b || typeof b!=='object')) throw new Error('请逐项核对账号')
         for (const task of requested) {
@@ -190,7 +233,7 @@ export class RuntimeHost {
             continue
           }
           const a = checkEnabled(db,accountKey(task))
-          if (!a || a.health!=='signed-in' || selected?.account!==task.account || selected.accountId!==a.account_id || selected.bindingVersion!==a.version) {
+          if (!a || a.health!=='signed-in' || !selected || selected.account!==task.account || selected.accountId!==a.account_id || selected.bindingVersion!==a.version) {
             throw new Error('账号已变化，请重新选择后再发送')
           }
           const budget=budgetOf(selected.budget)
@@ -199,10 +242,14 @@ export class RuntimeHost {
       }
       if (!tasks) return
       const unique = new Map(tasks.filter(t=>!t.automatic).map(t => [accountKey(t), t]))
-      for (const t of tasks) checkCapabilities(t, this.resolve(t.agent))
+      const adapters=new Map<string,Adapter>()
+      for (const t of tasks) {
+        if (!adapters.has(t.agent)) adapters.set(t.agent,this.resolve(t.agent))
+        checkCapabilities(t,adapters.get(t.agent))
+      }
       for (const [key,t] of unique) {
         checkEnabled(db,key)
-        if (!occupied(db,key)) this.resolve(t.agent).manageAccount('status', t.account)
+        if (!occupied(db,key)) adapters.get(t.agent)!.manageAccount('status', t.account)
       }
       const repos=baselines(db, project)
       if (command.development!=null) changes=developmentPlan(db,command.development,repos,this.resolve===resolveDemoAgent)
@@ -213,10 +260,12 @@ export class RuntimeHost {
     return result
   }
 
-  command(project, message) {
+  command(project: string, message: Extract<HostCommand,{action:'submit'}>): ReturnType<RuntimeHost['submit']>
+  command(project: string, message: HostCommand): unknown
+  command(project: string, message: HostCommand) {
     const db = this.db
-    const { action, runId, after = 0, requestId } = message
-    if (message.expected && ['account.acquire','account.disable','account.remove'].includes(action)) {
+    const { action } = message
+    if ('expected' in message && message.expected && ['account.acquire','account.disable','account.remove'].includes(action)) {
       checkSelection(db,message.account,message.expected)
     }
     policy(db, project, ['policy','state','runs','inspectCluster','inspect','events','receipt','recover','history'].includes(action))
@@ -242,7 +291,7 @@ export class RuntimeHost {
       case 'configure': return configure(db, project, message)
       case 'repository.add': {
         if (!this.live || message.instance!==db.ownerId || message.projectId!==project) throw new Error('请重新核对项目与仓库')
-        const existing=db.all('SELECT repo_id id,checkout_path path FROM repositories WHERE project_id=?',project)
+        const existing=db.all<{id:string;path:string}>('SELECT repo_id id,checkout_path path FROM repositories WHERE project_id=?',project)
         const path=repositoryRoot(message.path)
         if (existing.some(r=>r.path===path)) throw new Error('此仓库已登记')
         const repositories=[...existing.filter(r=>r.id!=='main'),{id:message.repo,path}]
@@ -250,21 +299,23 @@ export class RuntimeHost {
       }
       case 'state': return this.state(project, message.id, { tasks: parsePlan(message.plan) })
       case 'runs': return db.all('SELECT run_id runId,state,goal,control_sequence controlSequence FROM runs WHERE project_id=? ORDER BY rowid DESC', project)
-      case 'inspectCluster': return inspectCluster(db, project, runId)
+      case 'inspectCluster': return inspectCluster(db, project, message.runId)
       case 'inspect':
-      case 'recover': return inspect(db, project, runId)
+      case 'recover': return inspect(db, project, message.runId)
       case 'events': {
+        const {runId,after=0}=message
         if (!Number.isSafeInteger(after) || after < 0) throw new Error('无效游标')
         if (message.sessionId) {
           return db.all(`SELECT e.* FROM session_events e JOIN sessions s USING(session_id)
             WHERE s.project_id=? AND e.session_id=? AND sequence>? ORDER BY sequence`, project, message.sessionId, after)
         }
         getRun(db, project, runId)
-        return db.all('SELECT * FROM events WHERE run_id=? AND sequence>? ORDER BY sequence',runId,after)
+        return db.all<{kind:string;sequence:number;dispatch_id:string;data_json:string}>('SELECT * FROM events WHERE run_id=? AND sequence>? ORDER BY sequence',runId,after)
           .map(({kind,sequence,dispatch_id,data_json}) => ({ type:kind, sequence, runId, dispatchId:dispatch_id, ...JSON.parse(data_json) }))
       }
       case 'receipt': {
-        const row = db.get('SELECT decision FROM receipts WHERE project_id=? AND scope=? AND request_id=?', project, message.scope, requestId)
+        const { requestId } = message
+        const row = db.get<{decision:string}>('SELECT decision FROM receipts WHERE project_id=? AND scope=? AND request_id=?', project, message.scope, requestId)
         return row ? JSON.parse(row.decision) : null
       }
       case 'backup':
@@ -277,16 +328,16 @@ export class RuntimeHost {
           LEFT JOIN dispatches d ON c.holder=d.dispatch_id LEFT JOIN runs r ON d.run_id=r.run_id
           WHERE c.kind='account' OR s.project_id=? OR r.project_id=?`, project,project)
       case 'resolve-claim': {
-        const { holder, evidence } = message
+        const { holder, evidence, requestId } = message
         const result = db.receipt(project, 'resolve-claim', requestId, [holder,evidence], () => {
-          const entry = db.get("SELECT * FROM claims WHERE holder=? AND uncertain=1 AND kind!='dispatch'", holder)
+          const entry = db.get<{kind:string;account_key:string}>("SELECT * FROM claims WHERE holder=? AND uncertain=1 AND kind!='dispatch'", holder)
           if (!entry || !evidence?.trim()) throw new Error('需要待核对的会话或账号操作与停止证据')
           if (message.expected) {
             checkSelection(db,message.account,message.expected)
             if (entry.kind!=='account' || entry.account_key!=='codex:'+message.account) throw new Error('账号操作不匹配')
           }
           if (entry.kind === 'turn') {
-            const t = db.get(`SELECT t.* FROM turns t JOIN sessions s USING(session_id)
+            const t = db.get<TurnRow>(`SELECT t.* FROM turns t JOIN sessions s USING(session_id)
               WHERE s.project_id=? AND t.turn_id=? AND t.state='uncertain'`, project, holder)
             if (!t) throw new Error('无效的会话目标')
             db.run("UPDATE turns SET state='failed',error='已确认停止，未自动重投' WHERE turn_id=?", holder)
@@ -328,7 +379,7 @@ export class RuntimeHost {
       case 'account.release': {
         const {holder,success} = message
         const lease = accountLease(db,holder)
-        const finish = observation => {
+        const finish = (observation?:unknown) => {
           const result = db.write(() => releaseAccount(db,holder,observation))
           this.accountClients.delete(holder)
           this.wake()
@@ -337,7 +388,7 @@ export class RuntimeHost {
         if (!lease.operation || success !== true) return finish()
         // Only the host observes identity, never trust client-supplied IDs.
         const [agent,account] = lease.account_key.split(':')
-        return Promise.resolve().then(() => this.resolve(agent).readIdentity(account,lease.operation==='logout'?'identity':'full'))
+        return Promise.resolve().then(() => this.resolve(agent).readIdentity?.(account,lease.operation==='logout'?'identity':'full'))
           .then(finish, () => finish())
       }
       case 'inbox.respond':
@@ -372,13 +423,13 @@ export class RuntimeHost {
     })
   }
 
-  fail(error) {
+  fail(error: unknown) {
     this.closed = true
     if (this.onFatal) this.onFatal(error)
     else throw error
   }
 
-  start(id, fn) {
+  start(id: string, fn: ()=>unknown) {
     this.active.add(id)
     setImmediate(async () => {
       try {
@@ -394,12 +445,12 @@ export class RuntimeHost {
 
   // Only merge reads for the same binding. Different profiles can share a user
   // while seeing different workspaces, model lists or usage buckets.
-  refreshAccount(a) {
+  refreshAccount(a: AccountRow) {
     const key = a.account_id + ':' + a.version
     const existing = this.refreshes.get(key)
     if (existing) return existing
     const [agent,alias] = a.account_key.split(':')
-    const request = Promise.resolve().then(()=>this.resolve(agent).readIdentity(alias,'full'))
+    const request = Promise.resolve().then(()=>this.resolve(agent).readIdentity?.(alias,'full'))
       .catch(()=>null).then(observation=>{
         if (this.closed) return {error:'主机已关闭'}
         const error = this.db.write(()=>updateObservation(this.db,a,observation))
@@ -416,9 +467,9 @@ export class RuntimeHost {
     return request
   }
 
-  refreshAfterEvent(a) {
+  refreshAfterEvent(a: AccountRow) {
     if (!this.live || this.closed || !snapshotOf(a)) return
-    const next = this.db.get('SELECT * FROM managed_accounts WHERE account_id=? AND version=?',a.account_id,a.version)
+    const next = this.db.get<AccountRow>('SELECT * FROM managed_accounts WHERE account_id=? AND version=?',a.account_id,a.version)
     if (next?.state!=='enabled' || next.operation) return
     const inFlight = this.refreshes.get(a.account_id + ':' + a.version)
     if (inFlight) {
@@ -433,21 +484,20 @@ export class RuntimeHost {
     this.refreshAccount(next).catch(e=>this.fail(e))
   }
 
-  scheduleReset(a,q,pool=false) {
+  scheduleReset(a: AccountRow,q: Quota,pool=false) {
     const now = Date.now()
     const at = Math.min(...q.buckets.flatMap(b=>b.windows.map(w=>w.resetsAt*1000)).filter(t=>t>q.checkedAt),
       pool ? q.checkedAt+(q.unavailable ? 60000 : 300000) : Infinity)
     if (!Number.isFinite(at)) return
     const key = a.account_id
-    if (this.resets.get(key)?.at<=at) return
+    if ((this.resets.get(key)?.at??Infinity)<=at) return
     clearTimeout(this.resets.get(key))
     const timer = setTimeout(()=>{
       this.resets.delete(key)
       if (at>Date.now()) this.wake()
       else this.refreshAfterEvent(a)
     },Math.max(1,Math.min(2147483647,at-now)))
-    timer.at=at
-    this.resets.set(key,timer)
+    this.resets.set(key,Object.assign(timer,{at}))
   }
 
   pump() {
@@ -455,14 +505,15 @@ export class RuntimeHost {
     for (const timer of this.resets.values()) clearTimeout(timer)
     this.resets.clear()
     const db = this.db
-    for (const t of db.all(`SELECT t.*,s.project_id,s.account,s.source_run_id,s.source_dispatch,s.source_version
+    for (const t of db.all<ChatTurn>(`SELECT t.*,s.project_id,s.account,s.source_run_id,s.source_dispatch,s.source_version
       FROM turns t JOIN sessions s USING(session_id) WHERE t.state='queued' ORDER BY t.rowid`)) {
       if (this.active.size >= 4) return
       const key = 'codex:' + t.account
       if (occupied(db,key)) continue
       const claimed = db.write(() => {
         try { checkBinding(db,key,{runId:t.source_run_id,sessionId:t.session_id}) }
-        catch (error) {
+        catch (cause) {
+          const error = failure(cause)
           if (error.code !== 'STALE_ACCOUNT') throw error
           finishTurn(db,t,null,error.message)
           return
@@ -474,24 +525,30 @@ export class RuntimeHost {
       })
       if (claimed) this.start(t.turn_id, () => this.chat(t))
     }
-    const runs=db.all("SELECT * FROM runs WHERE state='running' ORDER BY rowid")
-    const schedule=(a,q)=>{
+    const rows=db.all<RunRow>("SELECT * FROM runs WHERE state='running' ORDER BY rowid")
+    const schedule=(a:AccountRow,q:Quota)=>{
       if (!a.operation && a.health==='signed-in') this.scheduleReset(a,q,true)
     }
     let deadline=Infinity
-    for (const r of runs) {
-      const plan=JSON.parse(r.plan_json)
+    const runs:ScheduledRun[]=[]
+    for (const row of rows) {
+      const plan:RunPlan=JSON.parse(row.plan_json)
+      const r:ScheduledRun={...row,tasks:plan.tasks}
       try { prepareStandby(db,r,plan) }
-      catch (e) { if (e.code!=='STALE_ACCOUNT' && e.message!=='PROJECT_CHANGED') throw e }
+      catch (cause) {
+        const e = failure(cause)
+        if (e.code!=='STALE_ACCOUNT' && e.message!=='PROJECT_CHANGED') throw e
+      }
       deadline=Math.min(deadline,checkWaits(db,r,plan,Date.now()))
-      r.tasks=plan.tasks
+      runs.push(r)
       r.lead=leadTask(r.tasks.filter(t=>!t.replyTo))
       if (r.lead) r.protected=db.write(()=>protectLead(db,r,r.lead,schedule))
     }
     if (Number.isFinite(deadline)) this.inboxTimer=setTimeout(()=>this.wake(),Math.max(1,deadline-Date.now())).unref()
     for (const r of runs) {
       let current
-      try { current = policy(db, r.project_id) } catch (error) {
+      try { current = policy(db, r.project_id) } catch (cause) {
+        const error = failure(cause)
         if (error.message !== 'PROJECT_CHANGED') throw error
         db.write(() => {
           const sequence = db.event(r.run_id, 'control.projectChanged')
@@ -501,18 +558,19 @@ export class RuntimeHost {
         continue
       }
       const max = Math.min(current.maxParallel, JSON.parse(r.policy_json)?.maxParallel ?? 4)
-      let n = db.all('SELECT dispatch_id FROM dispatches WHERE run_id=? AND released_at IS NULL',r.run_id)
+      let n = db.all<{dispatch_id:string}>('SELECT dispatch_id FROM dispatches WHERE run_id=? AND released_at IS NULL',r.run_id)
         .filter(row => this.active.has(row.dispatch_id)).length
       for (const task of r.tasks) {
         if (this.active.size >= 4) return
         if (n >= max) break
-        const t = db.get('SELECT status FROM tasks WHERE run_id=? AND task_id=?',r.run_id,task.id)
+        const t = db.get<Pick<TaskRow,'status'>>('SELECT status FROM tasks WHERE run_id=? AND task_id=?',r.run_id,task.id)
+        if (!t) throw new Error('缺少任务记录')
         let id
         if (t.status==='ready' && task.automatic) {
           id=db.write(()=>{
             const decision=r.lead && !r.protected && task.id!==r.lead.id ?
               {reason:'汇总额度不足或估算未知，请刷新额度。若上界缺失，请取消后填写汇总预算再提交。',details:[]} : choose(db,r,task,{schedule})
-            const winner=decision.winner
+            const winner='winner' in decision ? decision.winner : undefined
             const id=winner && claim(db,r,{...task,account:winner.entry.account},winner.rows)
             recordDecision(db,r,task,decision,id)
             return id
@@ -528,7 +586,8 @@ export class RuntimeHost {
                 return
               }
               return claim(db,r,task,lines)
-            } catch (error) {
+            } catch (cause) {
+              const error = failure(cause)
               if (error.code !== 'STALE_ACCOUNT') throw error
               db.run("UPDATE tasks SET status='failed',error=?,version=version+1 WHERE run_id=? AND task_id=?",
                 error.message,r.run_id,task.id)
@@ -539,7 +598,7 @@ export class RuntimeHost {
             }
           })
         } else if (t.status === 'running') {
-          id = db.get(`SELECT dispatch_id FROM dispatches WHERE run_id=? AND task_id=?
+          id = db.get<{dispatch_id:string}>(`SELECT dispatch_id FROM dispatches WHERE run_id=? AND task_id=?
             AND phase='claimed' AND released_at IS NULL`, r.run_id,task.id)?.dispatch_id
         }
         if (!id || this.active.has(id)) continue
@@ -549,7 +608,7 @@ export class RuntimeHost {
     }
   }
 
-  async verifyAccount(adapter,binding,target) {
+  async verifyAccount(adapter: Adapter,binding: Identity,target: AccountTarget) {
     const key = accountKey(binding)
     const prior = checkBinding(this.db,key,target)
     let observation
@@ -570,17 +629,17 @@ export class RuntimeHost {
     return checkBinding(this.db,key,target)
   }
 
-  async beforeResume(adapter,binding,target) {
+  async beforeResume(adapter: Adapter,binding: Identity,target: AccountTarget) {
     if (this.closed) throw new Error('主机已经关闭')
     const account=await this.verifyAccount(adapter,binding,target)
     if (this.closed || (account && snapshotOf(account)?.blocked)) throw new Error('恢复前账号不可用或额度已受限')
   }
 
-  async execute(id, runId) {
+  async execute(id: string, runId: string) {
     const db = this.db
-    let running, account, handoff, observerKey, workspace
+    let running:unknown, account:AccountRow|undefined, handoff:ReturnType<typeof handoffChannel>, observerKey:string|undefined, workspace:ReturnType<typeof openTree>|undefined
     try {
-      const binding = db.get("SELECT agent,account FROM dispatches WHERE dispatch_id=? AND phase='claimed'", id)
+      const binding = db.get<Identity>("SELECT agent,account FROM dispatches WHERE dispatch_id=? AND phase='claimed'", id)
       if (!binding) return
       if (!hasAccess(db,id)) return db.write(()=>deferForQuota(db,id))
       const adapter = this.resolve(binding.agent)
@@ -589,10 +648,10 @@ export class RuntimeHost {
       const call = db.write(() => {
         const a = checkBinding(db,accountKey(binding),{runId})
         const q=snapshotOf(a)
-        const run=db.get('SELECT * FROM runs WHERE run_id=?',runId)
-        const dispatch=db.get("SELECT task_id FROM dispatches WHERE dispatch_id=? AND phase='claimed'",id)
-        if (!dispatch || run.state!=='running') return
-        const task=JSON.parse(run.plan_json).tasks.find(t=>t.id===dispatch.task_id)
+        const run=db.get<RunRow>('SELECT * FROM runs WHERE run_id=?',runId)
+        const dispatch=db.get<{task_id:string}>("SELECT task_id FROM dispatches WHERE dispatch_id=? AND phase='claimed'",id)
+        if (!dispatch || !run || run.state!=='running') return
+        const task=taskOf(JSON.parse(run.plan_json),dispatch.task_id)
         if (!hasAccess(db,id)) return deferForQuota(db,id)
         const lines=task.automatic ? evaluate(db,run,task,a,id).rows :
           q?.blocked ? null : quote(db,run,task,a,q,id)
@@ -619,12 +678,14 @@ export class RuntimeHost {
         return !result.error && !this.closed && this.active.has(id)
       }
       handoff=handoffChannel(db,id,refresh,()=>this.workers.delete(id),()=>this.closed)
-      if (handoff?.observe && account) {
+      if (handoff && 'observe' in handoff && account) {
+        const {observe}=handoff
         observerKey=account.account_id+':'+account.version
         this.handoffObservers.set(observerKey,()=>{
           if (!this.active.has(id) || !db.get("SELECT 1 FROM dispatches WHERE dispatch_id=? AND phase='running' AND released_at IS NULL",id)) return
-          try { handoff.observe() }
-          catch (error) {
+          try { observe() }
+          catch (cause) {
+            const error = failure(cause)
             if (error.code?.startsWith('ERR_SQLITE')) throw error
             db.write(()=>db.event(runId,'handoff.skipped',{taskId:task.id,reason:error.message},id))
           }
@@ -653,7 +714,8 @@ export class RuntimeHost {
         onMessage: text => {
           if (this.closed || !this.active.has(id)) return
           db.write(() => {
-            const session = db.get('SELECT session_id FROM sessions WHERE dispatch_id=?', id)
+            const session = db.get<{session_id:string}>('SELECT session_id FROM sessions WHERE dispatch_id=?', id)
+            if (!session) throw new Error('缺少派发会话')
             const turn = randomUUID()
             db.run("INSERT INTO turns(turn_id,session_id,state,input,output,started_at) VALUES(?,?,'commentary','',?,?)",
               turn,session.session_id,text,Date.now())
@@ -661,7 +723,8 @@ export class RuntimeHost {
           })
         }
       })
-    } catch (e) {
+    } catch (cause) {
+      const e = failure(cause)
       if (observerKey) this.handoffObservers.delete(observerKey)
       this.workers.delete(id)
       if (!this.closed && e.code!=='EXECUTION_UNCERTAIN' &&
@@ -690,18 +753,21 @@ export class RuntimeHost {
       transition(db,id,'active')
       db.event(runId,'dispatch.running',{},id)
     })
-    let output, error
+    let output:string|undefined, error:string|undefined
     try {
-      output = await running
+      const report = await running
+      if (typeof report === "string") output=report
       if (typeof output !== 'string' || !output.trim()) error = '执行器未返回内容'
-    } catch (e) {
-      if (e.code==='USAGE_LIMIT' && handoff?.terminal && !this.closed) {
+    } catch (cause) {
+      let e = failure(cause)
+      if (e.code==='USAGE_LIMIT' && handoff && 'terminal' in handoff && !this.closed) {
         try {
           if (!handoff.terminal()) e=new Error('额度已耗尽，缺少可核实的共享进度或独立额度范围，未自动重做')
         }
-        catch (failure) {
-          if (failure.code?.startsWith('ERR_SQLITE')) throw failure
-          db.write(()=>db.event(runId,'handoff.skipped',{reason:failure.message},id))
+        catch (cause) {
+          const issue=failure(cause)
+          if (issue.code?.startsWith('ERR_SQLITE')) throw issue
+          db.write(()=>db.event(runId,'handoff.skipped',{reason:issue.message},id))
         }
       }
       if (!workspace && e.code==='POOL_REVOKED_BEFORE_TURN' && !this.closed && !hasAccess(db,id)) {
@@ -724,12 +790,12 @@ export class RuntimeHost {
     if (workspace) error=finishTree(db,runId,id,error)
     settle(db,id,output,error,true)
     if (account) this.refreshAfterEvent(account)
-    if (this.demoRuns.has(runId) && db.get("SELECT state FROM runs WHERE run_id=?",runId).state !== 'running') this.demoRuns.delete(runId)
+    if (this.demoRuns.has(runId) && db.get<RunRow>("SELECT state FROM runs WHERE run_id=?",runId)?.state !== 'running') this.demoRuns.delete(runId)
   }
 
-  async chat(t) {
+  async chat(t: ChatTurn) {
     const db = this.db
-    let output, error, account
+    let output:string|undefined, error:string|undefined, account:AccountRow|undefined
     try {
       const adapter = this.resolve('codex')
       const target = {runId:t.source_run_id,sessionId:t.session_id}
@@ -748,13 +814,15 @@ export class RuntimeHost {
         turnEvent(db,t.session_id,t.turn_id,'turn.running')
       })
       try {
-        output = await adapter.execute(prepared.task, {}, { cwd, memory:memoryChannel(db,{turnId:t.turn_id}),
+        const response = await adapter.execute(prepared.task, {}, { cwd, memory:memoryChannel(db,{turnId:t.turn_id}),
           beforeResume:()=>this.beforeResume(adapter,{agent:'codex',account:t.account},target) })
+        if (typeof response==="string") output=response
       }
       finally { if (account) this.refreshAfterEvent(account) }
       if (typeof output !== 'string' || !output.trim()) throw new Error('执行器未返回内容')
       if (!this.live) output = `离线演示收到「${t.input}」。${report || '启用 Codex 模式后可获得真实回复。'}`
-    } catch (e) {
+    } catch (cause) {
+      const e = failure(cause)
       if (e.code === 'EXECUTION_UNCERTAIN') {
         if (!this.closed) db.write(() => {
           db.run("UPDATE turns SET state='uncertain',error='退出未确认，请核对' WHERE turn_id=?",t.turn_id)
@@ -774,7 +842,7 @@ export class RuntimeHost {
     clearTimeout(this.inboxTimer)
     for (const timer of this.resets.values()) clearTimeout(timer)
     this.resets.clear()
-    clearImmediate(this.scheduled)
+    if (this.scheduled) clearImmediate(this.scheduled)
     this.db.close()
   }
 }

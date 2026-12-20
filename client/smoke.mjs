@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { client } from '../src/ipc.js'
+import { client } from '../dist/backend/src/ipc.js'
 import { stopTestHost } from '../support/isolated-host.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'nexcode-electron-'))

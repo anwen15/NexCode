@@ -12,13 +12,15 @@
     "ui": "npm run build:electron && node client/launch.mjs",
     "build:desktop": "npm run build:electron",
     "test:desktop": "npm run test:electron",
-    "build:electron": "tsc -p client && node client/build.mjs",
-    "package:electron": "tsc -p client && node client/build.mjs --zip",
+    "build:electron": "npm run build:runtime && tsc -p client && node client/build.mjs",
+    "package:electron": "npm run build:runtime && tsc -p client && node client/build.mjs --zip",
     "test:electron": "npm run build:electron && node client/smoke.mjs",
-    "test:memory": "node support/memory-probe.js",
-    "test:development": "node support/memory-probe.js --development",
-    "test:handoff": "node support/memory-probe.js --handoff",
-    "test": "node --test"
+    "test:memory": "npm run build:runtime && node support/memory-probe.js",
+    "test:development": "npm run build:runtime && node support/memory-probe.js --development",
+    "test:handoff": "npm run build:runtime && node support/memory-probe.js --handoff",
+    "test": "npm run build:runtime && node --test",
+    "build:runtime": "node support/build-runtime.mjs",
+    "typecheck": "tsc -p tsconfig.runtime.json --noEmit && tsc -p client"
   },
   "dependencies": {
     "lucide-react": "^1.94.0",

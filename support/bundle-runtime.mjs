@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const modules = [
+  'domain',
   'agents',
   'codex',
   'workflow',
@@ -14,7 +15,6 @@ const modules = [
   'memory-store',
   'handoff',
   'worktrees',
-  'runtime',
   'demo',
   'workspace',
   'desktop',
@@ -72,7 +72,7 @@ export function bundleRuntime(destination) {
   if (!current || !existsSync(node)) copyFileSync(process.execPath, node)
   writeFileSync(version, process.version)
   writeFileSync(join(runtime, 'package.json'), '{"private":true,"type":"module"}\n')
-  rmSync(join(runtime, 'src', 'cli.js'), { force: true })
-  for (const name of modules) copyFileSync(join(root, 'src', name + '.js'), join(runtime, 'src', name + '.js'))
+  for (const retired of ['cli.js', 'runtime.js']) rmSync(join(runtime, 'src', retired), { force: true })
+  for (const name of modules) copyFileSync(join(root, 'dist', 'backend', 'src', name + '.js'), join(runtime, 'src', name + '.js'))
   copyFileSync(join(root, 'examples', 'review.json'), join(runtime, 'examples', 'review.json'))
 }

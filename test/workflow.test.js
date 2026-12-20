@@ -1,8 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
-import { parsePlan, runPlan } from '../src/workflow.js'
-import { accountEnv } from '../src/codex.js'
+import { fixture, simulate } from '../support/host-fixture.mjs'
+import { parsePlan } from '../dist/backend/src/workflow.js'
+import { accountEnv } from '../dist/backend/src/codex.js'
+
+async function runPlan(tasks, execute) {
+  return (await simulate({tasks},execute)).results
+}
 
 function task(id, account, ...dependsOn) {
   return { id, account, prompt: 'review', dependsOn }
@@ -37,7 +42,7 @@ test('不同账号并发，同账号串行，汇总只接收声明的直接依�
     if (id === 'lead') return JSON.stringify(inputs)
     return id
   })
-  await setImmediate()
+  for (let i=0;i<100 && started.length<2;i++) await setImmediate()
   assert.deepEqual(started, ['left', 'right'])
   finishLeft('left')
   const report = await result
@@ -59,7 +64,7 @@ test('不同 Agent 下同名账号互不阻塞，依赖结果可以跨 Agent 传
     if (id === 'first') await wait
     return id === 'lead' ? JSON.stringify(inputs) : agent
   })
-  await setImmediate()
+  for (let i=0;i<100 && started.length<2;i++) await setImmediate()
   assert.deepEqual(started, ['first', 'second'])
   release()
   const results = await report
@@ -82,26 +87,26 @@ test('上游失败只阻断关联分支，空结果视为失败', async () => {
   assert.equal(result[2].error, 'offline')
 })
 
-test('记录结果时同步抛错会停止派发，等待已启动的任务结束后再拒绝', async () => {
-  const tasks = parsePlan({ tasks: [task('active', 'a'), task('broken', 'b'), task('queued', 'c')] })
-  const started = []
-  const active = Promise.withResolvers()
-  const failure = new Error('记录失败')
-  let settled = false
-  const run = runPlan(tasks, ({ id }) => {
+test('记录结果失败时停止派发，已有任务的占用保留供重启核对', async t => {
+  const active=Promise.withResolvers(), fatal=Promise.withResolvers()
+  const started=[]
+  const {host,submit}=fixture(({id})=>{
     started.push(id)
-    if (id === 'active') return active.promise
-    throw new Error('offline')
-  }, ({ id }) => {
-    if (id === 'broken') throw failure
-  }).finally(() => { settled = true })
-
-  const rejected = assert.rejects(run, error => error === failure)
-  await setImmediate()
-  assert.equal(settled, false)
+    return id==='active' ? active.promise : 'report'
+  },{onFatal:fatal.resolve})
+  t.after(()=>host.close())
+  const run=host.db.run.bind(host.db)
+  host.db.run=(sql,...args)=>{
+    if (sql.startsWith('INSERT INTO reports')) throw new Error('记录失败')
+    return run(sql,...args)
+  }
+  submit({tasks:[task('active','a'),task('broken','b'),task('queued','b')]})
+  assert.match((await fatal.promise).message,/记录失败/)
   active.resolve('done')
-  await rejected
-  assert.deepEqual(started, ['active', 'broken'])
+  await setImmediate()
+  assert.deepEqual(started,['active','broken'])
+  assert.equal(host.db.get('SELECT count(*) n FROM claims').n,2)
+  assert.equal(host.db.get('SELECT count(*) n FROM reports').n,0)
 })
 
 test('无效任务图在执行前被拒绝', () => {

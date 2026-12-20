@@ -1,217 +1,10 @@
-export type Message = { role: string; text: string; delivery?: string }
-export type Usage = {
-  used?: number
-  capacity?: number
-  threshold?: number
-  state?: string
-  version?: number
-  generation?: number
-  restoredVersion?: number
-  recovery?: string
-  compacted?: boolean
-}
-export type Task = {
-  id: string
-  title?: string
-  agent: string
-  account: string
-  prompt: string
-  dependsOn: string[]
-  status: string
-  coordinator?: boolean
-  round?: number
-  output?: string
-  error?: string
-  diagnostic?: string
-  canSteer?: boolean
-  sessionId?: string
-  dispatchId?: string
-  context?: Usage
-  messages?: Message[]
-  acceptance?: string
-  deliverable?: string
-  inputs?: { id: string; dispatchId: string; reportVersion: number }[]
-  reportVersion?: number
-  automatic?: boolean
-  blockedBy?: string[]
-  review?: string
-  replyTo?: string
-  evidence?: string[]
-  handoff?: {
-    original: string
-    successor?: string
-    state: string
-    cause: string
-    epoch: number
-    progressVersion?: number
-  }
-  allocation?: string
-  budget?: Record<string, number>
-  estimate?: Record<string, number>
-  costs?: {
-    minutes: number
-    slot: string
-    actual?: number
-    predicted?: number
-    source: string
-    count: number
-    low?: number
-    high?: number
-    floor: number
-    learnable: number
-    started?: number
-    delta?: number
-    ended?: number
-    resets: number
-    pending: number
-    future: number
-    buffer: number
-  }[]
-}
-export type Entry = { id: string; title: string; status: string; kind: 'run' | 'chat' }
-export type Item = {
-  id: string
-  taskId: string
-  revision: number
-  body: string
-  kind: string
-  state: string
-  by?: string
-  answer?: string
-  progress?: string
-  reason?: string
-  canReturn?: boolean
-  targets?: string[]
-}
-export type Rule = { topic: string; body: string | null; version: number; policyVersion: number }
-export type Target = {
-  repo: string
-  branch: string
-  root: string
-  commit: string
-  base: string
-  state: string
-  patch?: string
-}
-export type Session = Entry & {
-  account?: string
-  messages: Message[]
-  eventSequence?: number
-  turnStatus?: string
-  runId?: string
-  goal?: string
-  finalId?: string
-  autonomous?: boolean
-  tasks?: Task[]
-  inbox?: Item[]
-  planVersion: number
-  controlSequence: number
-  waitingForQuota?: boolean
-  candidate?: Rule
-  context?: Usage
-  cluster?: {
-    roles: {
-      roleId: string
-      taskId: string
-      kind: string
-      state: string
-      history: {
-        agentId: string
-        dispatchId: string
-        state: string
-        account: string
-        phase: string
-        sessionId?: string
-        generation?: number
-        reportVersion?: number
-        endedAt?: string
-        stopReason?: string
-      }[]
-    }[]
-  }
-  changes?: {
-    ready: boolean
-    demo: boolean
-    problem?: string
-    version: string
-    targets: Target[]
-    reviews: { task: string; pass?: boolean }[]
-    items: { repo: string; task: string; file: string; path: string; patch: string; state: string }[]
-  }
-}
-export type Account = {
-  account: string
-  accountId: string
-  bindingVersion: number
-  state: string
-  health: string
-  occupancy: string
-  identityVerified: boolean
-  sharedWith: string[]
-  interruptedOperation?: string
-  poolWeight: number
-  quota?: {
-    checkedAt: number
-    observedAt?: number
-    partial: boolean
-    status: string
-    unavailable: boolean
-    expired: boolean
-    blocked: boolean
-    inventory?: {
-      models: string[] | null
-      servers: { name: string; connected: boolean; tools: number }[] | null
-    }
-    buckets: {
-      limitId: string
-      reason?: string
-      windows: {
-        type: string
-        windowDurationMins: number
-        usedPercent: number
-        resetsAt: number
-        balance?: { available: number; reserved: number; pending: number }
-      }[]
-    }[]
-  }
-}
-export type State = {
-  project: string
-  projectId: string
-  live: boolean
-  archived: boolean
-  instance: string
-  busy?: string
-  policyVersion: number
-  revision: number
-  accounts: string[]
-  managedAccounts?: Account[]
-  poolVersion?: string
-  workerInput: boolean
-  plan: Task[]
-  projectRules: Rule[]
-  repositories: { id: string; path: string }[]
-  sessions: Entry[]
-  session?: Session
-}
-export type Packet = {
-  initialView?: 'accounts' | 'plan'
-  state?: State
-  error?: string
-  fatal?: string
-  invalidated?: boolean
-  waitingForHost?: string
-  accepted?: string
-  requestId?: string
-  accountResult?: string
-  accountFailed?: boolean
-}
-export type Command = { action: string; [field: string]: unknown }
+import type { Account, Command, DesktopCommand, Packet, PlanTask, Session, Task, Usage } from '../shared/contracts'
+export type * from '../shared/contracts'
 export type Send = (msg: Command) => void
 declare global {
   interface Window {
     nex: {
-      command: Send
+      command: (msg: DesktopCommand) => void
       subscribe: (handle: (packet: Packet) => void) => () => void
       choose: (kind: 'project' | 'mode' | 'accounts' | 'plan' | 'repository') => Promise<string | undefined>
     }
@@ -286,7 +79,7 @@ export function handoffLabel(move: NonNullable<Task['handoff']>) {
         : status(move.state)
   return reason + ' · ' + move.original + (move.successor ? ' → ' + move.successor : '') + ' · ' + state
 }
-export const name = (t: Task) =>
+export const name = (t: PlanTask & Pick<Task, "evidence">) =>
   t.title ||
   (t.coordinator
     ? !t.round
@@ -315,12 +108,15 @@ export const context = (c?: Usage) =>
       ]
         .filter(Boolean)
         .join(' · ')
-export const runCommand = (s: Session) => ({
-  runId: s.id,
-  expectedState: s.status,
-  planVersion: s.planVersion,
-  expectedControlSequence: s.controlSequence
-})
+export const runCommand = (s: Session) => {
+  if (s.planVersion == null || s.controlSequence == null) throw new Error('缺少协作控制版本')
+  return {
+    runId: s.id,
+    expectedState: s.status,
+    planVersion: s.planVersion,
+    expectedControlSequence: s.controlSequence
+  }
+}
 export const accountKey = (a: Account) => JSON.stringify([a.account, a.accountId, a.bindingVersion])
 export const duration = (m: number) =>
   m % 1440 === 0 ? m / 1440 + ' 天' : m % 60 === 0 ? m / 60 + ' 小时' : m + ' 分钟'

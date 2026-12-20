@@ -23,6 +23,7 @@ import {
   type Session,
   type Item,
   type Send,
+  type Choice,
   type Task,
   type Message
 } from './model'
@@ -75,7 +76,7 @@ export function Pending({
 }) {
   const [editing, edit] = useState(false)
   const [answer, write] = useState('')
-  const respond = (choice: string) =>
+  const respond = (choice: Choice) =>
     send({
       action: 'inbox.respond',
       ...runCommand(run),
@@ -254,7 +255,7 @@ function MainThread(p: Props) {
     done = tasks.filter((t) => t.status === 'completed').length
   const final = tasks.find((t) => t.id === r.finalId)
   const [collapsed, collapse] = useState(false)
-  const control = (action: string) => {
+  const control = (action: 'resume' | 'cancel') => {
     if (confirm(action === 'cancel' ? '确认取消整次协作，包括所有仍在执行的分支？' : '继续所有可恢复的任务？'))
       p.send({ action, ...runCommand(r) })
   }

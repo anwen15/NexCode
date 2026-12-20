@@ -4,11 +4,11 @@ import { mkdirSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RuntimeHost } from '../src/host.js'
-import { registerProject, projectCommand } from '../src/projects.js'
-import { settle } from '../src/runs.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject, projectCommand } from '../dist/backend/src/projects.js'
+import { settle } from '../dist/backend/src/runs.js'
 import { isolate } from '../support/isolated-host.js'
-import { client } from '../src/ipc.js'
+import { client } from '../dist/backend/src/ipc.js'
 
 const plan = { tasks:[
   {id:'a',account:'alpha',prompt:'private A'},
@@ -189,7 +189,7 @@ test('同名项目隔离、归档只读、重定位后旧窗口不得读取新�
   await assert.rejects(A({...view(id),projectId:first.projectId}),/PROJECT_CHANGED/)
   assert.deepEqual(await A({action:'history'}),[])
   assert.equal((await newRoot({action:'inspect',runId:id})).repositories[0].checkout_path,first.root)
-  const window=spawnSync(process.execPath,[resolve('src/desktop.js')],{cwd:moved,encoding:'utf8',input:''})
+  const window=spawnSync(process.execPath,[resolve('dist/backend/src/desktop.js')],{cwd:moved,encoding:'utf8',input:''})
   assert.equal(window.status,0,window.stderr)
   assert.deepEqual(JSON.parse(window.stdout).state.session.cluster,current)
 })

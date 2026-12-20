@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createWorkspace } from '../src/workspace.js'
+import { createWorkspace } from '../dist/backend/src/workspace.js'
 
 const plan = { tasks: [{ id: 'check', account: 'alpha', prompt: 'review' }] }
 function send(w, fields) {
