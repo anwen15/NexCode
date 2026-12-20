@@ -4,10 +4,12 @@
 
 ## 前端开发
 
-- 正式界面使用 WPF。窗口和通用控件样式在 `desktop/Window.xaml`，会话、集群与发送逻辑在 `desktop/Window.cs`，多窗口交互在 `desktop/Expert.cs`。沿用现有 .NET Framework 编译链和语言版本，新增源文件时同步更新 `desktop/build.js`。
+- 桌面界面统一使用 Electron、React、TypeScript 和 Vite，默认入口是 `npm run ui`。会话与发送在 `client/app.tsx`，集群在 `client/Cluster.tsx`，窗口与消息在 `client/Thread.tsx`，样式在 `client/paper.css`。
+- 通过受限的 `client/preload.cjs` 与主进程 `client/main.cjs` 通信。主进程启动 `src/desktop.js` 连接本地 Host。渲染层保持沙箱与上下文隔离，不直接访问 Node、账号凭据或 SQLite。新增操作需核对主机契约和主进程允许的操作。
+- `client/build.mjs` 通过 `support/bundle-runtime.mjs` 打包独立 Node 运行时，新增运行时模块需同步更新清单。发布便携包使用 `npm run package:electron`，再用 `node client/smoke.mjs --zip` 验证解压后的客户端。
 - 本地[前端设计方案](docs/modules/client/frontend.md)记录 A「会话优先」与 C「专家模式」。[交互原型](docs/ui-paper/index.html)仅用于对照布局和动效，正式界面读取 Runtime 快照。修改设计时同步更新[视觉规范](docs/modules/client/design-system.md)和[工作台交互](docs/modules/client/workbench.md)。
 - 复用同一个工作空间、消息渲染和发送入口。按任务标识定位窗口，按会话和派发隔离草稿。布局切换、关闭、重排、暂停动效均为本地操作，不触发任务派发、取消或重发。保留账号、额度、项目记忆和任务详情入口。
-- 界面改动后运行 `npm run test:desktop`，查看 `dist/desktop-*.png`。覆盖单会话、专家模式初始态、多窗口、窄屏滚动、关闭重开、拖动换位与人工介入的目标隔离。用 `npm run ui` 打开客户端做交互检查，演示使用离线模式。
+- 界面改动后运行 `npm run test:electron`，查看 `dist/electron-*.png`。覆盖单会话、专家模式初始态、多窗口、窄屏滚动、关闭重开、拖动换位与人工介入的目标隔离。演示使用离线模式。
 
 ## 视觉
 

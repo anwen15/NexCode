@@ -1,0 +1,854 @@
+import { createRoot } from 'react-dom/client'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  Archive,
+  ArrowUp,
+  Bot,
+  BookOpen,
+  ChevronRight,
+  CircleUserRound,
+  Folder,
+  FolderOpen,
+  GitFork,
+  Hand,
+  Layers3,
+  ListChecks,
+  MessageSquare,
+  Monitor,
+  Network,
+  PanelLeft,
+  Plus,
+  Search,
+  UsersRound,
+  X
+} from 'lucide-react'
+import { Cluster } from './Cluster'
+import { PlanForm, initialPlan, planBindings } from './Plan'
+import { Accounts, Changes, Dialog, Memory, TaskPanel } from './Panels'
+import { Thread } from './Thread'
+import { accountKey, name, tone, workersOf, type Command, type Packet, type State } from './model'
+import './paper.css'
+
+type Mode = 'session' | 'chat' | 'plan'
+type Modal = 'accounts' | 'memory' | 'candidate' | 'changes'
+type Panel = 'cluster' | 'tasks' | ''
+function App() {
+  const [data, update] = useState<State>()
+  const [mode, show] = useState<Mode>('session')
+  const [nav, setNav] = useState(true)
+  const [panel, setPanel] = useState<Panel>('cluster')
+  const [expert, setExpert] = useState(false)
+  const [panes, setPanes] = useState<string[]>([''])
+  const [selected, select] = useState<string | null>('')
+  const [chosen, choose] = useState('')
+  const [steering, steer] = useState('')
+  const [paused, setPaused] = useState('')
+  const [error, report] = useState('')
+  const [pending, lock] = useState(false)
+  const [modal, dialog] = useState<Modal>()
+  const [repo, setRepo] = useState('')
+  const [plan, setPlan] = useState(initialPlan)
+  const [account, pick] = useState('')
+  const [drafts, write] = useState<Record<string, string>>({})
+  const [filter, search] = useState<string | null>(null)
+  const [folded, fold] = useState(false)
+  const [collapsed, collapse] = useState(false)
+  const [review, play] = useState<string[]>([])
+  const [reviewAt, setReviewAt] = useState(0)
+  const [notice, notify] = useState('')
+  const [auth, authorize] = useState(false)
+  const [jump, setJump] = useState(0)
+  const [narrow, resize] = useState(window.innerWidth < 1120)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const strip = useRef<HTMLDivElement>(null)
+  const offsets = useRef(new Map<string, number>())
+  const drag = useRef<string | null>(null)
+  const request = useRef<{ action: string; id?: string; key?: string; requestId: string } | null>(null)
+  const initialized = useRef(false)
+  const active = mode === 'session' ? data?.session : null
+  const run = active?.kind === 'run' ? active : null
+  const workers = run ? workersOf(run) : []
+  const worker = workers.find((t) => t.id === selected)
+  const visiblePanel = run ? panel : ''
+  const side = visiblePanel === 'tasks' || (visiblePanel === 'cluster' && !expert)
+  const showNav = nav && !(narrow && side)
+  const viewKey = (id: string | null) => {
+    const task = workers.find((t) => t.id === id)
+    return JSON.stringify([
+      data?.projectId,
+      active?.id || mode,
+      id,
+      task?.dispatchId,
+      task?.sessionId,
+      task?.context?.generation
+    ])
+  }
+  const key = viewKey(selected)
+  const draft = drafts[key] || ''
+  const locked = pending || !!paused || !!data?.archived
+  const canSteer = worker?.canSteer && data?.workerInput && !!worker.dispatchId && !!worker.sessionId
+  const writable = !!canSteer && steering === key
+  const pendingItems =
+    run?.status === 'running' && !data?.archived ? run.inbox?.filter((i) => i.state === 'user').length || 0 : 0
+  const mainReady = active ? !!active.account && !data?.busy : true
+  const enabled = selected !== null && !locked && (worker ? writable : !selected && mainReady)
+  const accounts = data?.live
+    ? data.managedAccounts?.filter((a) => data.accounts.includes(a.account)) || []
+    : []
+  const selectedAccount = accounts.find((a) => accountKey(a) === account)
+  const bindings = data && mode === 'plan' ? planBindings(data, plan) : []
+  const valid =
+    mode === 'plan'
+      ? bindings != null && (plan.files === undefined || !!plan.files.trim())
+      : mode !== 'chat' || !data?.live || !!selectedAccount
+  const reviewId = review[reviewAt]
+
+  function reset(next: Mode) {
+    show(next)
+    select('')
+    choose('')
+    setExpert(false)
+    setPanes([''])
+    setPanel('cluster')
+    steer('')
+    play([])
+    collapse(false)
+    dialog(undefined)
+  }
+  function receive(packet: Packet) {
+    if (packet.invalidated) {
+      update(undefined)
+      write({})
+      offsets.current.clear()
+      dialog(undefined)
+    }
+    if (packet.waitingForHost || packet.fatal) {
+      setPaused(packet.fatal || packet.waitingForHost || '')
+      lock(false)
+      steer('')
+      authorize(false)
+      request.current = null
+      return
+    }
+    if (packet.error) {
+      report(packet.error)
+      lock(false)
+      request.current = null
+      steer('')
+      return
+    }
+    if (packet.accountResult) {
+      authorize(false)
+      notify(packet.accountResult)
+      return
+    }
+    const req = request.current
+    if (packet.accepted && req && req.requestId === packet.requestId) {
+      req.id = packet.accepted
+      if (req.key) write((old) => ({ ...old, [req.key!]: '' }))
+      steer('')
+      if (req.action === 'plan') setPlan(initialPlan)
+      return
+    }
+    const s = packet.state
+    if (!s) return
+    if (!initialized.current) {
+      initialized.current = true
+      if (packet.initialView === 'plan' && !s.archived) show('plan')
+      else if (!s.session) show('chat')
+      if (packet.initialView === 'accounts') dialog('accounts')
+    }
+    update(s)
+    setPaused('')
+    if (!req) return
+    if (
+      ['select', 'chat', 'plan', 'follow', 'steer'].includes(req.action) &&
+      (!req.id || req.id !== s.session?.id)
+    )
+      return
+    if (['select', 'chat', 'plan'].includes(req.action)) reset('session')
+    if (req.action === 'memory.set' || req.action.startsWith('changes.')) dialog(undefined)
+    if (req.action === 'follow' || req.action === 'steer') {
+      offsets.current.set(req.key!, Number.MAX_SAFE_INTEGER)
+      requestAnimationFrame(() => {
+        const el = strip.current?.querySelector('.selected .thread')
+        if (el) el.scrollTop = el.scrollHeight
+      })
+    }
+    request.current = null
+    lock(false)
+  }
+  useEffect(() => window.nex.subscribe(receive), [])
+  useEffect(() => {
+    const listener = () => resize(window.innerWidth < 1120)
+    window.addEventListener('resize', listener)
+    return () => window.removeEventListener('resize', listener)
+  }, [])
+  useEffect(() => {
+    if (!canSteer || steering !== key || paused || data?.archived) steer('')
+  }, [canSteer, key, paused, data?.archived, steering])
+  useEffect(() => {
+    if (!reviewId) return
+    const timer = setTimeout(() => {
+      if (reviewAt + 1 >= review.length) play([])
+      else setReviewAt(reviewAt + 1)
+    }, 2000)
+    return () => clearTimeout(timer)
+  }, [reviewId, reviewAt, review])
+  function revealPane() {
+    const pane = strip.current?.querySelector('.selected')
+    pane?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+  useLayoutEffect(() => {
+    if (expert) revealPane()
+  }, [expert, selected, panes, narrow, side, showNav])
+  useLayoutEffect(() => {
+    if (jump)
+      strip.current?.querySelector('.selected .waiting')?.scrollIntoView({ block: 'center', inline: 'nearest' })
+  }, [jump])
+  useLayoutEffect(() => {
+    const area = input.current
+    if (area) {
+      area.style.height = 'auto'
+      area.style.height = area.scrollHeight + 'px'
+    }
+  }, [draft, selected, expert])
+  useEffect(() => {
+    if (!data) return
+    if (!data.live && !account) pick(data.accounts[0] || '')
+    if (selected && !worker) {
+      select('')
+      setPanes([''])
+      steer('')
+      report('Worker 已变化，请重新选择。')
+    }
+  }, [data, selected, worker, account])
+  function begin(next: Mode) {
+    if (pending || paused || data?.archived) return
+    reset(next)
+    report('')
+    requestAnimationFrame(() => input.current?.focus())
+  }
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (modal) return
+      if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setNav(true)
+        fold(false)
+        collapse(false)
+        if (narrow && side) setPanel('')
+        search('')
+        requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus())
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        begin('chat')
+      } else if (e.key === 'Escape') {
+        if (steering) steer('')
+        else if (filter != null) search(null)
+        else if (reviewId) play([])
+        else setPanel('')
+      }
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  })
+  function send(msg: Command) {
+    if (!data || paused || (request.current && msg.action !== 'cancelLogin')) return
+    const requestId = crypto.randomUUID()
+    report('')
+    if (msg.action === 'account') {
+      authorize(true)
+      notify(msg.operation === 'login' ? '请在浏览器中完成授权…' : '正在核对账号…')
+    } else if (msg.action !== 'cancelLogin') {
+      request.current = {
+        requestId,
+        action: msg.action === 'submit' ? (worker ? 'steer' : active ? 'follow' : mode) : msg.action,
+        key: msg.action === 'submit' ? key : undefined,
+        id: msg.action === 'select' ? String(msg.id) : undefined
+      }
+      lock(true)
+    }
+    window.nex.command({ instance: data.instance, requestId, ...msg })
+  }
+  function focus(id: string) {
+    if (pending) return
+    if (expert && id === selected) revealPane()
+    if (id !== selected) steer('')
+    select(id)
+    choose(id)
+    play([])
+    collapse(false)
+    if (expert) setPanes((p) => (p.includes(id) ? p : [...p, id]))
+    else if (narrow && id) setPanel('')
+  }
+  function close(id: string) {
+    if (pending) return
+    const next = panes.filter((p) => p !== id)
+    if (id === selected) {
+      const target = next[Math.min(panes.indexOf(id), next.length - 1)] ?? null
+      select(target)
+      choose(target || '')
+      steer('')
+      play([])
+    }
+    setPanes(next)
+  }
+  function move(from: string, to: string | number) {
+    const index = panes.indexOf(from),
+      dest = typeof to === 'number' ? index + to : panes.indexOf(to)
+    if (index < 0 || dest < 0 || dest >= panes.length || dest === index) return
+    const nodes = [...strip.current!.querySelectorAll<HTMLElement>('.pane')]
+    const previous = nodes.map((n) => n.offsetLeft)
+    const next = [...panes]
+    next.splice(index, 1)
+    next.splice(dest, 0, from)
+    setPanes(next)
+    requestAnimationFrame(() => {
+      if (typeof to === 'number') {
+        nodes[index].querySelector<HTMLButtonElement>('.grip')?.focus()
+        return
+      }
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
+        nodes.forEach((el, i) => {
+          if (previous[i] !== el.offsetLeft)
+            el.animate(
+              [{ transform: 'translateX(' + (previous[i] - el.offsetLeft) + 'px)' }, { transform: 'none' }],
+              { duration: 180, easing: 'ease-out' }
+            )
+        })
+    })
+  }
+  function submit() {
+    if (!data || !enabled || !valid || !draft.trim() || request.current) return
+    const base = {
+      action: 'submit',
+      text: draft.trim(),
+      id: active?.id,
+      policyVersion: data.policyVersion,
+      revision: data.revision
+    }
+    if (worker) {
+      if (writable)
+        send({
+          ...base,
+          kind: 'steer',
+          taskId: worker.id,
+          dispatchId: worker.dispatchId,
+          sessionId: worker.sessionId,
+          generation: worker.context?.generation ?? 1
+        })
+    } else {
+      const dynamic = mode === 'plan' && plan.dynamic
+      const a = selectedAccount
+      send({
+        ...base,
+        kind: mode === 'plan' ? 'run' : 'chat',
+        dynamic,
+        review: dynamic && plan.review,
+        account: active?.account || a?.account || account,
+        eventSequence: active?.eventSequence || 0,
+        development: dynamic ? plan.files : undefined,
+        handoff: dynamic && plan.handoff ? { poolVersion: data.poolVersion } : undefined,
+        bindings:
+          !data.live || active
+            ? undefined
+            : mode === 'plan'
+              ? bindings
+              : [{ account: a?.account, accountId: a?.accountId, bindingVersion: a?.bindingVersion }]
+      })
+    }
+  }
+  function suggest(text: string) {
+    if (locked) return
+    const k = viewKey('')
+    if ((drafts[k]?.length || 0) + text.length > 7999) {
+      report('内容过长，请先缩短草稿。')
+      return
+    }
+    if (selected) focus('')
+    write((old) => ({ ...old, [k]: [old[k], text].filter(Boolean).join('\n').slice(0, 8000) }))
+    requestAnimationFrame(() => input.current?.focus())
+  }
+  function toggle(next: Panel) {
+    play([])
+    setPanel(visiblePanel === next ? '' : next)
+  }
+  function warning() {
+    return (
+      error && (
+        <div className="error row between" role="alert">
+          {error}
+          <button className="icon" onClick={() => report('')}>
+            <X />
+          </button>
+        </div>
+      )
+    )
+  }
+  if (!data)
+    return (
+      <div className="loading">
+        <Layers3 />
+        <h2>NexCode</h2>
+        {paused || error || '正在连接本地 Runtime…'}
+      </div>
+    )
+  const changeMode = () => window.nex.choose('mode')
+  const hint = data.archived
+    ? '项目已归档，仅可查看'
+    : worker
+      ? writable
+        ? '补充给当前 Worker 的要求…'
+        : canSteer
+          ? '点击「人工介入」向当前 Worker 插话'
+          : '当前 Worker 只读'
+      : pendingItems
+        ? '点击顶部「待处理」查看答复或确认请求'
+        : mode === 'plan'
+          ? '描述协作目标、范围和验收要求…'
+          : data.busy && active
+            ? '任务执行中…'
+            : !enabled
+              ? '此会话暂不可追问'
+              : run
+                ? '针对最终报告追问…'
+                : '向 Codex 发送消息…'
+  const openMode = data.live ? '打开离线演示' : '打开 Codex 模式'
+  const query = filter?.trim().toLowerCase() || ''
+  const match = (s: string) => s.toLowerCase().includes(query)
+  const entries = data.sessions.filter(
+    (s) => match(s.title) || (s.id === active?.id && workers.some((t) => match(name(t))))
+  )
+  const controls: [ReactNode, string, () => void][] = [
+    [<FolderOpen />, '打开其他项目', () => window.nex.choose('project')],
+    [<BookOpen />, '项目记忆', () => dialog('memory')],
+    [<CircleUserRound />, '账号管理', () => dialog('accounts')],
+    [
+      <Archive />,
+      data.archived ? '恢复当前项目' : '归档当前项目',
+      () => {
+        if (
+          confirm(
+            data.archived ? '恢复项目并允许提交新任务？' : '归档本项目？所有窗口将停止接受新任务，保留历史。'
+          )
+        )
+          send({ action: data.archived ? 'restore' : 'archive', expectedPolicyVersion: data.policyVersion })
+      }
+    ],
+    [<Monitor />, openMode, changeMode]
+  ]
+  return (
+    <div className={'app ' + (showNav ? '' : 'hidden-nav ')}>
+      <aside className="navigation">
+        <div className="brand">
+          <Layers3 />
+          NexCode
+        </div>
+        <div className="commands">
+          <button className="solid" disabled={pending || data.archived} onClick={() => begin('chat')}>
+            <Plus />
+            新建对话<kbd>Ctrl N</kbd>
+          </button>
+          <button disabled={pending || data.archived} onClick={() => begin('plan')}>
+            <UsersRound />
+            新建协作
+          </button>
+          <button
+            onClick={() => {
+              search(filter == null ? '' : null)
+              fold(false)
+              collapse(false)
+            }}
+          >
+            <Search />
+            搜索会话<kbd>Ctrl K</kbd>
+          </button>
+          {filter != null && (
+            <input
+              autoFocus
+              className="search"
+              value={filter}
+              onChange={(e) => search(e.target.value)}
+              placeholder="搜索会话或当前 Worker"
+            />
+          )}
+        </div>
+        <small className="section-label">当前项目</small>
+        <button className="folder" onClick={() => fold(!folded)}>
+          <Folder />
+          <b>{data.project}</b>
+          <ChevronRight className={folded ? '' : 'down'} />
+        </button>
+        <nav>
+          {!folded && (
+            <>
+              {entries.length === 0 && <small>{query ? '没有匹配的会话' : '暂无会话'}</small>}
+              {entries.map((entry) => {
+                const current = entry.id === active?.id
+                const go = () => (current ? focus('') : send({ action: 'select', id: entry.id }))
+                return (
+                  <div key={entry.id}>
+                    <div className={'session ' + (current && selected === '' ? 'current' : '')}>
+                      {entry.kind === 'run' && (
+                        <button
+                          className="icon"
+                          aria-label="展开或收起子会话"
+                          onClick={() => (current ? collapse(!collapsed) : go())}
+                        >
+                          <ChevronRight className={current && !collapsed ? 'down' : ''} />
+                        </button>
+                      )}
+                      <button title={entry.title} onClick={go}>
+                        {entry.kind === 'run' ? <UsersRound /> : <MessageSquare />}
+                        <span>{entry.title}</span>
+                      </button>
+                    </div>
+                    {current && !!workers.length && !collapsed && (
+                      <div className="tree">
+                        {workers.map(
+                          (t, i) =>
+                            (match(entry.title) || match(name(t))) && (
+                              <button
+                                key={t.id}
+                                className={tone(i) + (selected === t.id ? ' current' : '')}
+                                onClick={() => focus(t.id)}
+                                title={name(t)}
+                              >
+                                <span className="badge">W{i + 1}</span>
+                                <span>{name(t)}</span>
+                                {!paused && t.status === 'running' && <i className="live-dot" />}
+                              </button>
+                            )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </>
+          )}
+        </nav>
+        <div className="utilities">
+          {controls.map(([icon, label, action]) => (
+            <button key={label} title={label} aria-label={label} onClick={action}>
+              {icon}
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+        <small className="service">
+          <i className={paused ? 'offline' : ''} />
+          {paused ? 'Runtime 已断开' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
+        </small>
+      </aside>
+      <main>
+        <header className="toolbar">
+          <button
+            className="icon"
+            title="切换会话列表"
+            onClick={() => {
+              if (narrow && side) {
+                setPanel('')
+                setNav(true)
+              } else setNav(!nav)
+            }}
+          >
+            <PanelLeft />
+          </button>
+          {worker ? (
+            <button className="back-main" title="返回主会话" onClick={() => focus('')}>
+              {active?.title}
+            </button>
+          ) : (
+            <b title={active?.title}>{active?.title || (mode === 'plan' ? '新建协作' : '新对话')}</b>
+          )}
+          {worker && (
+            <span className="crumb">
+              <ChevronRight />
+              {name(worker)}
+            </span>
+          )}
+          <div className="spacer" />
+          {!!pendingItems && (
+            <button
+              className="pending"
+              disabled={locked}
+              onClick={() => {
+                focus('')
+                setJump((v) => v + 1)
+              }}
+            >
+              待处理 {pendingItems}
+            </button>
+          )}
+          {run && (
+            <>
+              <button className={visiblePanel === 'cluster' ? 'soft' : ''} onClick={() => toggle('cluster')}>
+                <Network />
+                agent集群
+              </button>
+              <button className={visiblePanel === 'tasks' ? 'soft' : ''} onClick={() => toggle('tasks')}>
+                <ListChecks />
+                查看任务
+              </button>
+            </>
+          )}
+        </header>
+        <div className={'desk ' + (expert ? 'expert ' : '') + (side ? 'side' : '')}>
+          {run && visiblePanel === 'cluster' && (
+            <Cluster
+              key={run.id}
+              run={run}
+              expert={expert}
+              chosen={chosen}
+              review={reviewId}
+              disconnected={!!paused}
+              select={(id) => {
+                play([])
+                if (expert) focus(id)
+                else if (!id && run.autonomous) {
+                  const latest = run.tasks?.findLast((t) => t.coordinator && t.status !== 'pending')
+                  if (latest) {
+                    choose(latest.id)
+                    setPanel('tasks')
+                  }
+                } else choose(id)
+              }}
+              close={() => toggle('cluster')}
+              toggle={() => {
+                if (pending) return
+                setExpert(!expert)
+                steer('')
+                play([])
+                if (!expert || selected === null) {
+                  select('')
+                  choose('')
+                  setPanes([''])
+                }
+              }}
+            />
+          )}
+          {run && visiblePanel === 'tasks' && (
+            <TaskPanel
+              run={run}
+              id={chosen}
+              choose={choose}
+              close={() => toggle('tasks')}
+              send={send}
+              locked={locked}
+            />
+          )}
+          <div className="conversations" ref={strip}>
+            {!active ? (
+              <div className="thread">
+                <article className={mode === 'plan' ? 'plan' : 'welcome'}>
+                  {mode === 'plan' ? (
+                    <PlanForm
+                      state={data}
+                      plan={plan}
+                      update={setPlan}
+                      accounts={() => dialog('accounts')}
+                      send={send}
+                    />
+                  ) : (
+                    <>
+                      <span className="bot">
+                        <Bot />
+                      </span>
+                      <h1>从 {data.project} 开始</h1>
+                      <p>选择一个账号开始只读对话，或新建多 Agent 协作。</p>
+                      <div className="row wrap suggestions">
+                        {['梳理项目结构', '解释核心流程', '查找测试盲区'].map((s) => (
+                          <button key={s} onClick={() => suggest(s)}>
+                            {s}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                  {data.live && !accounts.length && (
+                    <button className="soft" onClick={() => dialog('accounts')}>
+                      管理账号
+                    </button>
+                  )}
+                </article>
+              </div>
+            ) : (
+              (expert ? panes : [selected || '']).map((id) => {
+                const t = workers.find((t) => t.id === id)
+                if (id && !t) return null
+                return (
+                  <Thread
+                    key={viewKey(id)}
+                    run={active}
+                    worker={t}
+                    expert={expert}
+                    locked={locked}
+                    selected={selected === id}
+                    chosen={chosen}
+                    review={reviewId}
+                    focus={() => focus(id)}
+                    close={() => close(id)}
+                    move={move}
+                    drag={drag}
+                    send={send}
+                    suggest={suggest}
+                    changes={(r) => {
+                      setRepo(r)
+                      dialog('changes')
+                    }}
+                    candidate={() => dialog('candidate')}
+                    offsets={offsets.current}
+                    scrollKey={viewKey(id)}
+                    openTask={(t) => {
+                      choose(t.id)
+                      setPanel('tasks')
+                      play([])
+                    }}
+                    toggleReview={() => {
+                      if (reviewId) {
+                        play([])
+                        return
+                      }
+                      const f = run!.tasks!.find((t) => t.id === run!.finalId)!
+                      setPanel('cluster')
+                      setReviewAt(0)
+                      play([...(f.inputs || []).map((i) => i.id), f.id])
+                    }}
+                  />
+                )
+              })
+            )}
+            {expert && !panes.length && (
+              <button className="soft reopen" onClick={() => focus('')}>
+                打开总 Agent 窗口
+              </button>
+            )}
+          </div>
+          <footer>
+            {paused && (
+              <div role="alert" className="error">
+                {paused}
+              </div>
+            )}
+            {!modal && warning()}
+            {selected !== null && (
+              <>
+                <div className={'composer ' + (writable ? 'writing' : '')}>
+                  <textarea
+                    ref={input}
+                    aria-label="消息"
+                    rows={2}
+                    placeholder={hint}
+                    readOnly={!enabled}
+                    value={draft}
+                    maxLength={8000}
+                    onChange={(e) => write({ ...drafts, [key]: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === 'Enter' &&
+                        !e.nativeEvent.isComposing &&
+                        !e.shiftKey &&
+                        !e.altKey &&
+                        !e.ctrlKey
+                      ) {
+                        e.preventDefault()
+                        submit()
+                      }
+                    }}
+                  />
+                  <div className="row">
+                    {mode === 'chat' && (
+                      <select aria-label="对话账号" value={account} onChange={(e) => pick(e.target.value)}>
+                        {data.live ? (
+                          <>
+                            <option value="">选择账号</option>
+                            {accounts.map((a) => (
+                              <option key={a.account} value={accountKey(a)}>
+                                {a.account}
+                              </option>
+                            ))}
+                          </>
+                        ) : (
+                          data.accounts.map((a) => <option key={a}>{a}</option>)
+                        )}
+                      </select>
+                    )}
+                    {worker ? (
+                      <>
+                        <button
+                          className={writable ? 'solid' : 'soft'}
+                          disabled={locked || !canSteer}
+                          onClick={() => {
+                            steer(writable ? '' : key)
+                            requestAnimationFrame(() => input.current?.focus())
+                          }}
+                        >
+                          <Hand />
+                          {writable ? '退出介入' : '人工介入'}
+                        </button>
+                        <span>
+                          {writable ? '你 → ' : '总 Agent ↔ '}Worker {workers.indexOf(worker) + 1}
+                        </span>
+                      </>
+                    ) : (
+                      <span>
+                        <GitFork />
+                        {mode === 'plan' ? '多 Agent 协作' : run ? '总 Agent' : 'Codex'}
+                        {active?.account ? ' · ' + active.account : ''}
+                      </span>
+                    )}
+                    <div className="spacer" />
+                    <small className={data.live ? 'warn' : ''}>
+                      {data.archived ? '已归档' : data.live ? '将消耗额度' : '离线演示'}
+                    </small>
+                    <button
+                      className="solid send"
+                      aria-label="发送"
+                      title="Enter 发送，Shift+Enter 换行"
+                      disabled={!enabled || !valid || !draft.trim()}
+                      onClick={submit}
+                    >
+                      <ArrowUp />
+                    </button>
+                  </div>
+                </div>
+                <small>
+                  {worker
+                    ? '仅发送给当前 Worker · 报告可能交给下游账号 · Esc 退出介入'
+                    : !valid
+                      ? '请核对账号、授权和预算后发送'
+                      : '本机保存 · 关闭窗口后任务继续运行'}
+                </small>
+              </>
+            )}
+          </footer>
+        </div>
+      </main>
+      {modal && (
+        <Dialog
+          title={modal === 'accounts' ? '账号管理' : modal === 'changes' ? '差异与审批' : '项目记忆'}
+          close={() => dialog(undefined)}
+        >
+          {warning()}
+          {modal === 'accounts' ? (
+            <Accounts state={data} busy={auth || !!paused} notice={notice} send={send} />
+          ) : modal === 'changes' ? (
+            run?.changes && (
+              <Changes run={run} repo={repo} instance={data.instance} send={send} disabled={locked} />
+            )
+          ) : (
+            <Memory
+              state={data}
+              candidate={modal === 'candidate' ? run?.candidate : undefined}
+              send={send}
+              disabled={locked}
+            />
+          )}
+        </Dialog>
+      )}
+    </div>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)

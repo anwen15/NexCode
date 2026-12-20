@@ -4,15 +4,34 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13.0" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
-    "start": "node desktop/build.js --run",
-    "ui": "node desktop/build.js --run",
-    "build:desktop": "node desktop/build.js",
-    "test:desktop": "node desktop/build.js --test",
+    "start": "npm run build:electron && node client/launch.mjs",
+    "ui": "npm run build:electron && node client/launch.mjs",
+    "build:desktop": "npm run build:electron",
+    "test:desktop": "npm run test:electron",
+    "build:electron": "tsc -p client && node client/build.mjs",
+    "package:electron": "tsc -p client && node client/build.mjs --zip",
+    "test:electron": "npm run build:electron && node client/smoke.mjs",
     "test:memory": "node support/memory-probe.js",
     "test:development": "node support/memory-probe.js --development",
     "test:handoff": "node support/memory-probe.js --handoff",
     "test": "node --test"
+  },
+  "dependencies": {
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^45.8.2",
+    "playwright-core": "^1.66.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
   }
 }

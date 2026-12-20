@@ -22,10 +22,6 @@ host.sock
 
 # Local development files
 .vs/
-/desktop/bin/
-/desktop/obj/
-*.csproj.user
-*.suo
 /coverage/
 *.log
 Thumbs.db

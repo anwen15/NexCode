@@ -1,10 +1,12 @@
 # NexCode
 
-NexCode 是 Windows 原生多 Agent 协作客户端。用户在窗口中管理账号、发起对话、分配任务和查看报告。Runtime Host 在后台调度任务、保存状态，实际 AI 工作由各账号对应的 Codex CLI 完成。
+NexCode 是 Windows 多 Agent 协作客户端。用户在窗口中管理账号、发起对话、分配任务和查看报告。Runtime Host 在后台调度任务、保存状态，实际 AI 工作由各账号对应的 Codex CLI 完成。
 
 ## 打开客户端
 
-保留便携包内的 `NexCode.exe` 和同级 `runtime` 文件夹，双击 **NexCode.exe**。默认打开离线演示，模拟两个并行审查任务和一次汇总。演示与真实模式分库存储。打开窗口不会自动发送真实任务。
+桌面端使用 Electron、React 和 TypeScript。双击 `dist/NexCode-Electron/NexCode.exe`，移动时请保留整个 `NexCode-Electron` 文件夹。升级后使用同一模式和项目目录即可继续查看本机 Host 保存的历史。草稿与窗口排列保存在当前窗口中。
+
+默认打开离线演示，模拟两个并行审查任务和一次汇总。演示与真实模式分库存储。打开窗口不会自动发送真实任务。命令行可传入 `--project` 指定目录，用 `--plan` 指定计划文件，用 `--live` 进入 Codex 模式。附加 `--review-plan` 直接核对协作计划，或用 `--accounts` 打开账号管理。
 
 1. 点击左下角 **账号管理 → 选择项目并进入 Codex 模式**，选择受信任的项目目录。
 2. 输入本机别名，点击 **登录 Codex**，在浏览器内完成授权。已有 NexCode 受管目录可以使用 **检查已有登录**。需要多个账号时逐个添加，核对浏览器选择的身份。
@@ -123,16 +125,19 @@ Host 按最近一次模型调用的 token 数估算占用。默认触发点取�
 
 ## 从源码构建
 
-需要 Windows x64、.NET Framework 4.8、Node.js 22.13+ 和 curl。首次构建或切换 Node 版本时会下载对应版本的 Node 许可证。构建前先关闭客户端，等待主机空闲退出。
+需要 Windows x64、Node.js 22.13+ 和 curl。先执行 `npm ci` 安装锁定的依赖。首次构建下载 Electron 和对应版本的 Node 许可证。构建前先关闭对应客户端，等待主机空闲退出。
 
 | 开发脚本 | 用途 |
 | --- | --- |
-| `npm start` | 构建并打开 Windows 客户端 |
-| `npm run build:desktop` | 生成 `dist/NexCode/` 便携包 |
+| `npm start` 或 `npm run ui` | 构建并打开 Electron 客户端 |
+| `npm run build:electron` | 检查 TypeScript 并生成 `dist/NexCode-Electron/` 便携包 |
+| `npm run package:electron` | 在全新临时目录构建，使用 Windows 的 tar.exe 生成 `dist/NexCode-Electron-win-x64.zip` |
+| `node client/smoke.mjs --zip` | 将上述 ZIP 解压到临时目录，验证自带 Runtime 冷启动并运行客户端回归测试 |
+| `npm run test:electron` | 用 Playwright 操作打包后的 EXE，测试使用临时目录 |
+| `npm run build:desktop`、`npm run test:desktop` | 兼容已有脚本，分别执行 Electron 构建和测试 |
 | `npm test` | 离线回归测试 |
-| `npm run test:desktop` | 使用临时目录测试原生窗口 |
 | `npm run test:development` | 本机 Codex 对接回环模拟模型，验证写入、原进程退出后接替与双复核 |
 
-[窗口布局](desktop/Window.xaml) · [账号管理](desktop/Accounts.cs) · [桌面桥接](src/desktop.js) · [共享主机](src/host.js) · [构建脚本](desktop/build.js)
+[客户端界面](client/app.tsx) · [窗口主进程](client/main.cjs) · [桌面桥接](src/desktop.js) · [共享主机](src/host.js) · [构建脚本](client/build.mjs)
 
 本地设计文档位于 `docs/architecture.md` 和 `docs/execution-plan.md`，不随 Git 仓库分发。

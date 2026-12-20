@@ -1,0 +1,349 @@
+import { _electron as electron } from 'playwright-core'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir, homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { client } from '../src/ipc.js'
+import { stopTestHost } from '../support/isolated-host.js'
+
+const dir = mkdtempSync(join(tmpdir(), 'nexcode-electron-'))
+process.env.USERPROFILE = process.env.HOME = dir
+assert.equal(homedir(), dir)
+const portable = process.argv.includes('--zip')
+const exe = resolve(portable ? dir : 'dist','NexCode-Electron/NexCode.exe')
+const errors = []
+const send = client()
+let app, page
+async function launch(live = false, flags = []) {
+  app = await electron.launch({
+    executablePath: exe,
+    args: [
+      '--user-data-dir=' + join(dir, 'profile'),
+      '--project',
+      process.cwd(),
+      ...(live ? ['--live'] : []),
+      ...flags
+    ],
+    env: { ...process.env, APPDATA: dir, LOCALAPPDATA: dir },
+    timeout: 15000
+  })
+  page = await app.firstWindow({ timeout: 12000 })
+  page.setDefaultTimeout(6000)
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (m) => {
+    if (m.type() === 'error') console.error(m.text())
+  })
+  await page.locator('.navigation').waitFor()
+  assert.ok(existsSync(join(dir, '.nexcode', live ? 'live' : 'demo', 'host.json')), 'isolated host')
+}
+const btn = (name) => page.getByRole('button', { name, exact: true })
+const click = (name) => btn(name).click()
+const shot = async (name) => {
+  await page.waitForTimeout(240)
+  await page.screenshot({ path: 'dist/electron-' + name + '.png', scale: 'css' })
+}
+const paneOrder = () => page.locator('.pane').evaluateAll((items) => items.map((el) => el.dataset.pane))
+const resize = (width, height) =>
+  app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height])
+
+// Exercise real-mode presentation with synthetic data. Never authorize accounts or dispatch real work.
+async function checkAccountForm(live) {
+  const plan = JSON.parse(readFileSync('examples/review.json', 'utf8'))
+  const state = await live({ action: 'state', plan })
+  assert.equal(state.managedAccounts.length, 0)
+  state.accounts = ['work', 'personal']
+  state.poolVersion = 'fixture'
+  state.managedAccounts = state.accounts.map((account, index) => ({
+    account,
+    accountId: 'fixture-' + index,
+    bindingVersion: 1,
+    poolWeight: index + 1,
+    sharedWith: [],
+    health: 'signed-in',
+    occupancy: 'idle',
+    state: 'enabled',
+    identityVerified: true,
+    quota: {
+      checkedAt: Date.now(),
+      status: 'observed',
+      inventory: { models: null, servers: null },
+      buckets: [
+        {
+          limitId: 'codex',
+          windows: [
+            {
+              type: 'primary',
+              windowDurationMins: 300,
+              usedPercent: 32,
+              resetsAt: Date.now() / 1000 + 3600,
+              balance: { available: 55, reserved: 9, pending: 4 }
+            },
+            {
+              type: 'secondary',
+              windowDurationMins: 10080,
+              usedPercent: 53,
+              resetsAt: Date.now() / 1000 + 86400,
+              balance: { available: 41, reserved: 5, pending: 1 }
+            }
+          ]
+        }
+      ]
+    }
+  }))
+  const render = () =>
+    app.evaluate(
+      ({ BrowserWindow }, snapshot) =>
+        BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { state: snapshot }),
+      state
+    )
+  await render()
+  await page.getByText('可分配 55% · 预留 9 · 待核对 4', { exact: false }).first().waitFor()
+  assert.deepEqual(
+    await page.locator('.quota progress').evaluateAll((els) => els.map((el) => el.value)),
+    [68, 47, 68, 47]
+  )
+  await shot('accounts')
+  await click('关闭')
+  await click('新建协作')
+  await inputForPage().fill('检查项目实现与测试覆盖')
+  assert.equal(await btn('发送').isEnabled(), false)
+  const choices = page.locator('.role select')
+  assert.equal(await choices.count(), 3)
+  for (const choice of await choices.all()) await choice.selectOption({ label: 'work' })
+  await choices.nth(1).selectOption({ label: '自动分配 · 项目账号池' })
+  const fields = page.locator('.role').first().locator('input[type=number]')
+  await fields.nth(0).fill('100')
+  await fields.nth(2).fill('3')
+  assert.equal(await btn('发送').isEnabled(), false)
+  await fields.nth(0).fill('12')
+  await fields.nth(1).fill('4')
+  assert.equal(await btn('发送').isEnabled(), true)
+  await shot('budget')
+  state.poolVersion = 'changed'
+  await render()
+  await page.getByText('账号绑定或项目池已变化', { exact: false }).first().waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  assert.equal(await fields.nth(0).inputValue(), '12')
+  await click('总 Agent 自主协作')
+  assert.equal(await choices.count(), 2)
+  assert.equal(await choices.first().locator('option').count(), 3)
+  assert.equal(await choices.last().locator('option').count(), 4)
+  assert.equal((await live({ action: 'runs' })).length, 0)
+}
+try {
+  if (portable) {
+    execFileSync('tar.exe',['-xf',resolve('dist/NexCode-Electron-win-x64.zip'),'-C',dir],{windowsHide:true})
+    assert.ok(existsSync(exe))
+    assert.ok(!existsSync(join(dir,'.nexcode/demo/host.json')))
+    await launch()
+    await page.getByText('已交付', { exact: true }).first().waitFor()
+    await click('专家模式')
+    await click('Worker 2')
+    assert.deepEqual(await paneOrder(), ['root','testing'])
+    assert.equal(await inputForPage().isEditable(),false)
+    console.log('Portable ZIP cold start OK')
+    await stopTestHost(send)
+    await app.close()
+  }
+  const { ownerId } = await send({ action: 'hello' })
+  await launch()
+  await page.getByText('已交付', { exact: true }).first().waitFor()
+  await shot('home')
+  console.log('Packaged NexCode connected')
+  await page.keyboard.press('Control+k')
+  const search = page.getByPlaceholder('搜索会话或当前 Worker')
+  await search.fill('不存在的会话-0001')
+  await page.getByText('没有匹配的会话').waitFor()
+  await search.press('Escape')
+  await search.waitFor({ state: 'hidden' })
+  await click('回顾交接')
+  await page.locator('.branch.on').first().waitFor()
+  await click('停止回顾')
+  assert.equal(await page.locator('.branch.on').count(), 0)
+  await click('查看任务')
+  await page.getByLabel('任务', { exact: true }).selectOption('testing')
+  await page.getByText('派发记录', { exact: true }).waitFor()
+  await page.locator('.dependency').getByRole('button', { name: '结果汇总' }).click()
+  assert.equal(await page.getByLabel('任务', { exact: true }).inputValue(), 'lead')
+  await page.getByText('输入报告 · 测试审查', { exact: false }).click()
+  await page.locator('.details details[open]').getByText('模拟报告 testing (beta)', { exact: true }).waitFor()
+  await shot('details')
+  await click('agent集群')
+  const input = page.getByRole('textbox', { name: '消息' })
+  await input.fill('保留主会话草稿')
+  await click('专家模式')
+  await shot('solo')
+  assert.deepEqual(await paneOrder(), ['root'])
+  await click('Worker 1')
+  await click('上下文 2')
+  await click('Worker 1')
+  assert.deepEqual(await paneOrder(), ['root', 'architecture', 'testing'])
+  assert.equal(await input.isEditable(), false)
+  await page.locator('.pane').nth(1).locator('.grip').dragTo(page.locator('.pane').last().locator('.grip'))
+  assert.deepEqual(await paneOrder(), ['root', 'testing', 'architecture'])
+  await page.locator('.pane').last().locator('.grip').press('Alt+ArrowLeft')
+  assert.deepEqual(await paneOrder(), ['root', 'architecture', 'testing'])
+  await resize(840, 600)
+  await shot('compact')
+  assert.ok(await page.locator('footer').evaluate((el) => el.getBoundingClientRect().right <= innerWidth + 1))
+  assert.ok(await page.locator('.cluster').evaluate((el) => el.getBoundingClientRect().right <= innerWidth))
+  assert.ok(
+    await page.locator('.branch').evaluateAll((branches) =>
+      branches.every((b) => {
+        const a = b.querySelector('.slot').getBoundingClientRect(),
+          c = b.querySelector('.bot').getBoundingClientRect()
+        return Math.abs(a.left + a.width / 2 - c.left - c.width / 2) < 1 && a.bottom < c.top
+      })
+    )
+  )
+  assert.ok(await page.locator('.conversations').evaluate((el) => el.scrollWidth > el.clientWidth))
+  await click('Worker 2')
+  await page.locator('.conversations').evaluate((el) => { el.scrollLeft = 0 })
+  await click('Worker 2')
+  await page.waitForFunction(() => {
+    const row = document.querySelector('.conversations')
+    return row.querySelector('.selected').getBoundingClientRect().right <= row.getBoundingClientRect().right + 1
+  })
+  for (let i = 0; i < 3; i++) await page.locator('.pane header .icon').first().click()
+  assert.equal(await input.count(), 0)
+  await click('打开总 Agent 窗口')
+  assert.equal(await input.inputValue(), '保留主会话草稿')
+  await click('退出专家模式')
+  await resize(1440, 900)
+  await page.locator('.commands .solid').click()
+  await input.fill('中文离线测试')
+  await click('发送')
+  await page.locator('.thread .author').waitFor()
+  await click('新建协作')
+  await input.fill('核对结算流程与重复支付的处理')
+  await click('发送')
+  await click('专家模式')
+  await click('Worker 1')
+  await click('Worker 2')
+  await click('人工介入')
+  await input.fill('请补充并发测试')
+  await input.press('Escape')
+  assert.equal(await input.isEditable(), false)
+  await click('人工介入')
+  await page.locator('[data-pane=testing] header .icon').click()
+  assert.deepEqual(await paneOrder(), ['root', 'architecture'])
+  assert.equal(await input.inputValue(), '')
+  await click('Worker 2')
+  assert.equal(await input.inputValue(), '请补充并发测试')
+  assert.equal(await input.isEditable(), false)
+  await click('人工介入')
+  await click('发送')
+  await page.getByText('离线演示已收到补充要求。').waitFor()
+  await shot('expert')
+  assert.equal(await page.locator('[data-pane=architecture]').getByText('请补充并发测试').count(), 0)
+  await app.close()
+  await launch()
+  assert.equal((await send({ action: 'hello' })).ownerId, ownerId)
+  await page.getByText('核对结算流程与重复支付的处理', { exact: true }).first().waitFor()
+  await page.locator('.tree button').nth(1).click()
+  assert.equal(await btn('人工介入').isEnabled(), true)
+  await page.getByText('请补充并发测试', { exact: false }).first().waitFor()
+  await shot('worker')
+  await page.getByTitle('返回主会话').click()
+  assert.equal(await btn('人工介入').count(), 0)
+  await click('新建协作')
+  await click('总 Agent 自主协作')
+  await page.getByLabel('每批追加任务先由我确认').check()
+  await page.getByLabel('演示 Worker 交接和总 Agent 接替').check()
+  await inputForPage().fill('检查实现和测试覆盖情况')
+  await click('发送')
+  await btn('待处理 1').click({ timeout: 45000 })
+  await shot('inbox')
+  await click('批准只读任务')
+  await page.getByText('离线演示完成。', { exact: false }).first().waitFor({ timeout: 15000 })
+  assert.equal(await btn('待处理 1').count(), 0)
+  await click('查看任务')
+  await page.getByLabel('任务', { exact: true }).selectOption('coverage')
+  await page.locator('.details').getByText('共享进度 v', { exact: false }).waitFor()
+  await shot('handoff')
+  await click('agent集群')
+  await click('核对项目记忆候选')
+  assert.equal(await page.getByPlaceholder('规则主题').inputValue(), '核查流程')
+  await click('确认保存')
+  await click('取消')
+  await click('确认保存')
+  await click('共享此规则')
+  const memory = page.getByRole('dialog')
+  await memory.waitFor({ state: 'hidden' })
+  await click('项目记忆')
+  await memory.locator('select').selectOption('核查流程')
+  assert.match(await memory.locator('option:checked').innerText(), /已生效/)
+  await click('撤销规则')
+  await click('确认撤销')
+  await memory.waitFor({ state: 'hidden' })
+  await click('项目记忆')
+  await memory.locator('select').selectOption('核查流程')
+  assert.match(await memory.locator('option:checked').innerText(), /已撤销/)
+  await click('关闭')
+  await click('账号管理')
+  await page.getByRole('dialog').waitFor()
+  await click('关闭')
+  await click('新建协作')
+  await click('总 Agent 自主协作')
+  await page.getByLabel('演示隔离开发 · 使用独立样例仓库').check()
+  await inputForPage().fill('生成独立样例改动并复核')
+  await click('发送')
+  await page.getByText('样例仓库 · 复核通过 2 / 2', { exact: true }).waitFor({ timeout: 35000 })
+  await page.getByText('差异与审批 · main', { exact: true }).click()
+  await btn('确认合入当前仓库…').waitFor()
+  await page.getByText('NexCode sample', { exact: false }).first().waitFor()
+  await shot('changes')
+  await click('确认合入当前仓库…')
+  await click('取消')
+  await page.getByText('离线样例 · 待核对', { exact: false }).waitFor()
+  await click('确认合入当前仓库…')
+  await click('合入此版本')
+  await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 20000 })
+  await click('差异与审批 · main')
+  await click('确认清理工作区…')
+  await click('清理已合入的工作区')
+  await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 20000 })
+  await page.locator('.card .row').filter({ hasText: '已清理' }).first().waitFor()
+  await app.close()
+  await launch(false, ['--plan', resolve('examples/review.json'), '--review-plan'])
+  await page.getByText('核对协作计划', { exact: true }).waitFor()
+  await app.close()
+  const live = client({ live: true })
+  await live({ action: 'hello' })
+  await launch(true, ['--accounts'])
+  assert.equal(await btn('发送').isEnabled(), false)
+  await page.getByLabel('对话账号').waitFor()
+  await btn('登录 Codex').waitFor()
+  assert.equal((await live({ action: 'runs' })).length, 0)
+  await checkAccountForm(live)
+  assert.deepEqual(errors, [])
+  console.log(
+    'Electron smoke passed: history, drag, keyboard, drafts, steering, reconnect, approvals, demo merge/cleanup, accounts, pool budgets, memory'
+  )
+} catch (error) {
+  if (page && !page.isClosed()) {
+    console.log((await page.locator('body').innerText()).slice(-600), errors)
+    await shot('failure')
+  }
+  throw error
+} finally {
+  await app?.close()
+  for (const live of [false, true]) {
+    if (!existsSync(join(dir, '.nexcode', live ? 'live' : 'demo', 'host.json'))) continue
+    const send = client({ live })
+    for (let i = 0; i < 45; i++) {
+      try {
+        await stopTestHost(send)
+        break
+      } catch (error) {
+        if (!error.message.includes('持有资源') || i === 44) throw error
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+      }
+    }
+  }
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+}
+function inputForPage() {
+  return page.getByRole('textbox', { name: '消息' })
+}
