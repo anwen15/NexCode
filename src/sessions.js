@@ -8,6 +8,7 @@ import { policy } from './projects.js'
 import { inspectBudget } from './ledger.js'
 import { hasAccess } from './pool.js'
 import { contextView } from './mem.js'
+import { inboxView } from './inbox.js'
 import { verifyRules, pendingRecovery } from './memory-store.js'
 
 export function turnEvent(db, session, turn, kind) {
@@ -142,6 +143,7 @@ export function inspect(db, project, id) {
     inputDispatchIds:Object.fromEntries(JSON.parse(d.inputs_json).map(i => [i.taskId,i.dispatchId]))
   }))
   return { runId: id, projectId: project, state: run.state, planVersion: run.plan_version,
+    inbox:inboxView(plan),candidate:run.state==='completed'?plan.dynamic?.candidate:undefined,
     controlSequence: run.control_sequence, sequence, goal: run.goal, tasks, dispatches,
     policy: JSON.parse(run.policy_json), repositories: db.all('SELECT * FROM run_repositories WHERE run_id=?', id) }
 }
@@ -176,6 +178,7 @@ export function snapshot(db, project, id, plan, live) {
       }
       Object.assign(session, { runId: id, runState: run.state, tasks: run.tasks, goal: run.goal, sequence: run.sequence,
         autonomous: !!run.tasks[0]?.coordinator,
+        inbox:run.inbox,candidate:run.candidate,
         planVersion:run.planVersion,controlSequence:run.controlSequence })
       if (['running', 'pausing','cancelling'].includes(run.state)) busy = id
     }

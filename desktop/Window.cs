@@ -446,6 +446,7 @@ namespace NexCode
             Write(new {
                 action = "submit", kind = route == "plan" ? "run" : "chat",
                 dynamic = route == "plan" && autonomous,
+                review = route == "plan" && autonomous && confirmAdditions,
                 bindings = live && fresh ? bindings : null,
                 id = fresh ? null : route, text = input.Text.Trim(),
                 account = fresh ? (string)accounts.SelectedItem : state.session.account,
@@ -568,7 +569,7 @@ namespace NexCode
             return t;
         }
 
-        bool autonomous;
+        bool autonomous, confirmAdditions;
         Work[] PlanTasks {
             get {
                 if (!autonomous) return state.plan;
@@ -603,6 +604,8 @@ namespace NexCode
         {
             switch (t.status) {
                 case "pending": return "待派发";
+                case "waiting": return "等待答复";
+                case "approval": return "等待审批";
                 case "running": return "执行中";
                 case "completed": return "已交付";
                 case "failed": return "失败";
@@ -709,7 +712,7 @@ namespace NexCode
             }
         }
 
-        void ShowProjectMemory()
+        void ShowProjectMemory(ProjectRule candidate = null)
         {
             if (state==null || disconnected || state.archived) return;
             var prior = state;
@@ -762,6 +765,11 @@ namespace NexCode
                 remove.IsEnabled=selected!=null && selected.body!=null;
             };
             list.SelectedIndex=0;
+            if (candidate!=null) {
+                list.SelectedIndex=Array.FindIndex(rules,r=>r.topic==candidate.topic)+1;
+                topic.Text=candidate.topic;
+                body.Text=candidate.body;
+            }
             dialog.ShowDialog();
         }
 
@@ -789,6 +797,7 @@ namespace NexCode
             bool dispatched = task.dispatchId != null;
             body.Children.Add(Text(dispatched ? "总 Agent   ·   任务派发" : "总 Agent   ·   计划任务", 14, Accent, true));
             Paragraph(task.acceptance == null ? task.prompt : task.title + "\n验收标准  " + task.acceptance + "\n交付物  " + task.deliverable, destination: body);
+            DrawInbox(Active,body,task.id);
             if (task.inputs != null && task.inputs.Length > 0) {
                 var sources = task.inputs.Select(i => Active.tasks.Single(t => t.id == i.id)).Select(Name);
                 var inputs = Text("上游输入    " + String.Join("、", sources), 13, Muted);
@@ -909,9 +918,15 @@ namespace NexCode
                 if (!autonomous) planTitle.Children.Add(choosePlan);
                 planTitle.Children.Add(Text(autonomous ? "由总 Agent 拆解目标" : "核对协作计划", 22, Ink, true));
                 thread.Children.Add(planTitle);
-                Paragraph(autonomous ? "只读协作，最多 3 批、8 个 Worker 和 4 次总 Agent 调用。目标会发送给各执行账号，报告会交给总 Agent 和依赖该报告的 Worker。" +
+                Paragraph(autonomous ? "最多 3 批、8 个只读任务、4 次规划与验收。额外最多 3 次提问，答疑、交还和继续执行分别消耗额度。问题、进度和报告可能在授权账号间共享。" +
                     (live ? "预算按每次执行单独计算。" : "离线模式使用预设的模拟任务。") :
                     "输入的目标会追加到每项任务。跨账号依赖会把报告交给下游账号。");
+                if (autonomous) {
+                    var approve = new CheckBox { Content="首批之后，每批追加任务先由我确认", IsChecked=confirmAdditions,
+                        Foreground=Color(Ink), Margin=new Thickness(0,0,0,16), Tag="require-review" };
+                    approve.Click+=delegate { confirmAdditions=approve.IsChecked==true; };
+                    thread.Children.Add(approve);
+                }
                 if (live) {
                     var pool = state.managedAccounts.Where(a=>a.poolWeight>0).Select(a=>a.account).ToArray();
                     var manage = ActionButton(pool.Length == 0 ? "设置项目账号池" : "项目账号池  ·  " + pool.Length + " 个账号", () => ShowAccounts(true), Tint);
@@ -947,6 +962,7 @@ namespace NexCode
                     heading.Children.Add(Text((active.autonomous ? "    自主协作   ·   " : "    多 Agent 协作   ·   ") + (live ? "只读执行" : "模拟报告"), 13, Muted));
                     thread.Children.Add(heading);
                     Progress(active);
+                    DrawInbox(active,thread,null);
                     if (active.autonomous) foreach (var step in active.tasks.Where(t=>t.coordinator && t.id!=active.finalId)) {
                         if (step.output != null) {
                             thread.Children.Add(Text(Name(step),14,Accent,true));
@@ -957,6 +973,13 @@ namespace NexCode
                     if (final != null) {
                         thread.Children.Add(Text(Name(final) + "    ·    " + final.account, 16, Ink, true));
                         Paragraph(final.output);
+                        if (active.candidate!=null && !state.archived) {
+                            var candidate=ActionButton("审核项目记忆建议  ·  "+active.candidate.topic,
+                                ()=>ShowProjectMemory(active.candidate),Tint);
+                            candidate.Tag="memory-candidate";
+                            candidate.HorizontalAlignment=HorizontalAlignment.Left;
+                            thread.Children.Add(candidate);
+                        }
                         if (final.evidence != null) Paragraph("报告依据  ·  " + String.Join("、",
                             final.evidence.Select(id=>Name(active.tasks.Single(t=>t.id==id)))));
                         if (!expert && active.messages.Length == 0 && active.account != null && state.busy == null)
@@ -1438,6 +1461,9 @@ namespace NexCode
             var role = workers[selected];
             Field("交付报告", task.output ?? "暂无报告");
             Field("计划账号", task.agent + "  ·  " + task.account + "  ·  " + Status(task));
+            if (task.review!=null) Field("复核方式",task.review=="resolve" ? "交叉核对两份报告" : "独立核查，不接收同批报告");
+            if (task.estimate!=null) Field("总 Agent 估计（百分点）",Windows(task.estimate));
+            if (task.replyTo!=null) DrawInbox(Active,panel,Active.inbox.Single(m=>m.id==task.replyTo).taskId);
             if (task.context!=null) Field("mem 上下文  ·  第 " + task.context.generation + " 代", ContextSummary(task.context));
             if (task.allocation != null) Field(task.automatic ? "项目池分配依据" : "等待原因", task.allocation);
             ShowCosts(task);

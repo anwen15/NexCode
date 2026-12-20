@@ -108,7 +108,8 @@ export function inspectCluster(db, project, runId) {
     for (const t of plan.tasks) if (t.coordinator) byRole.get('worker:'+t.id).kind = 'decision'
     const root = byRole.get('coordinator')
     root.account = plan.tasks[0].account
-    root.state = byRole.get('worker:'+plan.tasks.at(-1).id).taskStatus
+    root.state = roles.some(r=>r.kind==='decision' && r.taskStatus==='running') ? 'running' :
+      byRole.get('worker:'+plan.tasks.at(-1).id).taskStatus
   }
   const attempts = db.all(`SELECT i.role_id roleId,i.agent_id agentId,i.dispatch_id dispatchId,
       i.state,i.ended_at endedAt,i.stop_reason stopReason,d.agent,d.account,d.phase,d.started_at startedAt,

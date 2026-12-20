@@ -27,9 +27,19 @@ namespace NexCode
         public string id, title, status, kind, runId, goal, finalId, account, turnStatus;
         public int eventSequence, planVersion, controlSequence;
         public bool waitingForQuota, autonomous;
+        public InboxItem[] inbox;
+        public ProjectRule candidate;
         public Work[] tasks;
         public Cluster cluster;
         public Message[] messages;
+    }
+
+    public class InboxItem
+    {
+        public string id, kind, taskId, state, body, progress, reason, answer, by, peer;
+        public bool canReturn;
+        public int revision;
+        public string[] targets;
     }
 
     public class Cluster
@@ -67,13 +77,19 @@ namespace NexCode
         public string state;
     }
 
+    public class CostEstimate
+    {
+        public int? primary, secondary, buffer;
+    }
+
     public class Work
     {
+        public CostEstimate budget, estimate;
         public ContextUsage context;
         public TaskCost[] costs;
         public bool automatic, coordinator;
         public int round;
-        public string title, acceptance, deliverable;
+        public string title, acceptance, deliverable, review, replyTo;
         public string[] evidence;
         public string allocation;
         public string id, agent, account, prompt, status, dispatchId, output, error;

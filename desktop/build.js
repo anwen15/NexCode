@@ -33,7 +33,7 @@ copyFileSync(process.execPath, join(runtime, 'node.exe'))
 writeFileSync(join(runtime, 'package.json'), '{"private":true,"type":"module"}\n')
 // An incremental desktop build must also retire the previously bundled entry point.
 rmSync(join(runtime,'src','cli.js'), { force:true })
-for (const name of ['agents', 'codex', 'workflow', 'coordinator', 'mem', 'memory-store', 'runtime', 'demo', 'workspace', 'desktop',
+for (const name of ['agents', 'codex', 'workflow', 'coordinator', 'inbox', 'mem', 'memory-store', 'runtime', 'demo', 'workspace', 'desktop',
   'store', 'runs', 'sessions', 'projects', 'host', 'ipc', 'cluster', 'accounts', 'quota', 'ledger', 'estimation', 'pool']) {
   copyFileSync(join(root, 'src', name + '.js'), join(runtime, 'src', name + '.js'))
 }
@@ -45,7 +45,7 @@ const flags = [
   ...['WindowsBase', 'PresentationCore', 'PresentationFramework'].map(lib =>
     '/r:' + join(framework, 'WPF', lib + '.dll')),
   '/resource:' + join('desktop', 'Window.xaml') + ',NexCode.Window.xaml',
-  join('desktop', 'Window.cs'), join('desktop', 'Expert.cs'), join('desktop', 'Accounts.cs'), join('desktop','Budget.cs'), join('desktop', 'Runtime.cs')
+  join('desktop', 'Window.cs'), join('desktop', 'Expert.cs'), join('desktop', 'Inbox.cs'), join('desktop', 'Accounts.cs'), join('desktop','Budget.cs'), join('desktop', 'Runtime.cs')
 ]
 const csc = join(framework, 'csc.exe')
 command(csc, ['/target:winexe', '/out:' + exe, ...flags])

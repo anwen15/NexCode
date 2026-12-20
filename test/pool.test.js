@@ -82,12 +82,14 @@ test('自主协作固定总 Agent，动态 Worker 沿用获准账号池和各窗
     calls.push({task,inputs})
     if (!task.coordinator) return '测试证据'
     return JSON.stringify(task.round ? {action:'finish',evidence:['check'],answer:'核查完毕'} :
-      {action:'add',reason:'补充依据',tasks:[{id:'check',scope:'read-only',goal:'查测试',acceptance:'有路径',deliverable:'证据',dependsOn:[]}]})
+      {action:'add',reason:'补充依据',tasks:[{id:'check',scope:'read-only',goal:'查测试',acceptance:'有路径',deliverable:'证据',dependsOn:[],estimate:{primary:2}}]})
   }
   const {id}=x.send(command)
   assert.equal(x.h.state(x.project,id,{tasks:[]}).session.autonomous,true)
   await until(()=>x.inspect(id).state==='completed')
   assert.deepEqual(calls.map(c=>c.task.account),['alpha','beta','alpha'])
+  assert.deepEqual(calls[1].task.estimate,{primary:2})
+  assert.match(calls[0].task.prompt,/项目池自动分配/)
   for (const {task} of calls) assert.deepEqual(task.budget,budget)
   assert.equal(calls[2].inputs.check,'测试证据')
   assert.equal(x.db.get('SELECT count(*) n FROM lead_holds').n,0)
@@ -125,6 +127,57 @@ test('单账号在规划和 Worker 之间释放，重启恢复追加任务不重
   control('resume')
   await until(()=>x.inspect(id).state==='completed')
   assert.deepEqual(calls,[['coord-0','alpha'],['read','alpha'],['coord-1','alpha']])
+})
+
+test('5G 总 Agent 和 Worker 共用唯一账号时可以答疑并原任务续派',async t=>{
+  const x=await setup(t)
+  const calls=[]
+  x.adapter.execute=task=>{
+    calls.push([task.id,task.account])
+    if (task.replyTo) return JSON.stringify({action:'reply',answer:'包含边界'})
+    if (!task.coordinator) return task.resumed ? '完成' :
+      JSON.stringify({action:'ask',to:'coordinator',question:'范围？',progress:'已准备'})
+    if (task.round) return JSON.stringify({action:'finish',answer:'核对完成',evidence:['read']})
+    return JSON.stringify({action:'add',reason:'核查',tasks:[
+      {id:'read',scope:'read-only',goal:'阅读',acceptance:'有路径',deliverable:'报告',dependsOn:[]}]})
+  }
+  const {id}=x.send({action:'submit',kind:'run',text:'检查',dynamic:true,requestId:randomUUID(),
+    bindings:['coord-0','worker-template'].map(taskId=>({taskId,account:'alpha',...x.expected('alpha')}))})
+  await until(()=>x.inspect(id).state==='completed')
+  assert.equal(calls.length,5)
+  assert.ok(calls.every(c=>c[1]==='alpha'))
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+})
+
+test('5F 审批跨重启保留，旧窗口失效，恢复后仍须显式批准',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-review-'))
+  const x=await setup(t,dir)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
+  const calls=[]
+  x.adapter.execute=task=>{
+    calls.push(task.id)
+    if (!task.coordinator) return '核验完成'
+    if (task.round) return JSON.stringify({action:'finish',answer:'完成',evidence:['read']})
+    return JSON.stringify({action:'add',approval:'需要核对范围',reason:'核查',tasks:[
+      {id:'read',scope:'read-only',goal:'读取报告',acceptance:'有路径',deliverable:'报告',dependsOn:[]}]})
+  }
+  const {id}=x.send({action:'submit',kind:'run',text:'检查',dynamic:true,requestId:randomUUID(),
+    bindings:['coord-0','worker-template'].map(taskId=>({taskId,account:'alpha',...x.expected('alpha')}))})
+  await until(()=>x.inspect(id).inbox?.length)
+  const before=x.inspect(id)
+  const item=before.inbox[0]
+  const request=(action,r)=>({action,requestId:randomUUID(),runId:id,expectedState:r.state,
+    expectedControlSequence:r.controlSequence,planVersion:r.planVersion,instance:x.db.ownerId})
+  const old={...request('inbox.respond',before),itemId:item.id,revision:item.revision,choice:'approve'}
+  x.restart()
+  assert.equal(x.inspect(id).state,'paused')
+  x.send(request('resume',x.inspect(id)))
+  assert.throws(()=>x.send(old),/STALE_CONTROL|主机/)
+  assert.deepEqual(calls,['coord-0'])
+  assert.equal(x.inspect(id).inbox[0].id,item.id)
+  x.send({...old,...request('inbox.respond',x.inspect(id))})
+  await until(()=>x.inspect(id).state==='completed')
+  assert.deepEqual(calls,['coord-0','read','coord-1'])
 })
 
 test('按最紧窗口排序，执行器收到真实账号，固定任务与普通对话不走池',async t=>{

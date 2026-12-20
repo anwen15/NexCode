@@ -5,6 +5,7 @@ import { inspectCluster, markUncertain, transition } from './cluster.js'
 import { resolveDemoAgent } from './demo.js'
 import { accountKey, parsePlan } from './workflow.js'
 import { coordinationPlan } from './coordinator.js'
+import { checkWaits } from './inbox.js'
 import { memoryChannel } from './mem.js'
 import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
 import { accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts,
@@ -158,9 +159,10 @@ export class RuntimeHost {
     const payload = [id, kind === 'chat' ? account : null, text, tasks, expectedPolicyVersion, expectedEventSequence]
     if (command.bindings) payload.push(command.bindings)
     if (dynamic) payload.push('dynamic')
+    if (dynamic && command.review===true) payload.push('review')
     const result = db.receipt(project, kind, requestId, payload, (hash, repositories) => {
       if (kind === 'chat') return createTurn(db, project, { id, account, text, expectedEventSequence })
-      return createRun(db, project, tasks, text, requestId, hash, repositories, expectedPolicyVersion, dynamic)
+      return createRun(db, project, tasks, text, requestId, hash, repositories, expectedPolicyVersion, dynamic, command.review===true)
     }, () => {
       if (expectedPolicyVersion != null && config.version !== expectedPolicyVersion) throw new Error('STALE_POLICY')
       if (command.bindings) {
@@ -315,6 +317,7 @@ export class RuntimeHost {
         return Promise.resolve().then(() => this.resolve(agent).readIdentity(account,lease.operation==='logout'?'identity':'full'))
           .then(finish, () => finish())
       }
+      case 'inbox.respond':
       case 'pause':
       case 'resume':
       case 'retry':
@@ -421,6 +424,7 @@ export class RuntimeHost {
   }
 
   pump() {
+    clearTimeout(this.inboxTimer)
     for (const timer of this.resets.values()) clearTimeout(timer)
     this.resets.clear()
     const db = this.db
@@ -447,11 +451,15 @@ export class RuntimeHost {
     const schedule=(a,q)=>{
       if (!a.operation && a.health==='signed-in') this.scheduleReset(a,q,true)
     }
+    let deadline=Infinity
     for (const r of runs) {
-      r.tasks=JSON.parse(r.plan_json).tasks
-      r.lead=leadTask(r.tasks)
+      const plan=JSON.parse(r.plan_json)
+      deadline=Math.min(deadline,checkWaits(db,r,plan,Date.now()))
+      r.tasks=plan.tasks
+      r.lead=leadTask(r.tasks.filter(t=>!t.replyTo))
       if (r.lead) r.protected=db.write(()=>protectLead(db,r,r.lead,schedule))
     }
+    if (Number.isFinite(deadline)) this.inboxTimer=setTimeout(()=>this.wake(),Math.max(1,deadline-Date.now())).unref()
     for (const r of runs) {
       let current
       try { current = policy(db, r.project_id) } catch (error) {
@@ -495,6 +503,7 @@ export class RuntimeHost {
               if (error.code !== 'STALE_ACCOUNT') throw error
               db.run("UPDATE tasks SET status='failed',error=?,version=version+1 WHERE run_id=? AND task_id=?",
                 error.message,r.run_id,task.id)
+              if (task.replyTo) this.wake()
               db.event(r.run_id,'task.failed',{taskId:task.id,code:error.code})
               advance(db,r.run_id)
               return
@@ -696,6 +705,7 @@ export class RuntimeHost {
 
   close() {
     this.closed = true
+    clearTimeout(this.inboxTimer)
     for (const timer of this.resets.values()) clearTimeout(timer)
     this.resets.clear()
     clearImmediate(this.scheduled)

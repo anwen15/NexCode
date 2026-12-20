@@ -4,11 +4,12 @@ function demoDecision(round) {
   const worker = (id,goal,dependsOn=[]) => ({id,goal,scope:'read-only',dependsOn,
     acceptance:'列明依据和未验证项',deliverable:'简短核查报告'})
   if (!round) return {action:'add',reason:'先分别检查实现与测试覆盖。',tasks:[
-    worker('design','检查模块调用关系'),worker('coverage','检查测试覆盖范围')]}
+    {...worker('design','检查模块调用关系'),review:'independent'},
+    {...worker('coverage','检查测试覆盖范围'),review:'independent'}]}
   if (round===1) return {action:'add',reason:'两份报告尚未核对异常路径，追加交叉验证。',
-    tasks:[worker('verify','交叉核查异常路径',['design','coverage'])]}
+    tasks:[{...worker('verify','交叉核查异常路径',['design','coverage']),review:'resolve'}]}
   return {action:'finish',answer:'离线演示完成。总 Agent 收到实现和测试报告后追加了异常路径核查，并验收了三份模拟报告。未实际分析仓库。',
-    evidence:['design','coverage','verify']}
+    evidence:['design','coverage','verify'],memory:{topic:'核查流程',body:'对实现和测试覆盖的分歧，补充最小只读复现步骤。'}}
 }
 
 export function resolveDemoAgent(name) {
@@ -18,6 +19,10 @@ export function resolveDemoAgent(name) {
     manageAccount() {},
     execute(task, inputs, { demoInteractive, onReady, onMessage, memory } = {}) {
       if (task.coordinator || task.acceptance) {
+        if (task.replyTo) return new Promise(resolve=>setTimeout(()=>resolve(JSON.stringify({
+          action:'reply',answer:'覆盖异常分支，标明无法实际验证的路径。'})),1000))
+        if (task.id==='design' && !task.resumed) return new Promise(resolve=>setTimeout(()=>resolve(JSON.stringify({
+          action:'ask',to:'coordinator',question:'异常分支也要核对吗？',progress:'已梳理主要调用关系，待确认核查范围。'})),400))
         const output = task.coordinator ? JSON.stringify(demoDecision(task.round)) :
           '模拟核查 · ' + task.title + (task.dependsOn.length ? '，已读取 ' + Object.keys(inputs).join('、') : '')
         if (!demoInteractive) return output

@@ -128,6 +128,11 @@ async function main() {
           await request({ action:message.action, requestId:message.requestId,
             expectedPolicyVersion:message.expectedPolicyVersion })
           await refresh(true)
+        } else if (message.action==='inbox.respond') {
+          if (disconnected || !selected || selected!==message.runId || message.instance!==state.instance)
+            throw new Error('协作已变化，请重新选择')
+          await request(message)
+          await refresh(true)
         } else if (message.action === 'memory.set') {
           if (disconnected || message.instance!==state.instance || message.projectId!==state.projectId)
             throw new Error('主机或项目已变化，请重新核对')
