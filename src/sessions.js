@@ -1,3 +1,4 @@
+import { changesView } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { checkName } from './workflow.js'
 import { pinAccount, checkBinding } from './accounts.js'
@@ -107,6 +108,12 @@ export function inspect(db, project, id) {
     const current = db.get('SELECT * FROM tasks WHERE run_id=? AND task_id=?', id, task.id)
     const data = { ...task, status: current.status, version: current.version }
     delete data.grants
+    if (plan.handoff) {
+      const move=db.get(`SELECT h.original,h.cause,h.state,h.epoch,h.progress_version progressVersion,
+        d.account successor FROM handoffs h LEFT JOIN dispatches d ON d.dispatch_id=h.target
+        WHERE h.run_id=? AND h.task_id=?`,id,task.id)
+      if (move) data.handoff=move
+    }
     if (task.coordinator) {
       const decision = plan.dynamic.decisions.find(item=>item.taskId===task.id)
       if (decision) data.evidence = decision.evidence
@@ -124,6 +131,7 @@ export function inspect(db, project, id) {
       data.allocation=current.status==='ready' || !others.length ? reason : [reason,...others].join('\n')
     }
     if (task.automatic) data.account=d && current.status!=='ready' ? d.account : '自动分配'
+    if (data.handoff?.state==='waiting') data.allocation='等待具有独立额度的授权替补。'+(data.allocation??'')
     if (d) {
       data.dispatchId = d.dispatch_id
       data.costs = inspectBudget(db,d.dispatch_id)
@@ -143,6 +151,7 @@ export function inspect(db, project, id) {
     inputDispatchIds:Object.fromEntries(JSON.parse(d.inputs_json).map(i => [i.taskId,i.dispatchId]))
   }))
   return { runId: id, projectId: project, state: run.state, planVersion: run.plan_version,
+    changes:plan.tasks[0]?.files ? changesView(db,run) : undefined,
     inbox:inboxView(plan),candidate:run.state==='completed'?plan.dynamic?.candidate:undefined,
     controlSequence: run.control_sequence, sequence, goal: run.goal, tasks, dispatches,
     policy: JSON.parse(run.policy_json), repositories: db.all('SELECT * FROM run_repositories WHERE run_id=?', id) }
@@ -178,7 +187,7 @@ export function snapshot(db, project, id, plan, live) {
       }
       Object.assign(session, { runId: id, runState: run.state, tasks: run.tasks, goal: run.goal, sequence: run.sequence,
         autonomous: !!run.tasks[0]?.coordinator,
-        inbox:run.inbox,candidate:run.candidate,
+        inbox:run.inbox,candidate:run.candidate,changes:run.changes,
         planVersion:run.planVersion,controlSequence:run.controlSequence })
       if (['running', 'pausing','cancelling'].includes(run.state)) busy = id
     }
@@ -200,5 +209,6 @@ export function snapshot(db, project, id, plan, live) {
     }
   }
   return { instance: db.ownerId, revision: db.revision, project: config.name, projectId: project, archived:config.state === 'archived',
+    repositories:db.all('SELECT repo_id id,checkout_path path FROM repositories WHERE project_id=? ORDER BY repo_id',project),
     policyVersion: config.version, live, busy, accounts: [...new Set(plan.tasks.map(t => t.account))], plan: plan.tasks, sessions, session }
 }

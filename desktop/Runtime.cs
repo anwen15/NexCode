@@ -15,6 +15,7 @@ namespace NexCode
         public bool live, archived, workerInput;
         public string[] accounts;
         public ManagedAccount[] managedAccounts;
+        public Repository[] repositories;
         public ProjectRule[] projectRules;
         public Work[] plan;
         public Session[] sessions;
@@ -29,6 +30,7 @@ namespace NexCode
         public bool waitingForQuota, autonomous;
         public InboxItem[] inbox;
         public ProjectRule candidate;
+        public ChangeSet changes;
         public Work[] tasks;
         public Cluster cluster;
         public Message[] messages;
@@ -82,8 +84,16 @@ namespace NexCode
         public int? primary, secondary, buffer;
     }
 
+    public class Handoff
+    {
+        public string original, successor, cause, state;
+        public int epoch;
+        public int? progressVersion;
+    }
+
     public class Work
     {
+        public Handoff handoff;
         public CostEstimate budget, estimate;
         public ContextUsage context;
         public TaskCost[] costs;

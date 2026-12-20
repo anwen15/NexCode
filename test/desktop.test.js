@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -67,4 +68,29 @@ test('客户端演示通过桌面管道收到完整 JSON，汇总包含两份审
   assert.equal(architecture.output, '模拟报告 architecture (alpha)')
   assert.equal(testing.output, '模拟报告 testing (beta)')
   assert.equal(lead.output, `模拟汇总：${architecture.output}、${testing.output}`)
+})
+
+test('桌面管道登记第二仓库，保留主仓库并拒绝旧策略', {timeout:15000},async t=>{
+  const path=join(isolate(t),'secondary')
+  mkdirSync(path)
+  const git=(...args)=>assert.equal(spawnSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd:path,windowsHide:true}).status,0)
+  git('init','-b','main')
+  git('commit','--allow-empty','-m','test')
+  const child=spawn(process.execPath,['src/desktop.js','--live'],{windowsHide:true,timeout:12000})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  const next=async()=>JSON.parse((await lines.next()).value)
+  try {
+    const {state}=await next()
+    const command={action:'repository.add',projectId:state.projectId,instance:state.instance,
+      expectedPolicyVersion:state.policyVersion,requestId:randomUUID(),repo:'repo2',path}
+    child.stdin.write(JSON.stringify(command)+'\n')
+    const reply=await next()
+    assert.deepEqual(reply.state.repositories.map(r=>r.id),['main','repo2'])
+    assert.equal(reply.state.policyVersion,state.policyVersion+1)
+    child.stdin.write(JSON.stringify({...command,requestId:randomUUID()})+'\n')
+    assert.match((await next()).error,/重新核对/)
+  } finally {
+    child.stdin.end()
+    if (child.exitCode===null) await once(child,'exit')
+  }
 })

@@ -8,8 +8,10 @@ import { ledgerSchema } from './ledger.js'
 import { poolSchema } from './pool.js'
 import { memorySchema } from './mem.js'
 import { recoverySchema } from './memory-store.js'
+import { handoffSchema } from './handoff.js'
 
-const schemaVersion = 11
+const schemaVersion = 13
+const changesSchema = 'CREATE TABLE changes(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), body TEXT NOT NULL)'
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
 export const digest = input => createHash('sha256').update(input).digest('hex')
@@ -192,7 +194,7 @@ function migrate(store) {
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema][n - 1])
       if (n === 2) {
         for (const d of store.all('SELECT * FROM dispatches')) {
           const list = JSON.parse(d.inputs_json)

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
 import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 11
+const apiVersion = 13
 const idleMs = 60000
 const sweepMs = 5000
 // Legacy hosts start their idle clock on connect, even when the handshake is rejected.

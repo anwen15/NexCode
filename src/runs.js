@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { digest } from './store.js'
 import { accountKey } from './workflow.js'
 import { checkBinding, pinAccount } from './accounts.js'
-import { allocationInstruction, decide } from './coordinator.js'
+import { recordReview } from './worktrees.js'
+import { allocationInstruction, decide, developmentInstruction } from './coordinator.js'
 import { ask, answer, questionOf, holdBatch, respond, closeInbox, verifyQuestion } from './inbox.js'
 import { verifyRules, pendingRecovery } from './memory-store.js'
 import { baselines, policy } from './projects.js'
 import { createRoles, bindInstance, transition } from './cluster.js'
 import { endBudget, reserve } from './ledger.js'
+import { bindHandoff, waitingTask } from './handoff.js'
+import { choose, hasAccess, recordDecision } from './pool.js'
 
 const terminal = new Set(['completed', 'partial', 'failed', 'cancelled'])
 const done = new Set(['completed', 'failed', 'blocked', 'cancelled'])
@@ -18,7 +21,7 @@ export function getRun(db, project, id) {
   return row
 }
 
-export function createRun(db, project, tasks, goal, requestId, hash, repositories, expected, dynamic = false, review=false) {
+export function createRun(db, project, tasks, goal, requestId, hash, repositories, expected, dynamic = false, review=false, handoff, changes) {
   const config = policy(db, project)
   if (expected != null && expected !== config.version) throw new Error('STALE_POLICY')
   const id = randomUUID()
@@ -31,10 +34,18 @@ export function createRun(db, project, tasks, goal, requestId, hash, repositorie
     tasks:[{...tasks[0],coordinator:true,round:0,prompt:tasks[0].prompt+allocationInstruction(tasks[1])}],
     dynamic:{worker:tasks[1],decisions:[],review,inbox:[]}
   } : {tasks}
+  if (changes) {
+    plan.tasks[0].files=changes.files
+    plan.tasks[0].prompt=developmentInstruction(goal,changes.files)
+  }
+  if (handoff) plan.handoff=handoff
   db.run(`INSERT INTO runs(run_id,project_id,plan_version,plan_json,state,goal,policy_json,created_at)
     VALUES(?,?,1,?,'running',?,?,?)`, id, project, JSON.stringify(plan), goal, JSON.stringify(config), Date.now())
   for (const key of new Set(tasks.filter(t=>!t.automatic).map(accountKey))) pinAccount(db,key,{runId:id})
-  for (const grant of new Set(tasks.flatMap(t=>t.grants ?? []))) {
+  if (handoff?.demo) for (const key of ['codex:standby-worker','codex:standby-lead']) {
+    if (!tasks.some(t=>accountKey(t)===key)) pinAccount(db,key,{runId:id})
+  }
+  for (const grant of new Set([...tasks.flatMap(t=>t.grants ?? []),...handoff?.grants??[]])) {
     const member=db.get(`SELECT a.account_key,a.account_id,a.version FROM pool_members p JOIN managed_accounts a
       ON p.account_id=a.account_id AND p.version=a.version WHERE p.project_id=? AND p.grant_id=?`,project,grant)
     if (!member) throw new Error('账号池授权已变化，请重新提交')
@@ -45,6 +56,7 @@ export function createRun(db, project, tasks, goal, requestId, hash, repositorie
     db.run('INSERT INTO run_repositories VALUES(?,?,?,?,?,?,?)', id, project, repo.repo_id, repo.binding_version,
       repo.ref, repo.checkout_path, repo.dirty)
   }
+  if (changes) db.run('INSERT INTO changes VALUES(?,?)',id,JSON.stringify(changes))
   insertTasks(db,id,plan.tasks,1)
   db.run('INSERT INTO run_submissions VALUES(?,?,?,1,?,?)', 'local', project, requestId, hash, id)
   db.event(id, 'run.started', { taskCount: plan.tasks.length, policyVersion: config.version })
@@ -123,6 +135,7 @@ export function deferForQuota(db,id,revokedBeforeTurn=false) {
   if (!d) return
   const cancelled=db.get('SELECT state FROM runs WHERE run_id=?',d.run_id).state==='cancelling'
   release(db,d,cancelled?'cancelled':'deferred',revokedBeforeTurn?'revoked-before-turn':'quota-before-start')
+  db.run("UPDATE handoffs SET state='waiting',target=NULL WHERE target=? AND state='restoring'",id)
   db.run("UPDATE tasks SET status=?,version=version+1 WHERE run_id=? AND task_id=?",cancelled?'cancelled':'ready',d.run_id,d.task_id)
   db.event(d.run_id,cancelled?'task.cancelled':'task.waitingForQuota',{taskId:d.task_id},id)
   advance(db,d.run_id)
@@ -149,6 +162,7 @@ export function claim(db, run, task, reservations=[]) {
     run.run_id, task.id, id, input.taskId, input.dispatchId, input.reportVersion)
   db.run("UPDATE tasks SET status='running',version=version+1 WHERE run_id=? AND task_id=?", run.run_id, task.id)
   const binding = bindInstance(db,run.run_id,task.id,id)
+  bindHandoff(db,run,task,id)
   db.event(run.run_id, 'dispatch.created', { ...binding, taskId: task.id, account: task.account, agent: task.agent }, id)
   return id
 }
@@ -230,7 +244,7 @@ function applyDecision(db,run,plan,d,output) {
   return {report}
 }
 
-export function settle(db, id, output, error) {
+export function settle(db, id, output, error, executionEnded=false) {
   return db.write(() => {
     const d = db.get('SELECT * FROM dispatches WHERE dispatch_id=?', id)
     const receipt = { dispatchId:id, reportVersion:1 }
@@ -251,6 +265,35 @@ export function settle(db, id, output, error) {
     if (d.owner_id !== db.ownerId) throw new Error('STALE_DISPATCH')
     if (d.released_at || !['claimed', 'starting', 'running'].includes(d.phase)) throw new Error('STALE_DISPATCH')
     const cancel = run.state === 'cancelling'
+    const move=plan.handoff && db.get('SELECT * FROM handoffs WHERE source=? OR target=?',id,id)
+    if (!cancel && move?.source===id && move.state==='draining') {
+      if (!executionEnded) throw new Error('STALE_DISPATCH')
+      let eligible=false
+      try {
+        verifyRules(db,run.project_id,id)
+        checkBinding(db,accountKey(d),{runId:d.run_id})
+        eligible=run.state==='running' && run.plan_version===move.plan_version && hasAccess(db,id) &&
+          policy(db,run.project_id).version===JSON.parse(run.policy_json).version
+      } catch (e) {
+        if (e.code?.startsWith('ERR_SQLITE')) throw e
+      }
+      if (eligible) {
+        release(db,d,'replaced','handoff-stopped')
+        db.run("UPDATE tasks SET status='ready',version=version+1 WHERE run_id=? AND task_id=?",d.run_id,d.task_id)
+        waitingTask(db,run,plan,task,move)
+        if (!plan.handoff.demo) {
+          const decision=choose(db,run,task)
+          const winner=decision.winner
+          const target=winner && claim(db,run,{...task,account:winner.entry.account},winner.rows)
+          recordDecision(db,run,task,decision,target)
+        }
+        return {dispatchId:id,status:'replaced'}
+      }
+      error='接替时控制状态或授权已变化，原决定已作废'
+    }
+    if (!cancel && move?.target===id && (move.state!=='confirmed' || !hasAccess(db,id) ||
+        (task.coordinator && plan.handoff.epoch!==move.epoch)))
+      error=error||'替补尚未确认交接或授权已变化，拒绝交付'
     const session=db.get('SELECT session_id FROM sessions WHERE dispatch_id=?',id)
     if (!error && session && pendingRecovery(db,session.session_id)) error='上下文恢复未确认，拒绝交付'
     if (!error && !cancel) {
@@ -267,7 +310,7 @@ export function settle(db, id, output, error) {
       advance(db,d.run_id)
       return {dispatchId:id,status:'answered',itemId:task.replyTo}
     }
-    if (!cancel && !error && plan.dynamic && !task.coordinator) {
+    if (!cancel && !error && plan.dynamic && !task.coordinator && !task.writer && !task.candidateReview) {
       let question
       try {
         const q=questionOf(output)
@@ -289,8 +332,10 @@ export function settle(db, id, output, error) {
       error = result.error
     }
     const status = cancel ? 'cancelled' : error ? 'failed' : 'completed'
+    if (move && (cancel || error)) db.run('UPDATE handoffs SET state=? WHERE id=?',cancel?'cancelled':'failed',move.id)
     if (status === 'completed') {
       if (d.phase !== 'running' || typeof output !== 'string' || !output.trim()) throw new Error('报告不合法')
+      if (task.candidateReview) recordReview(db,d.run_id,id,output)
       db.run('INSERT INTO reports VALUES(?,1,?,?,?)', id, id, digest(output), output)
     }
     release(db, d, status === 'completed' ? 'reported' : status,
@@ -332,6 +377,7 @@ export function control(db, project, command) {
       }
       next = 'running'
     } else if (action === 'retry' && ['running','paused'].includes(next)) {
+      if (db.get('SELECT 1 FROM handoffs WHERE run_id=? AND task_id=?',id,taskId)) throw new Error('接替任务不可直接重试，请核对后重新发起')
       const d = db.get('SELECT * FROM dispatches WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1', id, taskId)
       if (!d || d.dispatch_id !== dispatchId || d.phase !== 'failed' || !d.released_at ||
           expectedStatus !== 'failed' || !evidence?.trim()) throw new Error('STALE_TARGET')
@@ -345,11 +391,12 @@ export function control(db, project, command) {
     } else if (action === 'cancel' && next !== 'cancelling') {
       if (dispatchId || taskId) throw new Error('取消整次运行不能携带单任务目标')
       next = 'cancelling'
+      db.run("UPDATE handoffs SET state='cancelled' WHERE run_id=? AND state IN ('draining','waiting','restoring')",id)
       closeInbox(db,run)
       for (const d of db.all("SELECT * FROM dispatches WHERE run_id=? AND phase='claimed' AND released_at IS NULL", id)) {
         release(db, d, 'cancelled', 'cancelled-before-start')
       }
-      for (const d of db.all("SELECT dispatch_id FROM dispatches WHERE run_id=? AND phase='running' AND released_at IS NULL",id)) {
+      for (const d of db.all("SELECT dispatch_id FROM dispatches JOIN agent_instances USING(dispatch_id,run_id) WHERE run_id=? AND phase='running' AND released_at IS NULL AND state='active'",id)) {
         transition(db,d.dispatch_id,'draining')
       }
       db.run(`UPDATE tasks SET status='cancelled',version=version+1 WHERE run_id=? AND status IN ('pending','ready','running','waiting','approval')

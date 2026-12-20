@@ -19,7 +19,7 @@ class Smoke
         if (!ok) throw new Exception(detail);
     }
 
-    static void Wait(Func<bool> ready, int timeout = 8000)
+    static void Wait(Func<bool> ready, int timeout = 8000, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
         var time = Stopwatch.StartNew();
         do {
@@ -29,7 +29,7 @@ class Smoke
             if (ready()) return;
             Thread.Sleep(20);
         } while (time.ElapsedMilliseconds < timeout);
-        throw new Exception("Timeout: " + client.Find<TextBlock>("Error").Text);
+        throw new Exception("Timeout in Smoke.cs at line " + line + " " + client.Find<TextBlock>("Error").Text);
     }
 
     static void Click(Button button)
@@ -69,11 +69,11 @@ class Smoke
         }
     }
 
-    static void Capture(string name = "desktop-preview")
+    static void Capture(string name = "desktop-preview", FrameworkElement surface = null)
     {
         var settled = Stopwatch.StartNew();
         Wait(() => settled.ElapsedMilliseconds > 280);
-        var view = (FrameworkElement)client.Window.Content;
+        var view = surface ?? (FrameworkElement)client.Window.Content;
         var image = new RenderTargetBitmap((int)view.ActualWidth, (int)view.ActualHeight, 96, 96, PixelFormats.Pbgra32);
         image.Render(view);
         var encoder = new PngBitmapEncoder();
@@ -298,6 +298,10 @@ class Smoke
             var approveMode=thread.Children.OfType<CheckBox>().Single(b=>(string)b.Tag=="require-review");
             approveMode.IsChecked=true;
             approveMode.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            var fallback=thread.Children.OfType<CheckBox>().Single(b=>(string)b.Tag=="auto-handoff");
+            Check(fallback.IsChecked==false,"handoff requires opt-in");
+            fallback.IsChecked=true;
+            fallback.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
             client.Find<TextBox>("Input").Text = "核查实现与测试是否一致，列出依据";
             Click(client.Find<Button>("Send"));
             Wait(() => client.state.session != null && client.state.session.autonomous);
@@ -311,6 +315,13 @@ class Smoke
             var run = client.state.session;
             Check(run.planVersion == 3 && run.finalId == "coord-2" && run.tasks.Length == 7, "two batches, question and final decision");
             Check(run.candidate!=null && client.state.projectRules.Length==0,"memory candidate not activated");
+            Check(run.tasks.Single(t=>t.id=="coverage").handoff.state=="confirmed" &&
+                run.tasks.Single(t=>t.id=="coord-1").handoff.epoch==2 && run.account=="standby-lead","worker and lead replacement");
+            Check(run.cluster.roles.Single(r=>r.taskId=="coverage").history.Length==2,"one logical branch, two instances");
+            Click(Node(thread,"task-coverage"));
+            Wait(()=>client.Find<StackPanel>("Panel").Children.OfType<TextBox>().Any(b=>b.Text.Contains("已接替")));
+            Capture("desktop-handoff");
+            Click(client.Find<Button>("Cluster"));
             Check(run.tasks.Last().evidence.Length == 3 && run.tasks.Single(t => t.id=="verify").inputs.Length == 2, "dynamic report handoff");
             panel = client.Find<StackPanel>("Panel");
             if (!panel.IsVisible) Click(client.Find<Button>("Cluster"));
@@ -324,6 +335,57 @@ class Smoke
             Capture("desktop-memory");
             Click(Node(thread,"task-coord-1"));
             Wait(() => panel.Children.OfType<TextBox>().Any(b=>b.Text.Contains("交叉验证")));
+            Click(client.Find<Button>("NewRun"));
+            Wait(() => Node(thread,"autonomous")!=null);
+            Click(Node(thread,"autonomous"));
+            var development=thread.Children.OfType<CheckBox>().Single(b=>(string)b.Tag=="development");
+            Check(development.IsChecked==false,"file changes require opt-in");
+            development.IsChecked=true;
+            development.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            client.Find<TextBox>("Input").Text="并行修改两个样例文件并独立复核";
+            Click(client.Find<Button>("Send"));
+            Wait(()=>client.state.session!=null && client.state.session.changes!=null && client.state.session.changes.ready,35000);
+            Wait(()=>Node(thread,"changes-main")!=null);
+            Check(client.state.session.changes.demo && client.state.session.changes.targets[0].patch.Contains("NexCode sample"),"isolated sample changes");
+            Node(thread,"changes-main").BringIntoView();
+            Capture("desktop-changes");
+            Click(Node(thread,"task-review-1"));
+            Wait(()=>Node(panel,"dependency-write-1")!=null);
+            Click(Node(panel,"dependency-write-1"));
+            Wait(()=>Node(panel,"dependency-review-2")!=null);
+            Check(Node(thread,"task-write-1").Background.ToString().EndsWith("E6F5EF"),"graph and list selection");
+            foreach (var operation in new [] {"cancel","merged","cleaned"}) {
+                Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(()=>{
+                    var dialog=client.Window.OwnedWindows.OfType<Window>().Single(w=>w.Title.StartsWith("差异与审批"));
+                    var layout=(DockPanel)dialog.Content;
+                    var body=layout.Children.OfType<DockPanel>().Single();
+                    var content=body.Children.OfType<TextBox>().Single().Text;
+                    Check(content.Contains("NexCode sample") && content.Contains("PASS") &&
+                        body.Children.OfType<TextBlock>().Any(b=>b.Text.Contains("git diff --check")),"candidate and reviews");
+                    if (operation=="cancel") {
+                        Capture("desktop-approval",layout);
+                        dialog.Width=840;
+                        dialog.Height=590;
+                        body.LayoutTransform=new ScaleTransform(2,2);
+                        dialog.UpdateLayout();
+                        Capture("desktop-approval-compact",layout);
+                    }
+                    var apply=Node(layout,"apply-change");
+                    var point=apply.TranslatePoint(new Point(apply.ActualWidth,apply.ActualHeight),layout);
+                    Check(point.X<=layout.ActualWidth && point.Y<=layout.ActualHeight && apply.Focusable &&
+                        apply.IsTabStop && apply.IsEnabled,"approval button visible and keyboard accessible");
+                    Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(()=>{
+                        var confirmation=dialog.OwnedWindows.OfType<Window>().Single();
+                        if (operation=="cancel") confirmation.Close();
+                        else Click(Node(confirmation,"confirm-change"));
+                    }));
+                    Click(apply);
+                    if (operation=="cancel") dialog.Close();
+                }));
+                Click(Node(thread,"changes-main"));
+                Wait(()=>client.state.session.changes.targets[0].state==(operation=="cancel" ? "review" : operation),20000);
+            }
+            Check(client.state.session.changes.items.All(i=>!Directory.Exists(i.path)),"only merged sample trees cleaned");
             client.Window.Close();
             client = new Client(args[0], Environment.CurrentDirectory, true, null, args[1]);
             client.Window.ShowInTaskbar = false;

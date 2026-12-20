@@ -87,6 +87,7 @@ export function markUncertain(db, dispatchId, reason) {
     transition(db, dispatchId,'uncertain',reason)
   }
   db.run("UPDATE dispatches SET phase='uncertain' WHERE dispatch_id=?",dispatchId)
+  db.run("UPDATE handoffs SET state='uncertain' WHERE source=? OR target=?",dispatchId,dispatchId)
   db.run("UPDATE tasks SET status='uncertain',version=version+1 WHERE run_id=? AND task_id=?", d.run_id,d.task_id)
   db.run('UPDATE claims SET uncertain=1 WHERE holder=?',dispatchId)
   db.event(d.run_id, 'dispatch.uncertain', {taskId:d.task_id,reason},dispatchId)
@@ -107,7 +108,7 @@ export function inspectCluster(db, project, runId) {
   if (plan.dynamic) {
     for (const t of plan.tasks) if (t.coordinator) byRole.get('worker:'+t.id).kind = 'decision'
     const root = byRole.get('coordinator')
-    root.account = plan.tasks[0].account
+    root.account = plan.handoff?.lead ?? plan.tasks[0].account
     root.state = roles.some(r=>r.kind==='decision' && r.taskStatus==='running') ? 'running' :
       byRole.get('worker:'+plan.tasks.at(-1).id).taskStatus
   }

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import childProcess from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +12,8 @@ import { runCodex } from '../src/codex.js'
 import { registerProject } from '../src/projects.js'
 
 const dir=mkdtempSync(join(tmpdir(),'nexcode-offline-'))
+const handoff=process.argv.includes('--handoff')
+const development=process.argv.includes('--development')
 let generation=0,total=0
 const mock=createServer(async(req,res)=>{
   const body=[]
@@ -25,7 +27,33 @@ const mock=createServer(async(req,res)=>{
   const id='resp_'+(++total)
   const call=(name,args)=>({type:'function_call',call_id:'call_'+total,id:'fc_'+total,name,arguments:JSON.stringify(args),status:'completed'})
   let item,tokens=5000
-  if (ack && !confirmed) item=call('nexcode_confirm_context',JSON.parse(ack))
+  const receipt=text.match(/\{"id":"[a-f0-9-]+","digest":"[a-f0-9]+","epoch":\d+,"sequence":\d+\}/)?.[0]
+  const transferred=input.input.some(x=>x.type==='function_call_output' && JSON.stringify(x).includes('已取得当前任务执行权'))
+  if (development) {
+    const edited=input.input.some(x=>x.type==='function_call_output' && JSON.stringify(x).includes('已写入本任务'))
+    if (generation===2 && !edited) item=call('nexcode_edit_file',{content:'checkpoint\n'})
+    else if (generation===2) item=call('nexcode_handoff_progress',{mode:'request',completed:'写入草稿',pending:'更新文本',nextAction:'核实草稿'})
+    else if (generation===3 && receipt && !transferred) item=call('nexcode_accept_handoff',JSON.parse(receipt))
+    else if (generation===3 && !edited) item=call('nexcode_edit_file',{content:'fixture file\n'})
+    else {
+      const result=generation===1 ? JSON.stringify({action:'add',reason:'fixture',tasks:[{goal:'write fixture'}]}) :
+        generation===3 ? 'written' : generation<6 ? 'PASS\nfixture inspected' :
+          JSON.stringify({action:'finish',answer:'checked',evidence:['review-1','review-2']})
+      item={type:'message',id:'msg_'+total,status:'completed',role:'assistant',phase:'final_answer',
+        content:[{type:'output_text',text:result,annotations:[]}]}
+    }
+  } else if (handoff) {
+    if (receipt && !transferred) item=call('nexcode_accept_handoff',JSON.parse(receipt))
+    else if (generation===1 || generation===3)
+      item=call('nexcode_handoff_progress',{mode:'request',completed:'已核对入口',pending:'待核对退出',nextAction:'核对退出条件'})
+    else {
+      const result=generation===2 ? JSON.stringify({action:'add',reason:'核查',tasks:[
+        {id:'review',scope:'read-only',goal:'检查入口',acceptance:'路径',deliverable:'简短报告',dependsOn:[]}]}) :
+        generation===4?'已核对退出条件':JSON.stringify({action:'finish',answer:'完成',evidence:['review']})
+      item={type:'message',id:'msg_'+total,status:'completed',role:'assistant',phase:'final_answer',
+        content:[{type:'output_text',text:result,annotations:[]}]}
+    }
+  } else if (ack && !confirmed) item=call('nexcode_confirm_context',JSON.parse(ack))
   else if (generation<=3) {
     tokens=71000
     item=call('nexcode_save_context',{requestId:request??'not-yet-authorized',goal:'fixture',
@@ -49,6 +77,10 @@ const children=new Set()
 childProcess.spawn=(file,args,opts)=>{
   assert.equal(file,'codex')
   const home=join(dir,'home'+(++generation))
+  if (development && generation===3) {
+    assert.equal(children.size,0)
+    assert.equal(readFileSync(join(opts.cwd,'sample.txt'),'utf8'),'checkpoint\n')
+  }
   mkdirSync(home)
   const env={PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,USERPROFILE:home,HOME:home,CODEX_HOME:home,
     NO_PROXY:'127.0.0.1,localhost',TMP:dir,TEMP:dir}
@@ -64,19 +96,45 @@ request_max_retries = 0
 stream_max_retries = 0
 requires_openai_auth = false
 `)
-  const child=spawn(file,args,{...opts,cwd:dir,env})
+  const child=spawn(file,args,{...opts,cwd:development?opts.cwd:dir,env})
   children.add(child)
   child.on('close',()=>children.delete(child))
   return child
 }
-const host=new RuntimeHost({resolveAgent:()=>({manageAccount(){},execute:runCodex})})
+const host=new RuntimeHost({dir:development?join(dir,'host'):undefined,resolveAgent:()=>({manageAccount(){},execute:runCodex})})
 try {
-  const project=registerProject(host.db,dir)
-  const {id}=host.submit(project,{kind:'run',requestId:'test',text:'test',plan:{tasks:[{id:'test',account:'fixture',prompt:'fixture'}]}})
+  const root=development?join(dir,'fixture'):dir
+  if (development) {
+    mkdirSync(root)
+    const git=(...args)=>childProcess.execFileSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd:root,windowsHide:true})
+    git('init','-b','main')
+    git('commit','--allow-empty','-m','fixture')
+  }
+  const project=registerProject(host.db,root)
+  const options=development?{dynamic:true,development:'main:sample.txt',handoff:{}}:handoff?{dynamic:true,handoff:{}}:{plan:{tasks:[{id:'test',account:'fixture',prompt:'fixture'}]}}
+  const {id}=host.submit(project,{kind:'run',requestId:'test',text:'test',...options})
   for(let i=0;i<1800;i++) {
     await delay(80)
     const s=host.state(project,id,{tasks:[]}).session
-    if (s.status==='running' && s.tasks[0].status!=='uncertain') continue
+    if (s.status==='running' && !s.tasks.some(t=>t.status==='uncertain')) continue
+    if (development) {
+      console.log('development',s.status,s.tasks.map(t=>[t.id,t.status,t.error]))
+      assert.equal(s.changes.ready,true)
+      assert.match(s.changes.targets[0].patch,/fixture file/)
+      assert.equal(s.tasks[1].handoff.state,'confirmed')
+      assert.equal(s.tasks[1].account,'standby-worker')
+      assert.equal(generation,6)
+      break
+    }
+    if (handoff) {
+      console.log('handoff',s.status,s.tasks.map(t=>[t.id,t.account,t.handoff?.state,t.error]))
+      assert.equal(s.status,'completed')
+      assert.equal(s.account,'standby-lead')
+      assert.equal(s.tasks[1].account,'standby-worker')
+      assert.equal(host.db.get("SELECT count(*) n FROM handoffs WHERE state='confirmed'").n,2)
+      assert.equal(generation,5)
+      break
+    }
     console.log('result',s.status,s.tasks[0].error,s.tasks[0].context)
     assert.equal(s.tasks[0].output,'fixture complete')
     assert.equal(s.tasks[0].context.generation,4)
@@ -84,7 +142,7 @@ try {
     assert.equal(host.db.get('SELECT count(*) n FROM reports').n,1)
     break
   }
-  assert.equal(host.db.get('SELECT count(*) n FROM reports').n,1)
+  assert.equal(host.db.get('SELECT count(*) n FROM reports').n,development?5:handoff?3:1)
 } finally {
   host.close()
   childProcess.spawn=spawn

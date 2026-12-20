@@ -29,6 +29,35 @@ function instruction(goal, round, workers) {
   ].join('\n')
 }
 
+export function developmentInstruction(goal,files) {
+  return '你是 NexCode 总 Agent，只规划。用户目标及逐项授权的文件为 '+JSON.stringify({goal,files})+
+    '。按给定顺序为每个文件各规划一项独立任务，来自同一基线，不得改变顺序、数量或授权。只输出 JSON '+
+    '{"action":"add","reason":"分工说明","tasks":[{"goal":"具体修改和验收要求"}]}。平台自动安排两项独立复核，合入由用户决定。'
+}
+
+function developmentTasks(plan,goal,current,proposal) {
+  const {worker}=plan.dynamic
+  fields(proposal,['action','reason','tasks'])
+  if (current.round || !Array.isArray(proposal.tasks) || proposal.tasks.length!==current.files.length)
+    throw new Error('开发计划必须与逐项文件授权一致')
+  const writers=current.files.map((writer,i)=>{
+    fields(proposal.tasks[i],['goal'])
+    const title=content(proposal.tasks[i].goal,800)
+    return {...worker,id:'write-'+(i+1),writer,title,dependsOn:[],acceptance:title,deliverable:'差异和测试证据',
+      prompt:'你只负责修改以下授权文件。先检查现有内容，通过 nexcode_edit_file 写入完整文本。命令环境只读，不得提交、委派、启动服务或使用共享测试资源。报告修改、实际执行的检查、结果和未验证项，最多 2000 字。\n'+JSON.stringify({goal,title,writer})}
+  })
+  const reviews=['正确性和验收条件','回归风险、异常分支与测试覆盖'].map((title,i)=>({
+    ...worker,id:'review-'+(i+1),title,acceptance:title,candidateReview:true,review:'independent',
+    deliverable:'独立复核报告',dependsOn:writers.map(t=>t.id),
+    prompt:'独立只读复核组合差异的'+title+'。原始目标为 '+JSON.stringify(goal)+
+      '。以差异为准，原目录仍是基线。不得引用其他复核者意见。第一行仅写 PASS 或 FAIL，下一行开始陈述证据及未验证项，最多 2000 字。'
+  }))
+  const next={...current,id:'coord-1',round:1,dependsOn:[current.id,...writers.concat(reviews).map(t=>t.id)],
+    prompt:'只读汇总以下目标的实现、两份独立复核结论和未解决风险，不得声称已合入。目标为 '+JSON.stringify(goal)+
+      '。只返回 JSON {"action":"finish","answer":"交付说明","evidence":["review-1","review-2"]}'}
+  return {action:'add',report:content(proposal.reason,1500),additions:[...writers,...reviews,next]}
+}
+
 // Both bindings are authorized and pinned at submission. The template never becomes a dispatch.
 export function coordinationPlan(goal, bindings, live) {
   const selected = Array.isArray(bindings) ? bindings : []
@@ -69,6 +98,7 @@ export function decide(plan, goal, output) {
     const { evidence } = proposal
     if (!Array.isArray(evidence) || !evidence.length || new Set(evidence).size!==evidence.length ||
         evidence.some(id=>!workers.some(t=>t.id===id))) throw new Error('交付必须引用有效的 Worker 报告')
+    if (current.files && !['review-1','review-2'].every(id=>evidence.includes(id))) throw new Error('必须引用两份独立复核')
     const latest = plan.dynamic.decisions.at(-1)
     if (!latest?.added.some(id=>evidence.includes(id))) throw new Error('交付必须引用本批核查报告')
     const checks=workers.filter(t=>t.review==='resolve')
@@ -81,6 +111,7 @@ export function decide(plan, goal, output) {
     return { action:'finish', evidence, memory, report:content(proposal.answer,32000), additions:[] }
   }
   if (proposal?.action!=='add') throw new Error('未知协作决策')
+  if (current.files) return developmentTasks(plan,goal,current,proposal)
   fields(proposal,['action','reason','tasks',...(Object.hasOwn(proposal,'approval')?['approval']:[])])
   const approval=Object.hasOwn(proposal,'approval') ? content(proposal.approval,800) : null
   const report = content(proposal.reason,1500)

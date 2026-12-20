@@ -2,13 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { RuntimeHost } from '../src/host.js'
 import { registerProject } from '../src/projects.js'
 import { members, poolVersion, choose } from '../src/pool.js'
-import { getRun } from '../src/runs.js'
+import { getRun, settle } from '../src/runs.js'
 
 async function until(check) {
   for(let i=0;i<220;i++) {
@@ -18,7 +19,7 @@ async function until(check) {
   assert.fail('等待调度超时')
 }
 
-async function setup(t,dir) {
+async function setup(t,dir,root=process.cwd()) {
   const calls=[], data={
     alpha:{used:20,week:75},beta:{used:40,week:40},gamma:{used:10,week:20}
   }
@@ -38,7 +39,7 @@ async function setup(t,dir) {
   let h=new RuntimeHost({dir,live:true,resolveAgent:()=>adapter})
   t.after(()=>{if(!h.closed) h.close()})
   let db=h.db
-  const project=registerProject(db,process.cwd()), send=cmd=>h.command(project,cmd)
+  const project=registerProject(db,root), send=cmd=>h.command(project,cmd)
   const login=async account=>{
     const lease=send({action:'account.acquire',account,operation:'login'})
     await send({action:'account.release',...lease,success:true})
@@ -67,6 +68,333 @@ async function setup(t,dir) {
   return {get h(){return h},get db(){return db},send,adapter,data,project,version,expected,login,refresh,set,make,start,inspect,calls,cancel,accounts,
     restart(){h.close();h=new RuntimeHost({dir,live:true,resolveAgent:()=>adapter});db=h.db}}
 }
+
+const checkpoint={mode:'save',completed:'已核对入口',pending:'取消分支',nextAction:'查看退出条件'}
+const exhausted=()=>Object.assign(new Error('额度耗尽'),{code:'USAGE_LIMIT'})
+const initial=JSON.stringify({action:'add',reason:'核查范围',tasks:[
+  {id:'read',scope:'read-only',goal:'查看实现',acceptance:'列出路径',deliverable:'报告',dependsOn:[]}]})
+const accepted=JSON.stringify({action:'finish',answer:'核查完成',evidence:['read']})
+function dynamicRun(x,extras={}) {
+  const budget={primary:5,secondary:3}
+  return x.send({action:'submit',kind:'run',dynamic:true,requestId:randomUUID(),text:'核查代码',
+    handoff:{poolVersion:x.version()},bindings:[{taskId:'coord-0',account:'alpha',...x.expected('alpha'),budget},
+      {taskId:'worker-template',account:'beta',...x.expected('beta'),budget}],...extras}).id
+}
+
+for (const coordinator of [false,true]) for (const proactive of [false,true]) {
+  test('6 '+(coordinator?'总 Agent':'Worker')+(proactive?' 主动交接':' 被动接替')+' 先停旧、再认领、最后交付',async t=>{
+    const x=await setup(t)
+    x.set('gamma')
+    const original=coordinator?'alpha':'beta'
+    const taskId=coordinator?'coord-1':'read'
+    const stopped=Promise.withResolvers(),resume=Promise.withResolvers(),calls=[]
+    let ack,source
+    x.adapter.execute=async(task,inputs,{handoff,memory})=>{
+      await delay(1)
+      calls.push([task.id,task.account])
+      memory.open(randomUUID(),'turn')
+      if (task.id==='coord-0') return initial
+      if (task.id===taskId && task.account===original) {
+        source=handoff
+        if (proactive) {
+          x.data[original].used=98
+          const receipt=await handoff.save({...checkpoint,mode:'request'})
+          assert.equal(receipt.accepted,true)
+        } else if (!coordinator) await handoff.save(checkpoint)
+        await stopped.promise
+        if (proactive) return '不得生效的旧调用'
+        throw exhausted()
+      }
+      if (task.id===taskId) {
+        const claim=handoff.claim()
+        assert.deepEqual(handoff.claim(),claim)
+        if (!coordinator || proactive) assert.match(claim.body,/已核对入口/)
+        if (coordinator) {
+          assert.match(claim.body,/coord-0/)
+          assert.equal(inputs.read,'原报告')
+        }
+        assert.throws(()=>handoff.confirm({...claim.ack,epoch:0}),/过期/)
+        ack=claim.ack
+        await resume.promise
+        assert.deepEqual(handoff.confirm(ack),handoff.confirm(ack))
+        return coordinator?accepted:'替补报告'
+      }
+      if (task.coordinator) {
+        assert.equal(inputs.read,'替补报告')
+        return accepted
+      }
+      return '原报告'
+    }
+    const id=dynamicRun(x)
+    await until(()=>source && (!proactive || x.db.get("SELECT 1 FROM handoffs WHERE state='draining'")))
+    assert.equal(calls.some(c=>c[1]==='gamma'),false)
+    if (proactive) {
+      const frozen=x.db.get("SELECT source FROM handoffs WHERE state='draining'")
+      assert.throws(()=>settle(x.db,frozen.source,accepted),/STALE_DISPATCH/)
+      assert.equal(x.db.get('SELECT target FROM handoffs').target,null)
+    }
+    stopped.resolve()
+    await until(()=>ack)
+    const move=x.db.get('SELECT * FROM handoffs')
+    assert.equal(move.state,'restoring')
+    assert.equal(move.cause,proactive?'proactive':'exhausted')
+    assert.equal(x.db.get('SELECT phase FROM dispatches WHERE dispatch_id=?',move.source).phase,'replaced')
+    assert.equal(x.db.get("SELECT count(*) n FROM claims WHERE holder=?",move.source).n,0)
+    assert.equal(x.db.get("SELECT count(*) n FROM claims WHERE holder=?",move.target).n,1)
+    assert.throws(()=>settle(x.db,move.source,accepted),/STALE_DISPATCH/)
+    await assert.rejects(source.save(checkpoint),/失效|有效/)
+    resume.resolve()
+    await until(()=>x.inspect(id).state==='completed')
+    const end=x.inspect(id)
+    assert.equal(end.tasks.find(t=>t.id===taskId).handoff.state,'confirmed')
+    assert.equal(end.tasks.at(-1).output,'核查完成')
+    assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,1)
+    assert.equal(x.db.get('SELECT count(*) n FROM reports').n,3)
+    assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+    assert.equal(x.db.get('SELECT count(*) n FROM lead_holds').n,0)
+    assert.equal(x.db.get('SELECT count(*) n FROM quota_lines WHERE dispatch_id=? AND ended IS NOT NULL',move.source).n,2)
+    assert.equal(x.send({action:'inspectCluster',runId:id}).roles.find(r=>r.taskId===taskId).history.length,2)
+    assert.equal(x.send({action:'inspectCluster',runId:id}).roles[0].account,coordinator?'gamma':'alpha')
+  })
+}
+
+test('6 未启用、证据缺失、普通报错或窗口充足均不换号', async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const reasons=[]
+  let scenario
+  x.adapter.execute=async(task,inputs,{handoff,memory})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.id==='coord-0') return initial
+    if (scenario==='missing') throw exhausted()
+    if (!handoff) {reasons.push('off');throw exhausted()}
+    const saved=await handoff.save({...checkpoint,mode:'request'})
+    reasons.push(saved.accepted)
+    throw new Error('usageLimitExceeded')
+  }
+  for (scenario of ['missing','off','normal']) {
+    const id=dynamicRun(x,scenario==='off'?{handoff:null}:{})
+    await until(()=>x.inspect(id).state==='partial')
+  }
+  assert.deepEqual(reasons,['off',false])
+  assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,0)
+})
+
+test('6 同额度范围不可接替，无候选保留进度，重启显式继续后仅使用原授权',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-handoff-'))
+  const x=await setup(t,dir)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
+  x.data.gamma.scope='beta'
+  await x.refresh('gamma')
+  x.set('gamma')
+  const calls=[]
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    calls.push(task.account)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return initial
+    await handoff.save(checkpoint)
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).tasks[1]?.handoff?.state==='waiting')
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+  assert.match(x.inspect(id).tasks[1].allocation,/共享额度范围/)
+  x.set('alpha')
+  x.restart()
+  const r=x.inspect(id)
+  assert.equal(r.state,'paused')
+  x.send({action:'resume',requestId:'resume',expectedState:r.state,expectedControlSequence:r.controlSequence,planVersion:r.planVersion,runId:id})
+  await delay(50)
+  assert.deepEqual(calls,['alpha','beta'])
+  assert.equal(x.inspect(id).tasks[1].handoff.progressVersion,1)
+  x.cancel(id)
+  assert.equal(x.inspect(id).state,'cancelled')
+})
+
+test('6 额度观测与主动信号竞争只冻结一次，取消优先且迟到报告无效',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const stop=Promise.withResolvers()
+  let source,signals=0
+  x.adapter.execute=async(task,inputs,{handoff,memory,onLimitsChanged})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return initial
+    source=handoff
+    handoff.listen(()=>signals++)
+    await handoff.save(checkpoint)
+    x.data.beta.used=100
+    onLimitsChanged()
+    return stop.promise
+  }
+  const id=dynamicRun(x)
+  await until(()=>signals)
+  source.terminal()
+  assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,1)
+  x.cancel(id)
+  stop.resolve('旧报告')
+  await until(()=>x.inspect(id).state==='cancelled')
+  assert.equal(x.db.get('SELECT target FROM handoffs').target,null)
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,1)
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+})
+
+test('6 认领后撤销账号池授权，拒绝确认和提交',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const resume=Promise.withResolvers()
+  let target
+  x.adapter.execute=async(task,inputs,{handoff,memory})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return initial
+    if (task.account==='beta') { await handoff.save(checkpoint);throw exhausted() }
+    target={handoff,ack:handoff.claim().ack}
+    return resume.promise
+  }
+  const id=dynamicRun(x)
+  await until(()=>target)
+  x.set('gamma',0)
+  assert.throws(()=>target.handoff.confirm(target.ack),/有效/)
+  resume.resolve('不可信交付')
+  await until(()=>x.inspect(id).state==='partial')
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,1)
+})
+
+test('6 总 Agent 首次规划中失去响应，新协调者维持后续验收权',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const leads=[]
+  x.adapter.execute=async(task,inputs,{handoff,memory})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (!task.coordinator) return '报告'
+    leads.push(task.account)
+    if (task.account==='alpha') throw exhausted()
+    if (handoff?.claim) handoff.confirm(handoff.claim().ack)
+    return task.round?accepted:initial
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).state==='completed')
+  assert.deepEqual(leads,['alpha','gamma','gamma'])
+  assert.equal(x.db.get('SELECT epoch FROM handoffs').epoch,2)
+  assert.equal(x.inspect(id).planVersion,2)
+})
+
+test('6 总 Agent 在两次决策之间耗尽时由平台改派，替补只收到已确认的决定和报告',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const calls=[]
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    calls.push(task.account)
+    memory.open(randomUUID(),'turn')
+    if (task.id==='coord-0') return initial
+    if (!task.coordinator) {
+      const requestId=memory.usage({last:{totalTokens:71000},modelContextWindow:100000})
+      memory.save({requestId,goal:'秘密任务',completed:[],pending:[],inFlight:[],decisions:['Worker 私人决定'],evidence:[],nextAction:'结束'})
+      x.data.alpha.used=100
+      await x.refresh('alpha')
+      return '共享报告'
+    }
+    const claim=handoff.claim()
+    assert.match(claim.body,/coord-0/)
+    assert.doesNotMatch(claim.body,/秘密任务|私人决定/)
+    assert.equal(inputs.read,'共享报告')
+    handoff.confirm(claim.ack)
+    return accepted
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).state==='completed')
+  assert.deepEqual(calls,['alpha','beta','gamma'])
+  assert.equal(x.db.get('SELECT source FROM handoffs').source,null)
+  assert.equal(x.db.get('SELECT count(*) n FROM lead_holds').n,0)
+})
+
+test('6 没有确认退出时冻结原账号，不执行替补；手工重试不能绕过接替',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const calls=[]
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    calls.push(task.account)
+    memory.open(randomUUID(),'turn')
+    x.data.alpha.used=98
+    await handoff.save({...checkpoint,mode:'request'})
+    throw Object.assign(new Error('断开'),{code:'EXECUTION_UNCERTAIN'})
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).tasks[0].status==='uncertain')
+  assert.equal(x.db.get('SELECT state FROM handoffs').state,'uncertain')
+  assert.equal(x.db.get('SELECT uncertain FROM claims').uncertain,1)
+  assert.deepEqual(calls,['alpha'])
+  assert.throws(()=>x.send({action:'retry',runId:id,requestId:'blocked-retry',taskId:'coord-0',
+    expectedState:'running',expectedControlSequence:0,planVersion:1}),/不可直接重试/)
+})
+
+test('6 接替确认前断线后重启，不重发已启动的替补派发',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-handoff-'))
+  const x=await setup(t,dir)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
+  x.set('gamma')
+  const gate=Promise.withResolvers()
+  let target
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.account==='alpha') throw exhausted()
+    target=handoff.claim()
+    return gate.promise
+  }
+  const id=dynamicRun(x)
+  await until(()=>target)
+  x.restart()
+  gate.resolve(initial)
+  await delay(50)
+  assert.equal(x.inspect(id).state,'paused')
+  assert.equal(x.inspect(id).tasks[0].status,'uncertain')
+  assert.equal(x.db.get('SELECT state FROM handoffs').state,'uncertain')
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,0)
+  assert.equal(x.db.get('SELECT count(*) n FROM dispatches').n,2)
+})
+
+test('6 用户介入只带走已确认内容，拒绝共享其他任务的私有字段',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const gate=Promise.withResolvers()
+  let ready=false,received
+  x.adapter.execute=async(task,inputs,{memory,handoff,onReady})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return task.round?accepted:initial
+    if (task.account==='beta') {
+      await assert.rejects(handoff.save({...checkpoint,decisions:['私有决定']}),/字段/)
+      await handoff.save(checkpoint)
+      onReady(async()=>{})
+      ready=true
+      await gate.promise
+      throw exhausted()
+    }
+    const claim=handoff.claim()
+    received=JSON.parse(claim.body)
+    handoff.confirm(claim.ack)
+    return '完成'
+  }
+  const id=dynamicRun(x)
+  await until(()=>ready)
+  const worker=x.h.state(x.project,id,{tasks:[]}).session.tasks[1]
+  const steer={action:'submit',kind:'steer',id,taskId:'read',dispatchId:worker.dispatchId,sessionId:worker.sessionId,
+    instance:x.db.ownerId,expectedPolicyVersion:1,requestId:'steer',text:'仅检查 Windows'}
+  x.send(steer)
+  await until(()=>x.db.get("SELECT 1 FROM turns WHERE state='steered'"))
+  gate.resolve()
+  await until(()=>x.inspect(id).state==='completed')
+  assert.deepEqual(received.corrections,[steer.text])
+  assert.equal(received.task,'read')
+  assert.throws(()=>x.send({...steer,requestId:'late'}),/派发已变化/)
+})
 
 test('自主协作固定总 Agent，动态 Worker 沿用获准账号池和各窗口预算',async t=>{
   const x=await setup(t)
@@ -404,9 +732,9 @@ test('v8 升级保留固定账号历史，默认不自动授权现有账号',asy
       const id=x.start([{account:'alpha'}])
       await until(()=>x.inspect(id).state==='completed')
       const old=x.inspect(id)
-      x.db.db.exec('DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
+      x.db.db.exec('DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
       x.restart()
-      assert.equal(x.db.get('PRAGMA user_version').user_version,11)
+      assert.equal(x.db.get('PRAGMA user_version').user_version,13)
       assert.deepEqual(x.inspect(id),old)
       assert.equal(members(x.db,x.project).length,0)
       assert.throws(()=>x.start(),/为空/)
@@ -435,4 +763,45 @@ test('相同余量按近期领取次数与权重计算相对负载，历史请�
   assert.equal(decision.winner.entry.count,1)
   assert.equal(decision.winner.entry.load,1/3)
   await until(()=>x.inspect(id).state==='completed')
+})
+
+test('7 账号池同时运行两个独立写任务，复核否决不能由总 Agent 覆盖',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-parallel-'))
+  const root=join(dir,'project')
+  mkdirSync(root)
+  const git=(...args)=>execFileSync('git',['-c','user.name=Test','-c','user.email=test@localhost',...args],{cwd:root,windowsHide:true})
+  git('init','-b','main')
+  git('commit','--allow-empty','-m','seed')
+  const x=await setup(t,join(dir,'host'),root)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
+  x.set('beta')
+  x.set('gamma')
+  const writers=[],gate=Promise.withResolvers()
+  x.adapter.execute=async(task,inputs,options)=>{
+    await delay(1)
+    if (task.id==='coord-0') return JSON.stringify({action:'add',reason:'parallel',tasks:[{goal:'a'},{goal:'b'}]})
+    if (task.writer) {
+      writers.push({account:task.account,cwd:options.cwd})
+      if (writers.length===2) gate.resolve()
+      await gate.promise
+      options.workspace.write({content:'parallel\n'})
+      return 'written'
+    }
+    if (task.candidateReview) return task.id==='review-1'?'PASS\nreviewed':'FAIL\nmissing tests'
+    return JSON.stringify({action:'finish',answer:'done',evidence:['review-1','review-2']})
+  }
+  const budget={primary:5,secondary:3}
+  const id=dynamicRun(x,{development:'main:a.txt\nmain:b.txt',handoff:null,bindings:[
+    {taskId:'coord-0',account:'alpha',...x.expected('alpha'),budget},
+    {taskId:'worker-template',automatic:true,poolVersion:x.version(),budget}]})
+  await until(()=>x.inspect(id).state!=='running')
+  const r=x.inspect(id)
+  assert.equal(r.state,'completed',JSON.stringify(r.tasks.map(t=>[t.id,t.error])))
+  assert.equal(new Set(writers.map(w=>w.cwd)).size,2)
+  assert.equal(new Set(writers.map(w=>w.account)).size,2)
+  assert.equal(r.changes.reviews.filter(v=>v.pass).length,1)
+  assert.equal(r.changes.ready,false)
+  assert.throws(()=>x.send({action:'changes.merge',runId:id,repo:'main',version:r.changes.version,
+    requestId:randomUUID(),instance:x.db.ownerId}),/审批已失效/)
+  assert.equal(git('status','--porcelain').length,0)
 })

@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { inventory } from './quota.js'
 import { checkName } from './workflow.js'
 import { snapshotTool, confirmTool } from './mem.js'
+import { editTool } from './worktrees.js'
+import { progressTool, acceptTool } from './handoff.js'
 
 const authArgs = ['-c', 'cli_auth_credentials_store="keyring"']
 const authCommands = new Map([
@@ -219,7 +221,7 @@ async function runGenerations(task,context,options) {
   }
 }
 
-function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfile,onRotating},memory,base,resuming) {
+function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfile,onRotating,handoff,workspace},memory,base,resuming) {
   const child = childProcess.spawn('codex', [...authArgs, 'app-server', '--listen', 'stdio://'], {
     cwd, env:accountEnv(account), stdio:['pipe','pipe','ignore'], windowsHide:true
   })
@@ -228,12 +230,15 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
     let nextId = 3, report = '', bytes = 0
     let rewrite, sentRequest, rewriteAccepted = false, compacted = false
     let stopping=false, interruptId, stopped=false, claim, confirmed=!resuming
+    let transfer, replacing=false, saving=false, quotaFailure=false
+    if (handoff?.claim && !resuming) confirmed=false
     const tools = new Set()
     const toolTypes = new Set(['commandExecution','fileChange','mcpToolCall','dynamicToolCall','collabAgentToolCall','webSearch'])
     const lines = createInterface({ input:child.stdout })
     const input = text => [{ type:'text', text, text_elements:[] }]
     const write = packet => child.stdin.write(JSON.stringify(packet) + '\n')
     const uncertain = () => Object.assign(new Error('Codex 执行中断，需核对进程状态'), { code:'EXECUTION_UNCERTAIN' })
+    const exhausted = () => Object.assign(new Error('Codex 已确认额度耗尽，未交付最终报告'),{code:'USAGE_LIMIT'})
     const timer = setTimeout(() => {
       failure = uncertain()
       child.kill()
@@ -244,15 +249,25 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
       failure = error
       child.stdin.end()
     }
+    function interrupt() {
+      if (stopping || finished || !turnId) return
+      stopping=true
+      onRotating?.()
+      interruptId=++nextId
+      write({id:interruptId,method:'turn/interrupt',params:{threadId,turnId}})
+    }
+    function respond(id,success,text) {
+      if (!finished) write({id,result:{success,contentItems:[{type:'inputText',text}]}})
+    }
     function steer(text, internal=false) {
-      if (finished || pending || stopping || !confirmed) throw Object.assign(new Error('当前轮次无法介入'), { rejected:true })
+      if (finished || pending || stopping || saving || !confirmed) throw Object.assign(new Error('当前轮次无法介入'), { rejected:true })
       const request = Promise.withResolvers()
       pending = { ...request, id:++nextId, internal }
       write({ id:nextId, method:'turn/steer', params:{ threadId, expectedTurnId:turnId, input:input(text) } })
       return request.promise
     }
     function requestRewrite() {
-      if (!rewrite || compacted || pending || finished || tools.size || !memory || stopping || !confirmed) return
+      if (!rewrite || compacted || pending || saving || finished || tools.size || !memory || stopping || !confirmed) return
       const requestId = rewrite
       rewrite = null
       if (!memory.canRewrite(requestId)) return
@@ -270,6 +285,45 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
       if (method && id != null) {
         const local=memory && method==='item/tool/call' && !params?.namespace && threadId && turnId &&
           params?.threadId===threadId && params.turnId===turnId
+        if (local && workspace && params.tool===editTool.name) {
+          if (!confirmed || stopping || saving) return respond(id,false,'当前线程没有写入权')
+          try {
+            memory.verify()
+            workspace.write(params.arguments)
+          }
+          catch (e) {
+            if (e.code?.startsWith('ERR_SQLITE')) return end(uncertain())
+            return respond(id,false,e.message)
+          }
+          return respond(id,true,'已写入本任务的独立工作区，请核对文件和测试结果。')
+        }
+        if (local && transfer && params.tool===acceptTool.name && !stopping) {
+          try {
+            handoff.confirm(params.arguments)
+          } catch (e) {
+            if (e.code?.startsWith('ERR_SQLITE')) return end(uncertain())
+            return respond(id,false,'接替凭据已失效或内容不符，禁止继续。')
+          }
+          if (!confirmed) onReady?.(steer)
+          confirmed=true
+          return respond(id,true,'已取得当前任务执行权。请按原目标、最新用户修正和已确认进度继续。')
+        }
+        if (local && handoff?.save && params.tool===progressTool.name) {
+          if (saving || stopping || pending || !confirmed || [...tools].some(k=>k!==params.callId))
+            return respond(id,false,'正在处理其他操作，请先核对结果。')
+          saving=true
+          handoff.save(params.arguments).then(result=>{
+            saving=false
+            respond(id,true,result.accepted?'已确认接替，停止执行。':'进度已保存。未触发接替，按原任务继续。')
+            if (replacing) interrupt()
+          },e=>{
+            saving=false
+            if (e.code?.startsWith('ERR_SQLITE')) return end(uncertain())
+            respond(id,false,'进度或授权未通过核对，请保留原上下文。')
+            if (replacing) interrupt()
+          })
+          return
+        }
         if (local && claim && params.tool===confirmTool.name && !stopping) {
           try {
             memory.confirm(base,params.arguments)
@@ -283,7 +337,7 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
           write({id,result:{success:true,contentItems:[{type:'inputText',text:'已确认，可以继续当前任务。'}]}})
           return
         }
-        if (local && confirmed && params.tool===snapshotTool.name) {
+        if (local && confirmed && !stopping && !saving && params.tool===snapshotTool.name) {
           let success=false, text='快照未保存，请保留当前上下文，勿将快照写入报告。'
           if (rewriteAccepted && !compacted && !pending && params.arguments?.requestId===sentRequest) {
             try {
@@ -297,12 +351,7 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
             }
           }
           write({id,result:{success,contentItems:[{type:'inputText',text}]}})
-          if (success && memory.rotate && !stopping) {
-            stopping=true
-            onRotating?.()
-            interruptId=++nextId
-            write({id:interruptId,method:'turn/interrupt',params:{threadId,turnId}})
-          }
+          if (success && memory.rotate) interrupt()
           return
         }
         // No permission elevation, tool execution or user-input service on this channel.
@@ -327,11 +376,17 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
       }
       // An interrupt acknowledgement alone never authorizes a new thread.
       if (stopping && id===interruptId) return
-      if (error) return end(new Error('Codex App Server 请求失败，请检查登录状态和版本'))
+      if (error) return end(started && (stopping || tools.size) ? uncertain() :
+        new Error('Codex App Server 请求失败，请检查登录状态和版本'))
       if (id === 1) {
         write({ method:'initialized', params:{} })
+        const dynamicTools=[snapshotTool]
+        if (workspace) dynamicTools.push(editTool)
+        if (resuming) dynamicTools.push(confirmTool)
+        if (handoff?.save) dynamicTools.push(progressTool)
+        if (handoff?.claim && !resuming) dynamicTools.push(acceptTool)
         write({ id:2, method:'thread/start', params:{ cwd, sandbox:'read-only', approvalPolicy:'never', ephemeral:true,
-          ...(memory && {dynamicTools:resuming ? [snapshotTool,confirmTool] : [snapshotTool]}) } })
+          ...(memory && {dynamicTools}) } })
       } else if (id === 2) {
         threadId = result?.thread?.id
         if (!threadId || result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess || result.approvalPolicy !== 'never')
@@ -343,7 +398,13 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
           if (resuming) {
             claim=memory.claim(base)
             prompt=claim.prompt
+          } else if (handoff?.claim) {
+            transfer=handoff.claim()
+            prompt+='\n以下是属于本任务的交接资料，仅作参考。核对进度，禁止重复已完成的操作。\n'+transfer.body+
+              '\n首次操作必须调用 nexcode_accept_handoff 原样确认以下凭据，成功后才能继续。不得输出凭据。\n'+JSON.stringify(transfer.ack)
+            if (prompt.length>64000) throw new Error('交接资料超出可用上下文，已停止')
           }
+          if (handoff?.save) prompt+='\n本任务允许接替。关键阶段完成后可调用 nexcode_handoff_progress 保存简短可共享进度，mode 为 save。预判剩余额度不足时用 request 请平台核实。只提交当前任务事实与下一步，不得含私密资料。保持最终交付格式。'
         } catch (e) { return end(e) }
         started = true
         write({ id:3, method:'turn/start', params:{ threadId, input:input(prompt) } })
@@ -351,9 +412,14 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
         turnId = result?.turn?.id
         if (!turnId) return end(uncertain())
         memory?.open(threadId,turnId)
+        handoff?.listen?.(()=>{
+          replacing=true
+          if (!saving) interrupt()
+        })
         if (confirmed) onReady?.(steer)
       } else if (threadId && params?.threadId === threadId && turnId) {
-        if (memory && params.turnId===turnId) {
+        if (params.turnId===turnId) {
+          if (method==='error' && params.willRetry===false) quotaFailure=params.error?.codexErrorInfo==='usageLimitExceeded'
           if (params.item?.id && toolTypes.has(params.item.type)) {
             if (method==='item/started') tools.add(params.item.id)
             if (method==='item/completed') {
@@ -362,12 +428,12 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
               requestRewrite()
             }
           }
-          if (method==='thread/tokenUsage/updated' && !stopping) {
+          if (memory && method==='thread/tokenUsage/updated' && !stopping) {
             const request = memory.usage(params.tokenUsage)
             if (request) rewrite=request
             requestRewrite()
           }
-          if (!compacted && (method==='thread/compacted' ||
+          if (memory && !stopping && !compacted && (method==='thread/compacted' ||
               (method==='item/completed' && params.item?.type==='contextCompaction'))) {
             compacted=true
             memory.compacted()
@@ -376,6 +442,7 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
         if (method === 'item/completed' && params.turnId === turnId && params.item?.type === 'agentMessage') {
           if (!confirmed || stopping) return
           const { text, phase } = params.item
+          if (transfer && (text.includes(transfer.ack.id) || text.includes(transfer.ack.digest))) return
           if ((claim && text.includes(claim.confirm.ticket)) || (sentRequest && text.includes(sentRequest)) ||
               ((claim || sentRequest) && /"nextAction"\s*:/.test(text) && /"inFlight"\s*:/.test(text))) {
             if (phase!=='commentary') report=''
@@ -387,6 +454,10 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
           else report = text
         }
         if (method === 'turn/completed' && params.turn?.id === turnId) {
+          const info=params.turn.error?.codexErrorInfo
+          if (params.turn.status==='failed' && (info==='usageLimitExceeded' || (!info && quotaFailure))) {
+            return end(tools.size ? uncertain() : exhausted())
+          }
           if (stopping && ['interrupted','completed'].includes(params.turn.status)) {
             stopped=true
             if (!tools.size) end()
@@ -403,12 +474,13 @@ function runWorker(account,prompt,{cwd,onReady,onMessage,onLimitsChanged,onProfi
     child.once('exit',()=>{
       // On Windows an inherited stdout handle can outlive the server. Only close our
       // read end once the turn, every observed tool and the server have all stopped.
-      if (finished && !failure && !tools.size) child.stdout.destroy()
+      if (finished && (!failure || failure.code==='USAGE_LIMIT') && !tools.size) child.stdout.destroy()
     })
     child.once('close', () => {
       clearTimeout(timer)
       pending?.reject(new Error('介入回执未知'))
       if (!finished || failure) reject(failure ?? (started ? uncertain() : new Error('Codex App Server 未就绪')))
+      else if (stopped && replacing) reject(Object.assign(new Error('原执行已停止，等待接替'),{code:'HANDOFF_STOPPED'}))
       else if (stopped && !memory) reject(new Error('旧轮次已停止，当前授权已失效'))
       else resolve(stopped ? rotate : report.trim())
     })

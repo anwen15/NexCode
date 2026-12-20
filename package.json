@@ -11,6 +11,8 @@
     "build:desktop": "node desktop/build.js",
     "test:desktop": "node desktop/build.js --test",
     "test:memory": "node support/memory-probe.js",
+    "test:development": "node support/memory-probe.js --development",
+    "test:handoff": "node support/memory-probe.js --handoff",
     "test": "node --test"
   }
 }

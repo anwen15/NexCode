@@ -87,7 +87,7 @@ namespace NexCode
                 Window = (Window)XamlReader.Load(stream);
             Window.Width = Math.Min(Window.Width, SystemParameters.WorkArea.Width);
             Window.Height = Math.Min(Window.Height, SystemParameters.WorkArea.Height);
-            Window.Title = "NexCode  ·  " + (live ? "Codex 只读" : "离线演示");
+            Window.Title = "NexCode  ·  " + (live ? "Codex" : "离线演示");
             input = Find<TextBox>("Input");
             accounts = Find<ComboBox>("Accounts");
             thread = Find<StackPanel>("Thread");
@@ -328,13 +328,21 @@ namespace NexCode
                 return;
             }
             if (reply.accepted != null) {
-                if (route == "plan") budgets.Clear();
+                if (route == "plan") {
+                    budgets.Clear();
+                    allowHandoff=false;
+                    handoffPool=null;
+                    development=false;
+                    writeFiles=null;
+                }
                 drafts[ViewKey] = "";
                 input.Clear();
                 return;
             }
             bool enter = state == null || moving || pending;
             bool sent = pending;
+            string steeringKey = Worker!=null && (Worker.messages??new Message[0]).Any(m=>m.delivery=="steering")
+                ? ViewKey : null;
             var previousAccount = Available(accounts.SelectedItem as string);
             state = reply.state;
             if (previousAccount != null) {
@@ -353,10 +361,12 @@ namespace NexCode
                 workerDispatch = Active.tasks.First(t => t.id == workerId).dispatchId;
             } else if (workerId != null && Worker == null) {
                 Save();
-                workerId = workerDispatch = null;
+                var replacement = Active == null ? null : Active.tasks.FirstOrDefault(t=>t.id==workerId && t.handoff!=null);
+                if (replacement!=null) workerDispatch=replacement.dispatchId;
+                else workerId = workerDispatch = null;
                 intervening = false;
                 enter = true;
-                Error("Worker 派发已变化，请重新选择子会话。");
+                Error(replacement!=null ? "执行者已变化。旧派发草稿已保留，确认新目标后再介入。" : "Worker 派发已变化，请重新选择子会话。");
             }
             if (expert) {
                 paneIds.RemoveAll(id => id != null && !Active.tasks.Any(t => t.id == id && !t.coordinator));
@@ -367,7 +377,13 @@ namespace NexCode
             Render(enter);
             if (showAccountsOnStart) { showAccountsOnStart = false; ShowAccounts(true); }
             if (showPlanOnStart) { showPlanOnStart = false; Navigate("plan"); }
-            if (sent && !EmptyExpert) (expert ? paneBodies[ViewKey] : scroll).ScrollToEnd();
+            // A steering receipt and its final acknowledgement can redraw two different
+            // ScrollViewers before WPF applies the first scroll request.
+            if (!EmptyExpert && (sent || (steeringKey==ViewKey && Worker!=null))) {
+                var destination = expert ? paneBodies[ViewKey] : scroll;
+                destination.UpdateLayout();
+                destination.ScrollToEnd();
+            }
         }
 
         void UpdateSend()
@@ -447,6 +463,8 @@ namespace NexCode
                 action = "submit", kind = route == "plan" ? "run" : "chat",
                 dynamic = route == "plan" && autonomous,
                 review = route == "plan" && autonomous && confirmAdditions,
+                development = route=="plan" && autonomous && development ? writeFiles : null,
+                handoff = route=="plan" && autonomous && allowHandoff && (live || !development) ? new {poolVersion=handoffPool} : null,
                 bindings = live && fresh ? bindings : null,
                 id = fresh ? null : route, text = input.Text.Trim(),
                 account = fresh ? (string)accounts.SelectedItem : state.session.account,
@@ -570,6 +588,8 @@ namespace NexCode
         }
 
         bool autonomous, confirmAdditions;
+        bool allowHandoff;
+        string handoffPool;
         Work[] PlanTasks {
             get {
                 if (!autonomous) return state.plan;
@@ -577,7 +597,7 @@ namespace NexCode
                     new Work { id="coord-0", agent="codex", coordinator=true, account=live ? null : "alpha",
                         title="总 Agent", prompt="拆解目标，读取每批报告，决定追加核查或交付。每轮使用同一账号。" },
                     new Work { id="worker-template", agent="codex", account=live ? null : "beta",
-                        title="Worker", prompt="执行各自的只读任务。固定账号依次执行，也可使用项目账号池并行分配。" }
+                        title="Worker", prompt="执行各自的授权任务。固定账号依次执行，也可使用项目账号池并行分配。" }
                 };
             }
         }
@@ -600,8 +620,21 @@ namespace NexCode
             }
         }
 
+        static string HandoffLabel(Work task)
+        {
+            var move=task.handoff;
+            string state=move.state=="confirmed" ? "已接替" : move.state=="restoring" ? "等待认领确认" :
+                move.state=="waiting" ? "等待可用替补" : move.state=="draining" ? "正在停止原执行" :
+                move.state=="cancelled" ? "已取消" : move.state=="uncertain" ? "退出待核对" : "接替未完成";
+            return (move.cause=="proactive" ? "主动交接" : "额度耗尽") + "  ·  " + move.original +
+                (move.successor==null ? "" : " → "+move.successor) + "  ·  " + state;
+        }
+
         static string Status(Work t)
         {
+            if (t.handoff!=null && t.handoff.state=="waiting") return "等待替补";
+            if (t.handoff!=null && t.handoff.state=="restoring") return "认领中";
+            if (t.handoff!=null && t.handoff.state=="draining") return "交接中";
             switch (t.status) {
                 case "pending": return "待派发";
                 case "waiting": return "等待答复";
@@ -793,6 +826,7 @@ namespace NexCode
             string name = WorkerName(task);
             if (!expert) body.Children.Add(Identity(task));
             if (task.context!=null) body.Children.Add(Text(ContextSummary(task.context),13,Muted));
+            if (task.handoff!=null) body.Children.Add(Text(HandoffLabel(task),13,Accent,true));
             if (!expert || task.context != null) body.Children.Add(new Border { Background = Color(Line), Height = 1, Margin = new Thickness(0, 16, 0, 22) });
             bool dispatched = task.dispatchId != null;
             body.Children.Add(Text(dispatched ? "总 Agent   ·   任务派发" : "总 Agent   ·   计划任务", 14, Accent, true));
@@ -918,7 +952,7 @@ namespace NexCode
                 if (!autonomous) planTitle.Children.Add(choosePlan);
                 planTitle.Children.Add(Text(autonomous ? "由总 Agent 拆解目标" : "核对协作计划", 22, Ink, true));
                 thread.Children.Add(planTitle);
-                Paragraph(autonomous ? "最多 3 批、8 个只读任务、4 次规划与验收。额外最多 3 次提问，答疑、交还和继续执行分别消耗额度。问题、进度和报告可能在授权账号间共享。" +
+                Paragraph(autonomous ? "默认只读，最多 3 批、8 个核查任务、4 次规划与验收。额外最多 3 次提问，答疑、交还和继续执行分别消耗额度。问题、进度和报告可能在授权账号间共享。" +
                     (live ? "预算按每次执行单独计算。" : "离线模式使用预设的模拟任务。") :
                     "输入的目标会追加到每项任务。跨账号依赖会把报告交给下游账号。");
                 if (autonomous) {
@@ -926,6 +960,20 @@ namespace NexCode
                         Foreground=Color(Ink), Margin=new Thickness(0,0,0,16), Tag="require-review" };
                     approve.Click+=delegate { confirmAdditions=approve.IsChecked==true; };
                     thread.Children.Add(approve);
+                    if (live && handoffPool!=state.poolVersion) allowHandoff=false;
+                    var fallback=new CheckBox { Content=live ? "允许总 Agent 和 Worker 从当前项目池自动接替" : "演示 Worker 主动交接和总 Agent 额度耗尽接替",
+                        IsEnabled=!live || state.managedAccounts.Any(a=>a.poolWeight>0), IsChecked=allowHandoff,
+                        Foreground=Color(Ink), Margin=new Thickness(0,0,0,6), Tag="auto-handoff" };
+                    fallback.Click+=delegate {
+                        allowHandoff=fallback.IsChecked==true;
+                        handoffPool=allowHandoff ? state.poolVersion : null;
+                    };
+                    thread.Children.Add(fallback);
+                    DevelopmentOptions(thread,approve,fallback);
+                    var note=Text(live ? "每个角色最多接替一次。替补可读取任务、已确认的介入指令、获准报告及共享进度。请为两类角色设置窗口预算，接替会消耗额度。" :
+                        "演示使用模拟账号，不访问真实项目池。",13,Muted);
+                    note.Margin=new Thickness(0,0,0,14);
+                    thread.Children.Add(note);
                 }
                 if (live) {
                     var pool = state.managedAccounts.Where(a=>a.poolWeight>0).Select(a=>a.account).ToArray();
@@ -959,9 +1007,15 @@ namespace NexCode
                     mark.Margin = new Thickness(0, 0, 11, 0);
                     heading.Children.Add(mark);
                     heading.Children.Add(Text("总 Agent", 16, Ink, true));
-                    heading.Children.Add(Text((active.autonomous ? "    自主协作   ·   " : "    多 Agent 协作   ·   ") + (live ? "只读执行" : "模拟报告"), 13, Muted));
+                    heading.Children.Add(Text((active.autonomous ? "    自主协作   ·   " : "    多 Agent 协作   ·   ") + (active.changes!=null ? "隔离开发" : live ? "只读执行" : "模拟报告"), 13, Muted));
                     thread.Children.Add(heading);
                     Progress(active);
+                    foreach (var transfer in active.tasks.Where(t=>t.handoff!=null)) {
+                        var line=Text(Name(transfer)+"    "+HandoffLabel(transfer),13,Accent,true);
+                        line.Margin=new Thickness(0,0,0,8);
+                        thread.Children.Add(line);
+                    }
+                    DrawChanges(active,thread);
                     DrawInbox(active,thread,null);
                     if (active.autonomous) foreach (var step in active.tasks.Where(t=>t.coordinator && t.id!=active.finalId)) {
                         if (step.output != null) {
@@ -1394,6 +1448,8 @@ namespace NexCode
             title.Margin = expert ? new Thickness(8, 0, 0, 0) : new Thickness(0, 4, 0, 0);
             root.Children.Add(title);
             var rootButton = Node(root, coordinator, false, any || (!disconnected && coordinator.state == "running"));
+            var rootMove=Active.tasks.LastOrDefault(t=>t.coordinator && t.handoff!=null);
+            if (rootMove!=null) rootButton.ToolTip=HandoffLabel(rootMove);
             rootButton.Padding = new Thickness(4, 0, 4, 0);
             rootButton.HorizontalAlignment = HorizontalAlignment.Center;
             panel.Children.Add(rootButton);
@@ -1416,6 +1472,7 @@ namespace NexCode
                 context.Height = expert ? 30 : 50;
                 context.Padding = new Thickness(1, 0, 1, 0);
                 context.ToolTip = Name(tasks[i]) + "\n" + ContextSummary(usage);
+                if (tasks[i].handoff!=null) context.ToolTip+="\n"+HandoffLabel(tasks[i]);
                 if (lit[i] && !motionPaused && SystemParameters.ClientAreaAnimation) {
                     var tint = new SolidColorBrush(System.Windows.Media.Color.FromRgb(167, 232, 209));
                     tint.BeginAnimation(Brush.OpacityProperty, Flow(.24, .85, .38, .76, 1.24));
@@ -1430,7 +1487,7 @@ namespace NexCode
                 var button = Node(icon, role, false, lit[i]);
                 button.Padding = new Thickness(0);
                 button.Margin = new Thickness(2, -2, 2, 0);
-                button.ToolTip = Name(tasks[i]);
+                button.ToolTip = Name(tasks[i]) + (tasks[i].handoff==null ? "" : "\n"+HandoffLabel(tasks[i]));
                 worker.Children.Add(button);
                 workerGrid.Children.Add(worker);
             }
@@ -1451,6 +1508,38 @@ namespace NexCode
             panel.Children.Add(body);
         }
 
+        void DependencyGraph(Work[] tasks, Role[] roles, Work task)
+        {
+            var upstream=tasks.Where(t=>task.dependsOn.Contains(t.id)).ToArray();
+            var downstream=tasks.Where(t=>t.dependsOn.Contains(task.id)).ToArray();
+            if (upstream.Length+downstream.Length==0) return;
+            var graph=new StackPanel();
+            graph.Children.Add(Text("任务依赖    ·    "+upstream.Length+" 个输入，"+downstream.Length+" 个下游",13,Muted));
+            Action<Work[]> level=group=>{
+                var nodes=new WrapPanel {HorizontalAlignment=HorizontalAlignment.Center};
+                foreach (var node in group) {
+                    var role=roles.Single(r=>r.taskId==node.id);
+                    var chip=ActionButton(node.id,()=>SelectRole(role),"White",Line);
+                    chip.Tag="dependency-"+node.id;
+                    chip.ToolTip=Name(node)+"  ·  "+Status(node);
+                    chip.Margin=new Thickness(2);
+                    chip.Padding=new Thickness(7,4,7,4);
+                    nodes.Children.Add(chip);
+                }
+                graph.Children.Add(nodes);
+            };
+            if (upstream.Length>0) {
+                level(upstream);
+                graph.Children.Add(Center("↓",14,Accent));
+            }
+            graph.Children.Add(Card(Center(task.id+"   ·   "+Status(task),13,Accent,true),Tint,Line,6,10));
+            if (downstream.Length>0) {
+                graph.Children.Add(Center("↓",14,Accent));
+                level(downstream);
+            }
+            panel.Children.Add(Card(graph,"#F5F8F7",Line,10,16));
+        }
+
         void Details(Work[] tasks, Role[] workers, int selected)
         {
             var chooser = new ComboBox { ItemsSource = tasks.Select(Name).ToList(), SelectedIndex = selected,
@@ -1459,8 +1548,16 @@ namespace NexCode
             panel.Children.Add(chooser);
             var task = tasks[selected];
             var role = workers[selected];
+            DependencyGraph(tasks,workers,task);
+            if (Active.changes!=null) {
+                var item=Active.changes.items.FirstOrDefault(i=>i.task==task.id);
+                if (item!=null) Field("独立工作区",item.repo+"  ·  "+item.file+"  ·  "+ChangeState(item.state)+"\n"+item.path);
+            }
             Field("交付报告", task.output ?? "暂无报告");
             Field("计划账号", task.agent + "  ·  " + task.account + "  ·  " + Status(task));
+            if (task.handoff!=null) Field("执行者接替",HandoffLabel(task)+"\n"+
+                (task.handoff.progressVersion.HasValue ? "共享进度 v"+task.handoff.progressVersion : "依据平台已确认记录恢复")+
+                (task.coordinator ? "  ·  协调权版本 "+task.handoff.epoch : ""));
             if (task.review!=null) Field("复核方式",task.review=="resolve" ? "交叉核对两份报告" : "独立核查，不接收同批报告");
             if (task.estimate!=null) Field("总 Agent 估计（百分点）",Windows(task.estimate));
             if (task.replyTo!=null) DrawInbox(Active,panel,Active.inbox.Single(m=>m.id==task.replyTo).taskId);
@@ -1497,6 +1594,7 @@ namespace NexCode
         {
             switch (reason) {
                 case "execution-ended": return "执行结束";
+                case "handoff-stopped": return "已停止并交出执行权";
                 case "not-started": return "未能启动";
                 case "cancelled-before-start": return "启动前取消";
                 case "operator-confirmed": return "已人工确认停止";

@@ -103,6 +103,7 @@ export function evaluate(db,run,task,a,dispatchId) {
 }
 
 export function choose(db,run,task,{hold=false,schedule}={}) {
+  const move=db.get("SELECT source_scope,source_identity FROM handoffs WHERE run_id=? AND task_id=? AND state='waiting'",run.run_id,task.id)
   const list=members(db,run.project_id).filter(a=>task.grants.includes(a.grant_id))
   const recent=db.all(`SELECT d.identity_hash FROM pool_decisions d JOIN runs r USING(run_id)
     JOIN dispatches s USING(dispatch_id) WHERE r.project_id=? AND s.phase!='deferred'
@@ -114,6 +115,10 @@ export function choose(db,run,task,{hold=false,schedule}={}) {
     details.push(entry)
     const q=snapshotOf(a)
     if (q && schedule) schedule(a,q)
+    if (move && (move.source_scope===q?.scope || move.source_identity===a.identity_hash)) {
+      entry.reason='原身份或共享额度范围，不能接替'
+      continue
+    }
     if (!hold && occupied(db,a.account_key)) { entry.reason='执行位置占用中'; continue }
     const result=evaluate(db,run,task,a)
     if (result.reason) { entry.reason=result.reason;continue }

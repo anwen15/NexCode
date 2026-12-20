@@ -100,7 +100,7 @@ test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文�
   assert.throws(() => steer('迟到'),{rejected:true})
 })
 
-function memoryWorker(t) {
+function memoryWorker(t,handoff) {
   const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
   const packets=[], notes=[], saved=[]
   child.stdin.on('data',data=>packets.push(JSON.parse(data)))
@@ -114,7 +114,7 @@ function memoryWorker(t) {
     compacted(){this.compressed=true},
     missed(){this.failed=true}
   }
-  const done=runCodex({account:'alpha',prompt:'review',dependsOn:[]},{},{cwd:process.cwd(),memory,onMessage:note=>notes.push(note)})
+  const done=runCodex({account:'alpha',prompt:'review',dependsOn:[]},{},{cwd:process.cwd(),memory,handoff,onMessage:note=>notes.push(note)})
   const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
   const notify=(method,params={})=>send({method,params:{threadId:'th',turnId:'t',...params}})
   const tool=(turnId='t',requestId='private-request')=>send({id:90,method:'item/tool/call',params:{
@@ -132,6 +132,39 @@ function memoryWorker(t) {
   const update=()=>notify('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:71000}}})
   return {notify,update,tool,final,send,packets,notes,saved,memory,child,done}
 }
+
+for (const [kind,retry,turn,expected] of [
+  ['usageLimitExceeded',false,'t',true],['usageLimitExceeded',true,'t',false],
+  ['rateLimitExceeded',false,'t',false],['usageLimitExceeded',false,'old',false]
+]) test('6 结构化额度通知 '+kind+' retry='+retry+' turn='+turn,async t=>{
+  const {notify,done}=memoryWorker(t)
+  notify('error',{turnId:turn,willRetry:retry,error:{codexErrorInfo:kind}})
+  notify('turn/completed',{turn:{id:'t',status:'failed'}})
+  await assert.rejects(done,err=>expected ? err.code==='USAGE_LIMIT' : err.code!=='USAGE_LIMIT')
+})
+
+test('6 额度耗尽但工具尚未确认停止，禁止推断可接替',async t=>{
+  const {notify,done}=memoryWorker(t)
+  notify('item/started',{item:{id:'cmd',type:'commandExecution'}})
+  notify('turn/completed',{turn:{id:'t',status:'failed',error:{codexErrorInfo:'usageLimitExceeded'}}})
+  await assert.rejects(done,{code:'EXECUTION_UNCERTAIN'})
+})
+
+test('6 平台被动中断不要求原 Agent 再写快照，等待工具和轮次退出',async t=>{
+  let stop
+  const {notify,send,packets,done}=memoryWorker(t,{listen:fn=>{stop=fn},save:()=>assert.fail('禁止补写')})
+  notify('item/started',{item:{id:'read',type:'commandExecution'}})
+  stop()
+  stop()
+  const interrupts=packets.filter(p=>p.method==='turn/interrupt')
+  assert.equal(interrupts.length,1)
+  send({id:interrupts[0].id,result:{}})
+  notify('turn/completed',{turn:{id:'t',status:'interrupted'}})
+  notify('item/completed',{item:{id:'read',type:'commandExecution'}})
+  await assert.rejects(done,{code:'HANDOFF_STOPPED'})
+  assert.equal(packets.filter(p=>p.method==='turn/start').length,1)
+  assert.equal(packets.filter(p=>p.method==='turn/steer').length,0)
+})
 
 for (const lost of [true,false]) test('4F 中断后等待轮次和工具退出，'+(lost?'丢失回执时不重放':'撤权时拒绝恢复'),async t=>{
   const {notify,update,send,tool,packets,memory,child,done}=memoryWorker(t)

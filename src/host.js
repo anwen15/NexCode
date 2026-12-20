@@ -1,3 +1,4 @@
+import { developmentPlan, openTree, finishTree, reviewInput, changeCommand, repositoryRoot } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { Store } from './store.js'
 import { getAgent, checkCapabilities } from './agents.js'
@@ -6,6 +7,7 @@ import { resolveDemoAgent } from './demo.js'
 import { accountKey, parsePlan } from './workflow.js'
 import { coordinationPlan } from './coordinator.js'
 import { checkWaits } from './inbox.js'
+import { authorizeHandoff, handoffChannel, prepareStandby } from './handoff.js'
 import { memoryChannel } from './mem.js'
 import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
 import { accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts,
@@ -30,6 +32,7 @@ export class RuntimeHost {
     this.demoRuns = new Set()
     this.accountClients = new Map()
     this.refreshes = new Map()
+    this.handoffObservers = new Map()
     this.resets = new Map()
     this.reconcile()
   }
@@ -114,7 +117,7 @@ export class RuntimeHost {
       send = this.workers.get(dispatchId)
       const target = db.get(`SELECT d.agent,d.account,s.generation FROM sessions s JOIN dispatches d USING(dispatch_id,run_id)
         JOIN runs r ON r.run_id=s.run_id AND r.project_id=s.project_id WHERE s.project_id=? AND s.run_id=? AND s.session_id=?
-        AND s.kind='worker' AND d.task_id=? AND d.dispatch_id=? AND d.phase='running'
+        AND s.kind='worker' AND s.state='active' AND d.task_id=? AND d.dispatch_id=? AND d.phase='running'
         AND d.released_at IS NULL AND r.state='running' AND d.owner_id=?`, project,id,sessionId,taskId,dispatchId,instance)
       if (!send || !target || target.generation!==(command.generation??1)) {
         throw new Error('Worker 已结束或派发已变化，未插入消息')
@@ -160,9 +163,17 @@ export class RuntimeHost {
     if (command.bindings) payload.push(command.bindings)
     if (dynamic) payload.push('dynamic')
     if (dynamic && command.review===true) payload.push('review')
+    let changes
+    if (command.development!=null) {
+      if (!dynamic) throw new Error('隔离开发仅在自主协作中开放')
+      payload.push({development:command.development})
+    }
+    if (command.handoff) payload.push(command.handoff)
     const result = db.receipt(project, kind, requestId, payload, (hash, repositories) => {
       if (kind === 'chat') return createTurn(db, project, { id, account, text, expectedEventSequence })
-      return createRun(db, project, tasks, text, requestId, hash, repositories, expectedPolicyVersion, dynamic, command.review===true)
+      if (command.handoff && !dynamic) throw new Error('自动接替只在自主协作中开放')
+      const handoff=command.handoff ? authorizeHandoff(db,project,config,tasks,command.handoff,this.live) : undefined
+      return createRun(db, project, tasks, text, requestId, hash, repositories, expectedPolicyVersion, dynamic, command.review===true,handoff,changes)
     }, () => {
       if (expectedPolicyVersion != null && config.version !== expectedPolicyVersion) throw new Error('STALE_POLICY')
       if (command.bindings) {
@@ -193,7 +204,9 @@ export class RuntimeHost {
         checkEnabled(db,key)
         if (!occupied(db,key)) this.resolve(t.agent).manageAccount('status', t.account)
       }
-      return baselines(db, project)
+      const repos=baselines(db, project)
+      if (command.development!=null) changes=developmentPlan(db,command.development,repos,this.resolve===resolveDemoAgent)
+      return repos
     })
     if (!this.live && tasks && command.demoInteractive && getRun(db,project,result.id).state === 'running') this.demoRuns.add(result.id)
     this.wake()
@@ -208,6 +221,8 @@ export class RuntimeHost {
     }
     policy(db, project, ['policy','state','runs','inspectCluster','inspect','events','receipt','recover','history'].includes(action))
     switch (action) {
+      case 'changes.merge':
+      case 'changes.cleanup': return changeCommand(db,project,message)
       case 'memory.set': return changeRule(db,project,message)
       case 'pool.set': {
         if (!this.live) throw new Error('请在 Codex 模式管理项目账号池')
@@ -225,6 +240,14 @@ export class RuntimeHost {
       case 'history': return this.state(project, null, { tasks:[] }).sessions
       case 'submit': return this.submit(project, message)
       case 'configure': return configure(db, project, message)
+      case 'repository.add': {
+        if (!this.live || message.instance!==db.ownerId || message.projectId!==project) throw new Error('请重新核对项目与仓库')
+        const existing=db.all('SELECT repo_id id,checkout_path path FROM repositories WHERE project_id=?',project)
+        const path=repositoryRoot(message.path)
+        if (existing.some(r=>r.path===path)) throw new Error('此仓库已登记')
+        const repositories=[...existing.filter(r=>r.id!=='main'),{id:message.repo,path}]
+        return configure(db,project,{...message,settings:{repositories}})
+      }
       case 'state': return this.state(project, message.id, { tasks: parsePlan(message.plan) })
       case 'runs': return db.all('SELECT run_id runId,state,goal,control_sequence controlSequence FROM runs WHERE project_id=? ORDER BY rowid DESC', project)
       case 'inspectCluster': return inspectCluster(db, project, runId)
@@ -380,6 +403,10 @@ export class RuntimeHost {
       .catch(()=>null).then(observation=>{
         if (this.closed) return {error:'主机已关闭'}
         const error = this.db.write(()=>updateObservation(this.db,a,observation))
+        if (!error) {
+          const observer=this.handoffObservers.get(key)
+          if (observer) observer()
+        }
         return {error}
       }).finally(()=>{
         this.refreshes.delete(key)
@@ -454,6 +481,8 @@ export class RuntimeHost {
     let deadline=Infinity
     for (const r of runs) {
       const plan=JSON.parse(r.plan_json)
+      try { prepareStandby(db,r,plan) }
+      catch (e) { if (e.code!=='STALE_ACCOUNT' && e.message!=='PROJECT_CHANGED') throw e }
       deadline=Math.min(deadline,checkWaits(db,r,plan,Date.now()))
       r.tasks=plan.tasks
       r.lead=leadTask(r.tasks.filter(t=>!t.replyTo))
@@ -549,7 +578,7 @@ export class RuntimeHost {
 
   async execute(id, runId) {
     const db = this.db
-    let running, account
+    let running, account, handoff, observerKey, workspace
     try {
       const binding = db.get("SELECT agent,account FROM dispatches WHERE dispatch_id=? AND phase='claimed'", id)
       if (!binding) return
@@ -577,9 +606,33 @@ export class RuntimeHost {
       })
       if (!call) return
       const { task, inputs, cwd } = call
+      if (task.writer) workspace=openTree(db,runId,id,task)
+      if (task.candidateReview) {
+        task.prompt+=reviewInput(db,runId,id,task)
+        if (task.prompt.length+JSON.stringify(inputs).length>64000) throw new Error('复核资料超过 64000 字符，请拆分任务')
+      }
       checkCapabilities(task, adapter)
+      const refresh=async()=>{
+        if (!account || this.closed) return false
+        const latest=checkBinding(db,accountKey(binding),{runId})
+        const result=await this.refreshAccount(latest)
+        return !result.error && !this.closed && this.active.has(id)
+      }
+      handoff=handoffChannel(db,id,refresh,()=>this.workers.delete(id),()=>this.closed)
+      if (handoff?.observe && account) {
+        observerKey=account.account_id+':'+account.version
+        this.handoffObservers.set(observerKey,()=>{
+          if (!this.active.has(id) || !db.get("SELECT 1 FROM dispatches WHERE dispatch_id=? AND phase='running' AND released_at IS NULL",id)) return
+          try { handoff.observe() }
+          catch (error) {
+            if (error.code?.startsWith('ERR_SQLITE')) throw error
+            db.write(()=>db.event(runId,'handoff.skipped',{taskId:task.id,reason:error.message},id))
+          }
+        })
+      }
       running = adapter.execute(task, inputs, {
-        cwd, demoInteractive:this.demoRuns.has(runId),
+        handoff,
+        workspace, cwd:workspace?.cwd??cwd, demoInteractive:this.demoRuns.has(runId),
         memory:memoryChannel(db,{dispatchId:id}),
         beforeResume:()=>this.beforeResume(adapter,binding,{runId}),
         onRotating:()=>this.workers.delete(id),
@@ -588,11 +641,12 @@ export class RuntimeHost {
           db.write(()=>matchProfile(db,id,model,effort))
         },
         onLimitsChanged: () => {
-          if (this.active.has(id) && account) this.refreshAfterEvent(account)
+          if (!this.active.has(id) || !account) return
+          this.refreshAfterEvent(account)
         },
         onReady: send => {
           if (this.closed || !this.active.has(id)) return
-          if (task.coordinator) return
+          if (task.coordinator || task.candidateReview || db.get(`SELECT 1 FROM handoffs WHERE source=? OR (target=? AND state!='confirmed')`,id,id)) return
           this.workers.set(id,send)
           db.write(() => db.event(runId,'worker.ready',{ taskId:task.id },id))
         },
@@ -608,6 +662,7 @@ export class RuntimeHost {
         }
       })
     } catch (e) {
+      if (observerKey) this.handoffObservers.delete(observerKey)
       this.workers.delete(id)
       if (!this.closed && e.code!=='EXECUTION_UNCERTAIN' &&
           db.get("SELECT 1 FROM pool_decisions JOIN dispatches USING(dispatch_id) WHERE dispatch_id=? AND phase='claimed'",id) &&
@@ -640,7 +695,16 @@ export class RuntimeHost {
       output = await running
       if (typeof output !== 'string' || !output.trim()) error = '执行器未返回内容'
     } catch (e) {
-      if (e.code==='POOL_REVOKED_BEFORE_TURN' && !this.closed && !hasAccess(db,id)) {
+      if (e.code==='USAGE_LIMIT' && handoff?.terminal && !this.closed) {
+        try {
+          if (!handoff.terminal()) e=new Error('额度已耗尽，缺少可核实的共享进度或独立额度范围，未自动重做')
+        }
+        catch (failure) {
+          if (failure.code?.startsWith('ERR_SQLITE')) throw failure
+          db.write(()=>db.event(runId,'handoff.skipped',{reason:failure.message},id))
+        }
+      }
+      if (!workspace && e.code==='POOL_REVOKED_BEFORE_TURN' && !this.closed && !hasAccess(db,id)) {
         db.write(()=>deferForQuota(db,id,true))
         return
       }
@@ -653,10 +717,12 @@ export class RuntimeHost {
       }
       error = e.message || '执行器调用失败'
     } finally {
+      if (observerKey) this.handoffObservers.delete(observerKey)
       this.workers.delete(id)
     }
     if (this.closed) return
-    settle(db,id,output,error)
+    if (workspace) error=finishTree(db,runId,id,error)
+    settle(db,id,output,error,true)
     if (account) this.refreshAfterEvent(account)
     if (this.demoRuns.has(runId) && db.get("SELECT state FROM runs WHERE run_id=?",runId).state !== 'running') this.demoRuns.delete(runId)
   }
