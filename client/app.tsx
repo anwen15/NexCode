@@ -16,12 +16,16 @@ import {
   MessageSquare,
   Monitor,
   Network,
-  PanelLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelsTopLeft,
   Plus,
   Search,
+  Settings,
   UsersRound,
   X
 } from 'lucide-react'
+import { AppearanceSettings, useAppearance } from './Appearance'
 import { Cluster } from './Cluster'
 import { PlanForm, initialPlan, planBindings } from './Plan'
 import { Accounts, Changes, Dialog, Memory, TaskPanel } from './Panels'
@@ -30,9 +34,10 @@ import { accountKey, name, tone, workersOf, type Command, type Packet, type Stat
 import './paper.css'
 
 type Mode = 'session' | 'chat' | 'plan'
-type Modal = 'accounts' | 'memory' | 'candidate' | 'changes'
+type Modal = 'appearance' | 'accounts' | 'memory' | 'candidate' | 'changes'
 type Panel = 'cluster' | 'tasks' | ''
 function App() {
+  const appearance = useAppearance()
   const [data, update] = useState<State>()
   const [mode, show] = useState<Mode>('session')
   const [nav, setNav] = useState(true)
@@ -77,6 +82,13 @@ function App() {
     if (narrow && side) setPanel('')
     if (expert) setExpertNav(!showNav)
     else setNav(!showNav)
+  }
+  function openSearch() {
+    if (!showNav) toggleNav()
+    fold(false)
+    collapse(false)
+    search(filter ?? '')
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus())
   }
   function showChanges(repo: string) {
     setRepo(repo)
@@ -222,7 +234,7 @@ function App() {
       area.style.height = 'auto'
       area.style.height = area.scrollHeight + 'px'
     }
-  }, [draft, selected, expert])
+  }, [draft, selected, expert, showNav, side, panes.length])
   useEffect(() => {
     if (!data) return
     if (!data.live && !account) pick(data.accounts[0] || '')
@@ -242,21 +254,19 @@ function App() {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (modal) return
-      if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+      if (e.ctrlKey && e.key === ',') {
         e.preventDefault()
-        if (expert) setExpertNav(true)
-        else setNav(true)
-        fold(false)
-        collapse(false)
-        if (narrow && side) setPanel('')
-        search('')
-        requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus())
+        dialog('appearance')
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        openSearch()
       } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
         e.preventDefault()
         begin('chat')
       } else if (e.key === 'Escape') {
-        if (steering) steer('')
-        else if (filter != null) search(null)
+        if (e.target instanceof HTMLInputElement && e.target.matches('.search')) search(null)
+        else if (steering) steer('')
+        else if (filter != null && showNav) search(null)
         else if (reviewId) play([])
         else setPanel('')
       }
@@ -449,128 +459,167 @@ function App() {
           send({ action: data.archived ? 'restore' : 'archive', expectedPolicyVersion: data.policyVersion })
       }
     ],
-    [<Monitor />, openMode, changeMode]
+    [<Monitor />, openMode, changeMode],
+    [<Settings />, '设置', () => dialog('appearance')]
   ]
   return (
     <div className={'app' + (showNav ? '' : ' compact-nav')}>
-      <aside className="navigation">
-        <div className="brand">
-          <Layers3 />
-          <span>NexCode</span>
-          <button className="icon" aria-label="切换会话列表" title="切换会话列表" onClick={toggleNav}>
-            <PanelLeft />
-          </button>
+      <aside className="navigation" aria-label="侧边栏">
+        <div className="activity-rail">
+          <div className="brand" aria-label="NexCode">
+            <Layers3 />
+          </div>
+          <div className="commands" role="group" aria-label="会话操作">
+            <button
+              aria-label="切换会话列表"
+              aria-controls="session-drawer"
+              aria-expanded={showNav}
+              data-hint={showNav ? '收起会话列表' : '展开会话列表'}
+              onClick={toggleNav}
+            >
+              {showNav ? <PanelLeftClose /> : <PanelLeftOpen />}
+            </button>
+            <button
+              className="solid"
+              aria-label="新建对话"
+              data-hint="新建对话 · Ctrl+N"
+              disabled={locked}
+              onClick={() => begin('chat')}
+            >
+              <Plus />
+            </button>
+            <button
+              aria-label="新建协作"
+              aria-pressed={mode === 'plan'}
+              data-hint="新建协作"
+              disabled={locked}
+              onClick={() => begin('plan')}
+            >
+              <UsersRound />
+            </button>
+            <button
+              data-hint="搜索会话 · Ctrl+K"
+              aria-label="搜索会话"
+              aria-expanded={filter != null && showNav}
+              aria-controls="session-drawer"
+              onClick={() => (filter != null && showNav ? search(null) : openSearch())}
+            >
+              <Search />
+            </button>
+          </div>
+          <div className="utilities" role="group" aria-label="项目与设置">
+            {controls.map(([icon, label, action]) => (
+              <button
+                key={label}
+                data-hint={label === '设置' ? '设置 · Ctrl+,' : label}
+                aria-label={label}
+                onClick={action}
+              >
+                {icon}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="commands">
-          <button
-            className="solid"
-            aria-label="新建对话"
-            title="新建对话 · Ctrl N"
-            disabled={pending || data.archived}
-            onClick={() => begin('chat')}
-          >
-            <Plus />
-            <span>新建对话</span>
-          </button>
-          <button
-            className="icon"
-            aria-label="新建协作"
-            title="新建协作"
-            disabled={pending || data.archived}
-            onClick={() => begin('plan')}
-          >
-            <UsersRound />
-          </button>
-          <button
-            className="icon"
-            title="搜索会话 · Ctrl K"
-            aria-label="搜索会话"
-            aria-expanded={filter != null && showNav}
-            onClick={() => {
-              if (!showNav) toggleNav()
-              search(filter == null || !showNav ? '' : null)
-              fold(false)
-              collapse(false)
-            }}
-          >
-            <Search />
-          </button>
+        <div className="session-drawer" id="session-drawer" hidden={!showNav}>
+          <div className="drawer-title">NexCode</div>
           {filter != null && (
-            <input
-              autoFocus
-              className="search"
-              value={filter}
-              onChange={(e) => search(e.target.value)}
-              placeholder="搜索会话或当前 Worker"
-            />
+            <div className="search-box">
+              <Search />
+              <input
+                autoFocus
+                className="search"
+                aria-label="搜索会话或当前 Worker"
+                value={filter}
+                onChange={(e) => search(e.target.value)}
+                placeholder="搜索会话或当前 Worker"
+              />
+              <button className="icon" aria-label="关闭搜索" onClick={() => search(null)}>
+                <X />
+              </button>
+            </div>
           )}
-        </div>
-        <small className="section-label">当前项目</small>
-        <button className="folder" title={data.project} onClick={() => fold(!folded)}>
-          <Folder />
-          <b>{data.project}</b>
-          <ChevronRight className={folded ? '' : 'down'} />
-        </button>
-        <nav>
-          {!folded && (
-            <>
-              {entries.length === 0 && <small>{query ? '没有匹配的会话' : '暂无会话'}</small>}
-              {entries.map((entry, index) => {
-                const current = entry.id === active?.id
-                const go = () => (current ? focus('') : send({ action: 'select', id: entry.id }))
-                return (
-                  <div key={entry.id}>
-                    {index === 1 && currentIndex >= 0 && !query && <small className="section-label">最近会话</small>}
-                    <div className={'session ' + (current && selected === '' ? 'current' : '')}>
-                      {entry.kind === 'run' && (
-                        <button
-                          className="icon"
-                          aria-label="展开或收起子会话"
-                          onClick={() => (current ? collapse(!collapsed) : go())}
-                        >
-                          <ChevronRight className={current && !collapsed ? 'down' : ''} />
-                        </button>
-                      )}
-                      <button title={entry.title} onClick={go}>
-                        {entry.kind === 'chat' && <MessageSquare />}
-                        <span>{entry.title}</span>
-                      </button>
-                    </div>
-                    {current && !!workers.length && !collapsed && (
-                      <div className="tree">
-                        {workers.map(
-                          (t, i) =>
-                            (match(entry.title) || match(name(t))) && (
-                              <button
-                                key={t.id}
-                                className={tone(i) + (selected === t.id ? ' current' : '')}
-                                onClick={() => focus(t.id)}
-                                title={name(t)}
-                              >
-                                <span className="bot">
-                                  <Bot />
-                                </span>
-                                <span className="worker-id">W{i + 1}</span>
-                                <span>{name(t)}</span>
-                                <i className={!paused && t.status === 'running' ? 'live-dot' : 'idle-dot'} />
-                              </button>
-                            )
-                        )}
-                      </div>
+          <small className="section-label">当前项目</small>
+          <button
+            className="folder"
+            title={data.project}
+            aria-expanded={!folded}
+            onClick={() => fold(!folded)}
+          >
+            <Folder />
+            <b>{data.project}</b>
+            <small>{entries.length}</small>
+            <ChevronRight className={folded ? '' : 'down'} />
+          </button>
+          <nav aria-label="项目会话">
+            {!folded && (
+              <>
+                {entries.length === 0 && (
+                  <div className="nav-empty">
+                    <small>{query ? '没有匹配的会话' : '暂无会话'}</small>
+                    {query ? (
+                      <button onClick={() => search(null)}>清除搜索</button>
+                    ) : (
+                      !data.archived && <button disabled={locked} onClick={() => begin('chat')}>开始对话</button>
                     )}
                   </div>
-                )
-              })}
-            </>
-          )}
-        </nav>
-        <div className="utilities">
-          {controls.map(([icon, label, action]) => (
-            <button key={label} title={label} aria-label={label} onClick={action}>
-              {icon}
-              <span>{label}</span>
-            </button>
-          ))}
+                )}
+                {entries.map((entry, index) => {
+                  const current = entry.id === active?.id
+                  const go = () => (current ? focus('') : send({ action: 'select', id: entry.id }))
+                  return (
+                    <div key={entry.id}>
+                      {index === 1 && currentIndex >= 0 && !query && (
+                        <small className="section-label">最近会话</small>
+                      )}
+                      <div className={'session ' + (current && selected === '' ? 'current' : '')}>
+                        {entry.kind === 'run' && (
+                          <button
+                            className="icon"
+                            aria-label="展开或收起子会话"
+                            aria-expanded={current && !collapsed}
+                            onClick={() => (current ? collapse(!collapsed) : go())}
+                          >
+                            <ChevronRight className={current && !collapsed ? 'down' : ''} />
+                          </button>
+                        )}
+                        <button
+                          title={entry.title}
+                          aria-current={current && selected === '' ? 'page' : undefined}
+                          onClick={go}
+                        >
+                          {entry.kind === 'chat' && <MessageSquare />}
+                          <span>{entry.title}</span>
+                        </button>
+                      </div>
+                      {current && !!workers.length && !collapsed && (
+                        <div className="tree">
+                          {workers.map(
+                            (t, i) =>
+                              (match(entry.title) || match(name(t))) && (
+                                <button
+                                  key={t.id}
+                                  className={tone(i) + (selected === t.id ? ' current' : '')}
+                                  onClick={() => focus(t.id)}
+                                  title={name(t)}
+                                  aria-current={selected === t.id ? 'page' : undefined}
+                                >
+                                  <span className="bot">
+                                    <Bot />
+                                  </span>
+                                  <span className="worker-id">W{i + 1}</span>
+                                  <span>{name(t)}</span>
+                                  <i className={!paused && t.status === 'running' ? 'live-dot' : 'idle-dot'} />
+                                </button>
+                              )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </>
+            )}
+          </nav>
         </div>
       </aside>
       <main>
@@ -585,7 +634,7 @@ function App() {
             <b title={active?.title}>{active?.title || (mode === 'plan' ? '新建协作' : '新对话')}</b>
           )}
           {worker && (
-            <span className="crumb">
+            <span className="crumb" title={name(worker)}>
               <ChevronRight />
               {name(worker)}
             </span>
@@ -682,7 +731,11 @@ function App() {
                         <Bot />
                       </span>
                       <h1>从 {data.project} 开始</h1>
-                      <p>选择一个账号开始只读对话，或新建多 Agent 协作。</p>
+                      <p>
+                        {data.live
+                          ? '选择账号开始只读对话，或从左侧新建协作。'
+                          : '当前为离线演示，选择一个问题或直接输入消息。'}
+                      </p>
                       <div className="row wrap suggestions">
                         {['梳理项目结构', '解释核心流程', '查找测试盲区'].map((s) => (
                           <button key={s} onClick={() => suggest(s)}>
@@ -743,9 +796,15 @@ function App() {
               })
             )}
             {expert && !panes.length && (
-              <button className="soft reopen" onClick={() => focus('')}>
-                打开总 Agent 窗口
-              </button>
+              <div className="reopen">
+                <PanelsTopLeft />
+                <h2>所有窗口已关闭</h2>
+                <p>会话和草稿已保留，可从集群或会话列表重新打开。</p>
+                <button className="soft" onClick={() => focus('')}>
+                  <Bot />
+                  打开总 Agent 窗口
+                </button>
+              </div>
             )}
           </div>
           <footer>
@@ -754,7 +813,7 @@ function App() {
                 {paused}
               </div>
             )}
-            {!modal && warning()}
+            {(!modal || modal === 'appearance') && warning()}
             {selected !== null && (
               <>
                 <div className={'composer ' + (writable ? 'writing' : '')}>
@@ -862,11 +921,21 @@ function App() {
       </main>
       {modal && (
         <Dialog
-          title={modal === 'accounts' ? '账号管理' : modal === 'changes' ? '差异与审批' : '项目记忆'}
+          title={
+            modal === 'appearance'
+              ? '设置 · 外观'
+              : modal === 'accounts'
+                ? '账号管理'
+                : modal === 'changes'
+                  ? '差异与审批'
+                  : '项目记忆'
+          }
           close={() => dialog(undefined)}
         >
-          {warning()}
-          {modal === 'accounts' ? (
+          {modal !== 'appearance' && warning()}
+          {modal === 'appearance' ? (
+            <AppearanceSettings {...appearance} />
+          ) : modal === 'accounts' ? (
             <Accounts state={data} busy={auth || !!paused} notice={notice} send={send} />
           ) : modal === 'changes' ? (
             run?.changes && (

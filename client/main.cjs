@@ -1,8 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, session } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, Menu, session, nativeTheme } = require('electron')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { dirname, join, resolve } = require('node:path')
-const { existsSync } = require('node:fs')
+const { existsSync, readFileSync, writeFileSync, renameSync } = require('node:fs')
 const { pathToFileURL } = require('node:url')
 
 const home = dirname(process.execPath)
@@ -29,6 +29,66 @@ function source(event) {
   return clients.get(event.sender)
 }
 
+// Appearance is local to the desktop profile and never goes through the Runtime.
+const backgrounds = {
+  paper: ['#ffffff', '#14201f'],
+  graphite: ['#ffffff', '#181818'],
+  slate: ['#f8faff', '#151c29']
+}
+const appearanceFile = join(app.getPath('userData'), 'appearance.json')
+let appearance = { mode: 'light', palette: 'paper', accent: 'auto' }
+let appearanceError = ''
+
+function validateAppearance(value) {
+  if (
+    !value ||
+    !['light', 'dark', 'system'].includes(value.mode) ||
+    typeof value.palette !== 'string' ||
+    !Object.hasOwn(backgrounds, value.palette) ||
+    !['auto', 'teal', 'blue', 'violet', 'amber', 'rose'].includes(value.accent)
+  ) return null
+  return { mode: value.mode, palette: value.palette, accent: value.accent }
+}
+
+function titleBar() {
+  const dark = nativeTheme.shouldUseDarkColors
+  return {
+    color: backgrounds[appearance.palette][dark ? 1 : 0],
+    symbolColor: dark ? '#d7dddd' : '#48525c',
+    height: 42
+  }
+}
+
+function syncWindows() {
+  const bar = titleBar()
+  for (const { window } of clients.values()) {
+    if (window.isDestroyed()) continue
+    window.setBackgroundColor(bar.color)
+    window.setTitleBarOverlay(bar)
+    window.webContents.send('appearance:changed', appearance, appearanceError)
+  }
+}
+
+ipcMain.on('appearance:ready', (event) => {
+  if (source(event)) event.sender.send('appearance:changed', appearance, appearanceError)
+})
+ipcMain.handle('appearance:set', (event, value) => {
+  const next = validateAppearance(value)
+  if (!source(event) || !next) return '无法应用此配色。'
+  try {
+    const temp = appearanceFile + '.' + process.pid + '.tmp'
+    writeFileSync(temp, JSON.stringify(next))
+    renameSync(temp, appearanceFile)
+  } catch {
+    return '无法保存外观，请检查本机应用数据目录的写入权限。'
+  }
+  appearance = next
+  appearanceError = ''
+  nativeTheme.themeSource = next.mode
+  syncWindows()
+  return ''
+})
+
 function open(project, live, plan, initialView) {
   const window = new BrowserWindow({
     width: 1440,
@@ -36,9 +96,9 @@ function open(project, live, plan, initialView) {
     minWidth: 840,
     minHeight: 600,
     show: false,
-    backgroundColor: '#ffffff',
+    backgroundColor: titleBar().color,
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#ffffff', symbolColor: '#506761', height: 42 },
+    titleBarOverlay: titleBar(),
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
       sandbox: true,
@@ -144,6 +204,17 @@ ipcMain.handle('choose', async (event, kind) => {
 })
 
 app.whenReady().then(() => {
+  try {
+    const saved = validateAppearance(JSON.parse(readFileSync(appearanceFile, 'utf8')))
+    if (!saved) throw new Error('Invalid appearance')
+    appearance = saved
+  } catch (error) {
+    if (error.code !== 'ENOENT') appearanceError = '无法读取已保存的外观，已使用纸白。请选择配色重新保存。'
+  }
+  nativeTheme.themeSource = appearance.mode
+  nativeTheme.on('updated', () => {
+    if (appearance.mode === 'system') syncWindows()
+  })
   Menu.setApplicationMenu(null)
   session.defaultSession.setPermissionRequestHandler((_web, _permission, reply) => reply(false))
   session.defaultSession.setPermissionCheckHandler(() => false)

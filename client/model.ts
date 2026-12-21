@@ -1,9 +1,16 @@
 import type { Account, Command, DesktopCommand, Packet, PlanTask, Session, Task, Usage } from '../shared/contracts'
 export type * from '../shared/contracts'
 export type Send = (msg: Command) => void
+export type Appearance = {
+  mode: 'light' | 'dark' | 'system'
+  palette: 'paper' | 'graphite' | 'slate'
+  accent: 'auto' | 'teal' | 'blue' | 'violet' | 'amber' | 'rose'
+}
 declare global {
   interface Window {
     nex: {
+      onAppearance: (handle: (value: Appearance, error: string) => void) => () => void
+      setAppearance: (value: Appearance) => Promise<string>
       command: (msg: DesktopCommand) => void
       subscribe: (handle: (packet: Packet) => void) => () => void
       choose: (kind: 'project' | 'mode' | 'accounts' | 'plan' | 'repository') => Promise<string | undefined>

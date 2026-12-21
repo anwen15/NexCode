@@ -3,6 +3,7 @@ import {
   Check,
   ChevronRight,
   CircleDashed,
+  CircleStop,
   GitPullRequest,
   MessagesSquare,
   Play,
@@ -317,13 +318,16 @@ function MainThread(p: Props) {
                     className={
                       'task ' +
                       (p.chosen === t.id || p.review === t.id ? 'current ' : '') +
-                      tone(Math.max(n, 0))
+                      (n < 0 ? 'coordinator' : tone(n))
                     }
                     key={t.id}
                     onClick={() => p.openTask(t)}
                     title={name(t) + ' · ' + t.account}
                   >
-                    <span className="badge">{n < 0 ? '总' : 'W' + (n + 1)}</span>
+                    <span className="bot">
+                      <Bot />
+                    </span>
+                    {n >= 0 && <span className="worker-id">W{n + 1}</span>}
                     <b>{name(t)}</b>
                     <small>{t.account}</small>
                     <span className={'state ' + t.status}>
@@ -403,7 +407,8 @@ function MainThread(p: Props) {
             </button>
           )}
           {['running', 'paused'].includes(r.status) && (
-            <button disabled={p.locked} onClick={() => control('cancel')}>
+            <button className="cancel-run" disabled={p.locked} onClick={() => control('cancel')}>
+              <CircleStop />
               取消协作
             </button>
           )}
