@@ -36,6 +36,7 @@ function App() {
   const [data, update] = useState<State>()
   const [mode, show] = useState<Mode>('session')
   const [nav, setNav] = useState(true)
+  const [expertNav, setExpertNav] = useState(false)
   const [panel, setPanel] = useState<Panel>('cluster')
   const [expert, setExpert] = useState(false)
   const [panes, setPanes] = useState<string[]>([''])
@@ -58,7 +59,7 @@ function App() {
   const [notice, notify] = useState('')
   const [auth, authorize] = useState(false)
   const [jump, setJump] = useState(0)
-  const [narrow, resize] = useState(window.innerWidth < 1120)
+  const [narrow, resize] = useState(window.innerWidth < 1000)
   const input = useRef<HTMLTextAreaElement>(null)
   const strip = useRef<HTMLDivElement>(null)
   const offsets = useRef(new Map<string, number>())
@@ -71,7 +72,16 @@ function App() {
   const worker = workers.find((t) => t.id === selected)
   const visiblePanel = run ? panel : ''
   const side = visiblePanel === 'tasks' || (visiblePanel === 'cluster' && !expert)
-  const showNav = nav && !(narrow && side)
+  const showNav = (expert ? expertNav : nav) && !(narrow && side)
+  function toggleNav() {
+    if (narrow && side) setPanel('')
+    if (expert) setExpertNav(!showNav)
+    else setNav(!showNav)
+  }
+  function showChanges(repo: string) {
+    setRepo(repo)
+    dialog('changes')
+  }
   const viewKey = (id: string | null) => {
     const task = workers.find((t) => t.id === id)
     return JSON.stringify([
@@ -180,7 +190,7 @@ function App() {
   }
   useEffect(() => window.nex.subscribe(receive), [])
   useEffect(() => {
-    const listener = () => resize(window.innerWidth < 1120)
+    const listener = () => resize(window.innerWidth < 1000)
     window.addEventListener('resize', listener)
     return () => window.removeEventListener('resize', listener)
   }, [])
@@ -234,7 +244,8 @@ function App() {
       if (modal) return
       if (e.ctrlKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        setNav(true)
+        if (expert) setExpertNav(true)
+        else setNav(true)
         fold(false)
         collapse(false)
         if (narrow && side) setPanel('')
@@ -280,7 +291,6 @@ function App() {
     play([])
     collapse(false)
     if (expert) setPanes((p) => (p.includes(id) ? p : [...p, id]))
-    else if (narrow && id) setPanel('')
   }
   function close(id: string) {
     if (pending) return
@@ -421,6 +431,8 @@ function App() {
   const entries = data.sessions.filter(
     (s) => match(s.title) || (s.id === active?.id && workers.some((t) => match(name(t))))
   )
+  const currentIndex = entries.findIndex((entry) => entry.id === active?.id)
+  if (currentIndex > 0) entries.unshift(...entries.splice(currentIndex, 1))
   const controls: [ReactNode, string, () => void][] = [
     [<FolderOpen />, '打开其他项目', () => window.nex.choose('project')],
     [<BookOpen />, '项目记忆', () => dialog('memory')],
@@ -440,30 +452,48 @@ function App() {
     [<Monitor />, openMode, changeMode]
   ]
   return (
-    <div className={'app ' + (showNav ? '' : 'hidden-nav ')}>
+    <div className={'app' + (showNav ? '' : ' compact-nav')}>
       <aside className="navigation">
         <div className="brand">
           <Layers3 />
-          NexCode
+          <span>NexCode</span>
+          <button className="icon" aria-label="切换会话列表" title="切换会话列表" onClick={toggleNav}>
+            <PanelLeft />
+          </button>
         </div>
         <div className="commands">
-          <button className="solid" disabled={pending || data.archived} onClick={() => begin('chat')}>
+          <button
+            className="solid"
+            aria-label="新建对话"
+            title="新建对话 · Ctrl N"
+            disabled={pending || data.archived}
+            onClick={() => begin('chat')}
+          >
             <Plus />
-            新建对话<kbd>Ctrl N</kbd>
-          </button>
-          <button disabled={pending || data.archived} onClick={() => begin('plan')}>
-            <UsersRound />
-            新建协作
+            <span>新建对话</span>
           </button>
           <button
+            className="icon"
+            aria-label="新建协作"
+            title="新建协作"
+            disabled={pending || data.archived}
+            onClick={() => begin('plan')}
+          >
+            <UsersRound />
+          </button>
+          <button
+            className="icon"
+            title="搜索会话 · Ctrl K"
+            aria-label="搜索会话"
+            aria-expanded={filter != null && showNav}
             onClick={() => {
-              search(filter == null ? '' : null)
+              if (!showNav) toggleNav()
+              search(filter == null || !showNav ? '' : null)
               fold(false)
               collapse(false)
             }}
           >
             <Search />
-            搜索会话<kbd>Ctrl K</kbd>
           </button>
           {filter != null && (
             <input
@@ -476,7 +506,7 @@ function App() {
           )}
         </div>
         <small className="section-label">当前项目</small>
-        <button className="folder" onClick={() => fold(!folded)}>
+        <button className="folder" title={data.project} onClick={() => fold(!folded)}>
           <Folder />
           <b>{data.project}</b>
           <ChevronRight className={folded ? '' : 'down'} />
@@ -485,11 +515,12 @@ function App() {
           {!folded && (
             <>
               {entries.length === 0 && <small>{query ? '没有匹配的会话' : '暂无会话'}</small>}
-              {entries.map((entry) => {
+              {entries.map((entry, index) => {
                 const current = entry.id === active?.id
                 const go = () => (current ? focus('') : send({ action: 'select', id: entry.id }))
                 return (
                   <div key={entry.id}>
+                    {index === 1 && currentIndex >= 0 && !query && <small className="section-label">最近会话</small>}
                     <div className={'session ' + (current && selected === '' ? 'current' : '')}>
                       {entry.kind === 'run' && (
                         <button
@@ -501,7 +532,7 @@ function App() {
                         </button>
                       )}
                       <button title={entry.title} onClick={go}>
-                        {entry.kind === 'run' ? <UsersRound /> : <MessageSquare />}
+                        {entry.kind === 'chat' && <MessageSquare />}
                         <span>{entry.title}</span>
                       </button>
                     </div>
@@ -516,9 +547,12 @@ function App() {
                                 onClick={() => focus(t.id)}
                                 title={name(t)}
                               >
-                                <span className="badge">W{i + 1}</span>
+                                <span className="bot">
+                                  <Bot />
+                                </span>
+                                <span className="worker-id">W{i + 1}</span>
                                 <span>{name(t)}</span>
-                                {!paused && t.status === 'running' && <i className="live-dot" />}
+                                <i className={!paused && t.status === 'running' ? 'live-dot' : 'idle-dot'} />
                               </button>
                             )
                         )}
@@ -538,25 +572,11 @@ function App() {
             </button>
           ))}
         </div>
-        <small className="service">
-          <i className={paused ? 'offline' : ''} />
-          {paused ? 'Runtime 已断开' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
-        </small>
       </aside>
       <main>
         <header className="toolbar">
-          <button
-            className="icon"
-            title="切换会话列表"
-            onClick={() => {
-              if (narrow && side) {
-                setPanel('')
-                setNav(true)
-              } else setNav(!nav)
-            }}
-          >
-            <PanelLeft />
-          </button>
+          <span className="project-name" title={data.project}>{data.project}</span>
+          <ChevronRight />
           {worker ? (
             <button className="back-main" title="返回主会话" onClick={() => focus('')}>
               {active?.title}
@@ -585,18 +605,30 @@ function App() {
           )}
           {run && (
             <>
-              <button className={visiblePanel === 'cluster' ? 'soft' : ''} onClick={() => toggle('cluster')}>
+              <button
+                aria-label="agent集群"
+                aria-pressed={visiblePanel === 'cluster'}
+                className={visiblePanel === 'cluster' ? 'soft' : ''}
+                onClick={() => toggle('cluster')}
+              >
                 <Network />
-                agent集群
+                集群
               </button>
-              <button className={visiblePanel === 'tasks' ? 'soft' : ''} onClick={() => toggle('tasks')}>
+              <button
+                aria-label="查看任务"
+                aria-pressed={visiblePanel === 'tasks'}
+                className={visiblePanel === 'tasks' ? 'soft' : ''}
+                onClick={() => toggle('tasks')}
+              >
                 <ListChecks />
-                查看任务
+                任务
               </button>
             </>
           )}
         </header>
-        <div className={'desk ' + (expert ? 'expert ' : '') + (side ? 'side' : '')}>
+        <div
+          className={'desk ' + (expert ? 'expert ' : '') + (side ? 'side ' : '') + (visiblePanel === 'tasks' ? 'with-tasks' : '')}
+        >
           {run && visiblePanel === 'cluster' && (
             <Cluster
               key={run.id}
@@ -605,21 +637,13 @@ function App() {
               chosen={chosen}
               review={reviewId}
               disconnected={!!paused}
-              select={(id) => {
-                play([])
-                if (expert) focus(id)
-                else if (!id && run.autonomous) {
-                  const latest = run.tasks?.findLast((t) => t.coordinator && t.status !== 'pending')
-                  if (latest) {
-                    choose(latest.id)
-                    setPanel('tasks')
-                  }
-                } else choose(id)
-              }}
+              select={focus}
+              changes={showChanges}
               close={() => toggle('cluster')}
               toggle={() => {
                 if (pending) return
                 setExpert(!expert)
+                setExpertNav(false)
                 steer('')
                 play([])
                 if (!expert || selected === null) {
@@ -695,10 +719,7 @@ function App() {
                     drag={drag}
                     send={send}
                     suggest={suggest}
-                    changes={(r) => {
-                      setRepo(r)
-                      dialog('changes')
-                    }}
+                    changes={showChanges}
                     candidate={() => dialog('candidate')}
                     offsets={offsets.current}
                     scrollKey={viewKey(id)}
@@ -740,7 +761,7 @@ function App() {
                   <textarea
                     ref={input}
                     aria-label="消息"
-                    rows={2}
+                    rows={1}
                     placeholder={hint}
                     readOnly={!enabled}
                     value={draft}
@@ -801,9 +822,9 @@ function App() {
                       </span>
                     )}
                     <div className="spacer" />
-                    <small className={data.live ? 'warn' : ''}>
-                      {data.archived ? '已归档' : data.live ? '将消耗额度' : '离线演示'}
-                    </small>
+                    {(data.archived || data.live) && (
+                      <small className="warn">{data.archived ? '已归档' : '将消耗额度'}</small>
+                    )}
                     <button
                       className="solid send"
                       aria-label="发送"
@@ -815,16 +836,28 @@ function App() {
                     </button>
                   </div>
                 </div>
-                <small>
-                  {worker
-                    ? '仅发送给当前 Worker · 报告可能交给下游账号 · Esc 退出介入'
-                    : !valid
-                      ? '请核对账号、授权和预算后发送'
-                      : '本机保存 · 关闭窗口后任务继续运行'}
-                </small>
               </>
             )}
           </footer>
+        </div>
+        <div className="service">
+          <Folder />
+          <span className="project-name">{data.project}</span>
+          {selected !== null && (
+            <span className="footnote">
+              {writable
+                ? '仅发送给当前 Worker · 报告可能交给下游账号 · Esc 退出介入'
+                : !valid
+                  ? '请核对账号、授权和预算后发送'
+                  : worker
+                    ? 'W' + (workers.indexOf(worker) + 1) + ' · ' + name(worker)
+                    : '本机保存 · 关闭窗口后任务继续运行'}
+            </span>
+          )}
+          <div className="spacer" />
+          <i className={paused ? 'offline' : ''} />
+          {paused ? 'Runtime 已断开' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
+          <span>{data.live ? 'Codex' : '离线演示'}</span>
         </div>
       </main>
       {modal && (

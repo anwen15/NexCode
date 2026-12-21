@@ -10,6 +10,7 @@ import {
   X,
   GripVertical
 } from 'lucide-react'
+import { PatchCount, PatchPreview } from './Patch'
 import { useLayoutEffect, useRef, useState, type DragEvent } from 'react'
 import {
   context,
@@ -190,7 +191,9 @@ function Messages({
     ) : (
       <section key={i}>
         <b className="author">
-          <Bot />
+          <span className="bot">
+            <Bot />
+          </span>
           {author}
         </b>
         <p>{m.text}</p>
@@ -205,12 +208,6 @@ function WorkerThread(p: Props) {
     author = 'Worker ' + (workersOf(run).indexOf(t) + 1)
   return (
     <>
-      {!p.expert && (
-        <h2>
-          <Bot />
-          {author} · {name(t)}
-        </h2>
-      )}
       {t.context && <small>{context(t.context)}</small>}
       {t.handoff && <p>{handoffLabel(t.handoff)}</p>}
       <div className="bubble">
@@ -230,10 +227,23 @@ function WorkerThread(p: Props) {
         </p>
       )}
       <Messages messages={t.messages} author={author} worker />
+      {run.changes?.items
+        .filter((item) => item.task === t.id && item.patch)
+        .map((item) => (
+          <details className="inline-patch" key={item.file} open={!p.expert}>
+            <summary>
+              {item.file} <PatchCount text={item.patch!} />
+            </summary>
+            <PatchPreview text={item.patch!} />
+            <button onClick={() => p.changes(item.repo)}>查看仓库差异与审批</button>
+          </details>
+        ))}
       {t.output ? (
         <>
           <b className="author">
-            <Bot />
+            <span className="bot">
+              <Bot />
+            </span>
             {author} → 总 Agent
           </b>
           <p>{t.output}</p>
@@ -241,7 +251,7 @@ function WorkerThread(p: Props) {
       ) : (
         <p className={t.error ? 'error' : 'muted'}>
           {t.status === 'running' && <i className="live-dot" />}
-          {t.error || author + ' · ' + taskStatus(t)}
+          {t.error || author + ' · ' + name(t) + ' · ' + taskStatus(t)}
         </p>
       )}
     </>
@@ -299,7 +309,6 @@ function MainThread(p: Props) {
                   </button>
                 )}
             </div>
-            <progress value={done} max={tasks.length || 1} />
             {!collapsed &&
               tasks.map((t) => {
                 const n = workers.indexOf(t)
@@ -494,7 +503,7 @@ export function Thread(p: Props) {
             <span className="bot">
               <Bot />
             </span>
-            <b>{title}</b>
+            <b>{t ? 'W' + (index + 1) + ' · ' + name(t) : title}</b>
             {t?.status === 'running' && <i className="live-dot" />}
             <GripVertical />
           </button>
