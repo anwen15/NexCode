@@ -47,6 +47,58 @@ async function until(check) {
   assert.fail('等待状态超时')
 }
 
+for (const kind of ['turn','dispatch','followup']) test('桌面核对原执行，重启、旧窗口与重复确认 '+kind,async t=>{
+  const h=setup(t)
+  await h.manage('alpha','login')
+  let entryId
+  if (kind==='followup') {
+    entryId=h.run('first','alpha')
+    await until(()=>h.inspect(entryId).state==='completed')
+  }
+  let calls=0
+  h.adapter.execute=()=>{
+    calls++
+    throw Object.assign(new Error('unknown'),{code:'EXECUTION_UNCERTAIN'})
+  }
+  entryId=kind==='dispatch'?h.run('unknown','alpha'):h.chat('alpha','unknown',entryId).id
+  const state=()=>h.send({action:'state',plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]},id:entryId})
+  await until(()=>h.accounts()[0].occupancy==='uncertain')
+  const command=()=>{
+    const {instance,session}=state()
+    const [target]=session.recovery
+    assert.equal(target.kind,kind==='dispatch'?'dispatch':'turn')
+    assert.equal(target.account,'alpha')
+    assert.ok(target.unresolved.includes('start'))
+    return {action:'execution.resolve',entryId,instance,holder:target.holder,version:target.version,
+      requestId:'confirm',evidence:'已核实原进程和工具均已退出'}
+  }
+  const before=command()
+  h.restart()
+  assert.throws(()=>h.send(before),/重新选择/)
+  const original=command()
+  for (const change of [{version:'old'},{entryId:'other'},{holder:'other'},{evidence:'  '},{evidence:'x'.repeat(501)}])
+    assert.throws(()=>h.send({...original,...change}))
+  h.db.write(()=>h.db.run('UPDATE managed_accounts SET version=version+1'))
+  assert.throws(()=>h.send(original),/已变化/)
+  assert.equal(h.accounts()[0].occupancy,'uncertain')
+  const cmd=command()
+  const receipt=h.send(cmd)
+  assert.ok(receipt.operator && receipt.at && receipt.released)
+  assert.equal(receipt.evidence,cmd.evidence)
+  assert.deepEqual(h.send(cmd),receipt)
+  assert.throws(()=>h.send({...cmd,requestId:'second-window'}),/已变化/)
+  assert.throws(()=>h.send({...cmd,evidence:'不同证据'}),/REQUEST_CONFLICT/)
+  assert.equal(h.accounts()[0].occupancy,'idle')
+  assert.equal(state().session.recovery,undefined)
+  if (kind==='dispatch') assert.equal(h.inspect(entryId).tasks[0].status,'failed')
+  else assert.equal(state().session.turnStatus,'failed')
+  assert.equal(h.db.get("SELECT count(*) n FROM receipts WHERE scope='execution.resolve'").n,1)
+  assert.equal(h.db.get("SELECT count(*) n FROM claims").n,0)
+  h.restart()
+  assert.equal(state().session.recovery,undefined)
+  assert.equal(calls,1)
+})
+
 test('已核实的重复身份共享执行占用，其他身份可并行，列表不暴露服务标识',async t=>{
   const h=setup(t)
   h.users.set('copy',h.users.get('alpha'))
@@ -385,7 +437,7 @@ test('v6 升级只新增观测字段，保留账号 ID、绑定版本与历史�
   toV14(h.db.db)
   h.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
   h.restart()
-  assert.equal(h.db.get('PRAGMA user_version').user_version,16)
+  assert.equal(h.db.get('PRAGMA user_version').user_version,17)
   assert.deepEqual(h.accounts(),[before])
   const chat=h.chat('alpha','after-v7',run)
   await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')

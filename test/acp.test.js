@@ -29,7 +29,7 @@ function setup(t,mode='normal') {
   const bindings=['alpha','beta'].map(account=>{
     const home=join(dir,account)
     mkdirSync(home)
-    return {account,revision:7,subject:'private-identity-'+account,home}
+    return {account,revision:7,subject:'private-identity-'+(mode==='aliases'?'alpha':account),home}
   })
   const launches=[],packets=[],children=[]
   let valid=true
@@ -243,6 +243,31 @@ test('ACP 失联后停用试点并重启，旧请求只返回原回执，原账�
     assert.equal(x.count('session/prompt'),1)
     assert.equal(host.db.get('SELECT count(*) n FROM reports').n,0)
   } finally {host.close()}
+})
+
+test('ACP 同身份别名共享待核对占用，释放后立即可选，Codex 同名账号独立',async t=>{
+  const x=setup(t,'aliases')
+  const {releaseAccount}=await import('../dist/backend/src/accounts.js')
+  const lease=x.host.command(x.project,{action:'account.acquire',account:'alpha',operation:'login'})
+  x.db.write(()=>releaseAccount(x.db,lease.holder,{loggedIn:true,userId:'private-identity-alpha'}))
+  const names=()=>x.state().acp.bindings.map(b=>b.account)
+  const key=ACP_AGENT+':beta'
+  x.db.write(()=>x.db.run("INSERT INTO claims VALUES(?,?,'dispatch',?,0)",key,'active',Date.now()))
+  assert.deepEqual(names(),['alpha','beta'])
+  x.db.write(()=>x.db.run("UPDATE claims SET uncertain=1 WHERE holder='active'"))
+  assert.deepEqual(names(),[])
+  assert.deepEqual(x.state().accounts,['alpha'])
+  // The unresolved claim still covers the identity when its originating alias is disabled.
+  x.db.write(()=>x.db.run("UPDATE managed_accounts SET state='disabled' WHERE account_key=?",key))
+  assert.deepEqual(names(),[])
+  x.db.write(()=>x.db.run("DELETE FROM claims WHERE holder='active'"))
+  assert.deepEqual(names(),['alpha'])
+  x.db.write(()=>x.db.run("UPDATE managed_accounts SET state='enabled' WHERE account_key=?",key))
+  assert.deepEqual(names(),['alpha','beta'])
+  x.db.write(()=>x.db.run("INSERT INTO claims VALUES('codex:alpha','native','turn',?,1)",Date.now()))
+  assert.deepEqual(x.state().accounts,[])
+  assert.deepEqual(names(),['alpha','beta'])
+  assert.equal(x.launches.length,0)
 })
 
 test('Codex 与 ACP 同名账号拥有不同绑定，不能混用选择凭据',async t=>{

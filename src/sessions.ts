@@ -1,6 +1,6 @@
 import { corrections, roleOf } from './authority.js'
 import type { SubmitRequest, Plan, RunPlan, RunRow, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
-import type { Task, Session, Entry, State } from '../shared/contracts.js'
+import type { Task, Session, Entry, State, RecoveryTarget } from '../shared/contracts.js'
 import type { Store } from './store.js'
 import { failure } from './domain.js'
 import { changesView } from './worktrees.js'
@@ -52,6 +52,55 @@ export function createTurn(db: Store, project: string, { id, account, text, expe
 
 function eventSequence(db: Store, sessionId: string) {
   return db.get<{n:number}>('SELECT coalesce(max(sequence),0) n FROM session_events WHERE session_id=?', sessionId)!.n
+}
+
+// One query for the selected entry, including a direct follow-up attached to a run.
+// Fingerprint only this claim and its authority, so another project's progress cannot invalidate a review.
+export function recoveryTargets(db:Store,project:string,entry:string):RecoveryTarget[] {
+  type Row=Omit<RecoveryTarget,'version'|'unresolved'> & {effects:string|null;openTool:number;background:string|null}
+  const rows=db.all<Row>(`SELECT c.holder,c.kind,c.acquired_at,c.account_key,d.task_id taskId,
+    coalesce(d.agent,s.agent) agent,coalesce(d.account,s.account) account,coalesce(d.started_at,t.started_at) startedAt,
+    s.session_id,s.generation,k.version taskVersion,r.plan_version,r.control_sequence,r.state runState,
+    a.account_id,a.version bindingVersion,a.state bindingState,p.policy_version,
+    (SELECT max(observed_at) FROM execution_events WHERE target_id=c.holder AND kind IN
+      ('ready','progress','tool-start','tool-end','background','foreground-ended')) lastEventAt,
+    (SELECT group_concat(DISTINCT kind ORDER BY kind) FROM effects WHERE target_id=c.holder AND state IN ('pending','uncertain')) effects,
+    EXISTS(SELECT 1 FROM execution_events e WHERE e.target_id=c.holder AND e.kind='tool-start'
+      AND NOT EXISTS(SELECT 1 FROM execution_events f WHERE f.target_id=e.target_id AND f.generation=e.generation
+        AND f.kind='tool-end' AND f.source_id=e.source_id)) openTool,
+    (SELECT detail FROM execution_events WHERE target_id=c.holder AND kind='background' ORDER BY sequence DESC LIMIT 1) background
+    FROM claims c
+    LEFT JOIN dispatches d ON c.kind='dispatch' AND d.dispatch_id=c.holder
+    LEFT JOIN tasks k ON k.run_id=d.run_id AND k.task_id=d.task_id
+    LEFT JOIN runs r ON r.run_id=d.run_id
+    LEFT JOIN turns t ON c.kind='turn' AND t.turn_id=c.holder
+    LEFT JOIN sessions s ON s.session_id=t.session_id OR s.dispatch_id=d.dispatch_id
+    LEFT JOIN managed_accounts a ON a.account_key=c.account_key AND a.state!='removed'
+    JOIN projects p ON p.project_id=coalesce(r.project_id,s.project_id)
+    WHERE c.uncertain=1 AND p.project_id=? AND coalesce(r.run_id,s.source_run_id,s.session_id)=?
+      AND c.account_key=coalesce(d.agent,s.agent)||':'||coalesce(d.account,s.account)
+      AND ((d.phase='uncertain' AND d.released_at IS NULL AND k.status='uncertain')
+        OR (s.kind='direct' AND s.state='uncertain' AND t.state='uncertain'))
+    ORDER BY c.acquired_at,c.holder`,project,entry)
+  return rows.map(row=>({
+    holder:row.holder,kind:row.kind,taskId:row.taskId,agent:row.agent,account:row.account,
+    startedAt:row.startedAt,lastEventAt:row.lastEventAt,
+    unresolved:[...(row.effects?.split(',')??[]),...(row.openTool?['tool']:[]),
+      ...(row.background!==null && row.background!=='0'?['background']:[])],
+    version:digest(JSON.stringify([db.ownerId,project,entry,row]))
+  }))
+}
+
+export function resolveTurn(db:Store,project:string,holder:string) {
+  const t = db.get<TurnRow>(`SELECT t.* FROM turns t JOIN sessions s USING(session_id)
+    WHERE s.project_id=? AND t.turn_id=? AND t.state='uncertain' AND s.kind='direct' AND s.state='uncertain'`, project, holder)
+  if (!t) throw new Error('无效的会话目标')
+  db.run("UPDATE turns SET state='failed',error='已确认停止，未自动重投' WHERE turn_id=?", holder)
+  db.run("UPDATE sessions SET state='idle' WHERE session_id=?", t.session_id)
+  turnEvent(db,t.session_id,holder,'turn.resolved')
+  if (!db.run("DELETE FROM claims WHERE kind='turn' AND holder=? AND uncertain=1",holder).changes)
+    throw new Error('会话占用已变化')
+  finishEffects(db,holder,'operator-confirmed')
 }
 
 export function prepareTurn(db: Store, turn: ChatTurn) {
@@ -270,6 +319,8 @@ export function snapshot(db: Store, project: string, id: string | null | undefin
       }
       if (direct.state !== 'idle') busy = id
     }
+    if (session.turnStatus==='uncertain' || session.tasks?.some(t=>t.phase==='uncertain'))
+      session.recovery=recoveryTargets(db,project,id)
   }
   const templates = plan.tasks.map(task=>({...task,account:task.account??"自动分配"}))
   return { instance: db.ownerId, revision: db.revision, project: config.name, projectId: project, archived:config.state === 'archived',

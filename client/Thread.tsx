@@ -259,6 +259,91 @@ function WorkerThread(p: Props) {
   )
 }
 
+const reviewStatus: Record<string, string> = {
+  sending: '正在提交', submitted: '已接单', working: '复核中', checking: '正在核对',
+  'input-required': '等待确认', 'auth-required': '需要认证', unauthorized: '授权已失效',
+  'cancel-pending': '取消待核实', canceled: '已取消', failed: '复核失败', rejected: '已拒绝',
+  incomplete: '成果不完整', candidate: '等待本地验收', accepted: '已验收', late: '迟到结果，仅留证',
+  evidence: '仅保留证据', reconciled: '已核销', discarded: '已弃用', reconcile: '待核对'
+}
+
+function ExternalReview({ item, run, send, locked }: Pick<Props, 'run' | 'send' | 'locked'> & {
+  item: NonNullable<Session['delegations']>[number]
+}) {
+  const d = item
+  const act = (operation: 'query' | 'cancel' | 'input' | 'accept' | 'review' | 'discard' | 'rebind' | 'reconcile') =>
+    send({ action: 'delegation.control', runId: run.id, id: d.id, revision: d.revision, epoch: d.epoch, operation })
+  return (
+    <section className={'card inbox' + (d.pending ? ' waiting' : '')}>
+      <div className="row between">
+        <b>外部复核 · {d.service}</b>
+        <small>{d.authorizationRequired ? '需重新授权' : reviewStatus[d.state] ?? '待核对'}</small>
+      </div>
+      <p>{d.taskId} · {d.charged == null ? '预留 ' + d.reserved : '已核销 ' + d.charged} 费用单位</p>
+      {d.canQuery && <small>自动核对至 {new Date(d.deadline).toLocaleString()} · 任务保留至 {new Date(d.expiresAt).toLocaleString()}</small>}
+      {d.state === 'reconcile' && Date.now() >= d.expiresAt && <p>远端任务已过保留期，请通过受信服务核对最终费用。</p>}
+      {d.canRebind ? <p>已发现同一服务的新授权。重新绑定只更新授权，不会重发任务。</p> :
+        (d.pending === 'auth' || d.authorizationRequired) && <p>请通过受信任的服务入口重新授权。请勿在对话中发送凭据。</p>}
+      {d.canReview && <p>原委托已返回结果。请先在当前任期核对本地证据，再决定是否验收。</p>}
+      {d.pending === 'input' && <p>仅允许继续复核已提交的测试统计，不追加项目资料。</p>}
+      {d.report && <p className="external-report">{d.report}</p>}
+      <div className="row wrap">
+        {d.pending === 'input' && d.canQuery && <button disabled={locked} onClick={() => act('input')}>确认继续复核</button>}
+        {d.canRebind && <button className="soft" disabled={locked} onClick={() => act('rebind')}>绑定新授权</button>}
+        {d.canReview && <button className="soft" disabled={locked} onClick={() => act('review')}>查看留存报告</button>}
+        {d.canAccept && <button disabled={locked} onClick={() => act('accept')}>验收复核报告</button>}
+        {d.canDiscard && <button className="soft" disabled={locked} onClick={() => {
+          if (confirm('弃用后不能再验收此报告。费用仍需单独核对，确认弃用？')) act('discard')
+        }}>弃用报告</button>}
+        {d.canReconcile && <button className="soft" disabled={locked} onClick={() => act('reconcile')}>核对最终费用</button>}
+        {d.canQuery && <button className="soft" disabled={locked} onClick={() => act('query')}>查询原任务</button>}
+        {d.canCancel && <button className="soft" disabled={locked} onClick={() => act('cancel')}>申请取消复核</button>}
+      </div>
+    </section>
+  )
+}
+
+const effectLabel: Record<string, string> = {
+  tool: '工具调用', background: '后台进程或子任务',
+  start: '执行', cancel: '取消', interrupt: '中断', input: '人工介入', write: '文件写入', rewrite: '上下文重写'
+}
+
+function StopReview({ item, run, send, locked }: Pick<Props, 'run' | 'send' | 'locked'> & {
+  item: NonNullable<Session['recovery']>[number]
+}) {
+  const [evidence, write] = useState('')
+  const [confirmed, confirmStop] = useState(false)
+  const task = run.tasks?.find((t) => t.dispatchId === item.holder)
+  const last = item.lastEventAt ?? item.startedAt
+  const operation = item.kind === 'turn' ? (run.kind === 'run' ? '报告追问' : '普通对话') : task ? name(task) : item.taskId
+  return (
+    <section className="card inbox waiting stop-review" aria-label="核对执行状态">
+      <div className="row wrap between">
+        <b>{operation} · {item.account}</b>
+        <small>停止待核对</small>
+      </div>
+      <p>请先核实原执行器、子进程和工具都已停止。确认后将解除账号占用，不会重发任务或清除待核对费用。</p>
+      <small>{item.agent} · {item.kind === 'turn' ? '轮次' : '派发'} {item.holder}</small>
+      {last != null && <small>{item.lastEventAt == null ? '开始时间' : '最近进度'}　{new Date(last).toLocaleString()}</small>}
+      {!!item.unresolved.length && <small>待核对操作　{item.unresolved.map((v) => effectLabel[v] ?? v).join('、')}</small>}
+      {task?.costs?.map((c) => (
+        <small key={c.slot}>{c.minutes} 分钟窗口 · 预留 {c.future} · 待核对 {c.pending}</small>
+      ))}
+      <label>停止依据
+        <textarea value={evidence} rows={2} maxLength={500} disabled={locked}
+          placeholder="记录核对方式与结果，请勿填写凭据" onChange={(e) => write(e.target.value)} />
+      </label>
+      <div className="row wrap between">
+        <label><input type="checkbox" checked={confirmed} disabled={locked}
+          onChange={(e) => confirmStop(e.target.checked)} /> 已核实原执行和工具全部停止</label>
+        <button className="solid" disabled={locked || !confirmed || !evidence.trim()}
+          onClick={() => send({ action: 'execution.resolve', entryId: run.id, holder: item.holder,
+            version: item.version, evidence: evidence.trim() })}>确认停止并解除占用</button>
+      </div>
+    </section>
+  )
+}
+
 function MainThread(p: Props) {
   const { run: r } = p,
     workers = workersOf(r),
@@ -284,6 +369,17 @@ function MainThread(p: Props) {
               {r.autonomous ? '自主协作' : '固定计划'} · {r.changes ? '隔离开发' : '多 Agent 协作'}
             </small>
           </div>
+          {r.status === 'completed' && final && (final.output || final.error) && (
+            <section className="card result-summary">
+              <b>{name(final)} · 结果</b>
+              <p>{final.output || final.error}</p>
+              {final.evidence && (
+                <small>
+                  报告依据　{final.evidence.map((id) => name(tasks.find((x) => x.id === id)!)).join('、')}
+                </small>
+              )}
+            </section>
+          )}
           <section className="card progress">
             <div className="row between">
               <button aria-expanded={!collapsed} onClick={() => collapse(!collapsed)}>
@@ -369,11 +465,14 @@ function MainThread(p: Props) {
               ))}
             </section>
           )}
+          {r.delegations?.map((item) => (
+            <ExternalReview key={item.id} item={item} {...p} />
+          ))}
           {r.inbox?.map((item) => (
             <Pending key={item.id} item={item} {...p} />
           ))}
           {tasks
-            .filter((t) => t === final || (t.coordinator && (t.output || t.error)))
+            .filter((t) => t !== final && t.coordinator && (t.output || t.error))
             .map((t) => (
               <section key={t.id}>
                 <b>
@@ -426,7 +525,8 @@ function MainThread(p: Props) {
       )}
       <Messages messages={r.messages} author={'Codex · ' + r.account} />
       {r.context && <small>{context(r.context)}</small>}
-      {r.turnStatus === 'uncertain' && <p className="warn">上次投递结果未知，请先核对历史。</p>}
+      {r.recovery?.map((item) => <StopReview key={item.version} item={item} {...p} />)}
+      {r.turnStatus === 'uncertain' && !r.recovery?.length && <p className="warn">上次投递结果未知，请先核对历史。</p>}
       {r.turnStatus === 'running' && (
         <p>
           <i className="live-dot" />

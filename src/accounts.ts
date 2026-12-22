@@ -61,10 +61,14 @@ export function managedAccounts(db:Store) {
   return db.all<AccountRow>("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key")
 }
 
-export function listAccounts(db: Store,rows=managedAccounts(db)) {
-  const aliases=Map.groupBy(rows,a=>a.identity_hash)
-  const claims=new Map(db.all<NonNullable<ReturnType<typeof occupied>>>(`SELECT * FROM claims
+// One snapshot only. Dispatch and account changes still use occupied() inside their transaction.
+export function accountClaims(db:Store,rows:AccountRow[]) {
+  return new Map(db.all<NonNullable<ReturnType<typeof occupied>>>(`SELECT * FROM claims
     WHERE account_key IN (SELECT value FROM json_each(?))`,JSON.stringify(rows.map(a=>a.account_key))).map(c=>[c.account_key,c]))
+}
+
+export function listAccounts(db: Store,rows=managedAccounts(db),claims=accountClaims(db,rows)) {
+  const aliases=Map.groupBy(rows,a=>a.identity_hash)
   const quotas=attachBalances(db,rows.map(a=>quotaView(a)))
   return rows.map((a,i) => {
     const [agent,account] = a.account_key.split(':')

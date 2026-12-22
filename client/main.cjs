@@ -19,6 +19,8 @@ const allowed = new Set([
   'cancelLogin',
   'memory.set',
   'inbox.respond',
+  'delegation.control',
+  'execution.resolve',
   'changes.merge',
   'changes.cleanup',
   'quota.confirm',

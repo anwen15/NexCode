@@ -2,7 +2,7 @@ import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync,rmSync } from 'node:fs'
+import { mkdirSync,mkdtempSync,rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -197,6 +197,32 @@ function snapshotReads(host,project,id,plan) {
     db.all=all
   }
 }
+
+test('ACP 快照批读占用，账号数量不增加数据库读取次数且逐个复核授权',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-acp-reads-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
+  const counts=[]
+  for (const size of [0,4,32]) {
+    const bindings=Array.from({length:size},(_,i)=>{
+      const account='worker'+i,home=join(dir,account)
+      mkdirSync(home,{recursive:true})
+      return {home,account,revision:1,subject:'fixture-'+i}
+    })
+    const checked=[]
+    const host=new RuntimeHost({live:true,acp:{bindings,verify(binding){checked.push(binding.account);return true}}})
+    try {
+      const project=registerProject(host.db,process.cwd())
+      checked.length=0
+      const {state,reads}=snapshotReads(host,project,null,{tasks:[]})
+      const names=bindings.map(b=>b.account).sort()
+      assert.deepEqual(state.acp.bindings.map(b=>b.account),names)
+      assert.deepEqual(checked.sort(),names)
+      counts.push(reads)
+    } finally {host.close()}
+  }
+  t.diagnostic('ACP 绑定 0 / 4 / 32，快照读取 '+counts.join(' / '))
+  assert.deepEqual(counts,[counts[0],counts[0],counts[0]])
+})
 
 test('V2-01 快照批读保持任务与派发顺序，读取次数不随任务数线性增长',async()=>{
   const counts=[]

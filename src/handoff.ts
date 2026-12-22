@@ -36,6 +36,7 @@ type HandoffState = {
   decisions?:Pick<Decision,'taskId'|'action'|'added'|'evidence'>[]
   tasks?:{id:string;status:string}[]
   questions?:Pick<InboxEntry,'id'|'taskId'|'state'|'revision'>[]
+  delegations?:string[]
 }
 
 // Public, purpose-written checkpoints are separate from an agent's private mem history.
@@ -173,14 +174,15 @@ function freeze(db: Store,id: string,signal: Signal) {
 }
 
 // Only the adapter's bound channel can request a handoff. No model-provided identity is trusted.
-export function handoffChannel(db: Store,id: string,refresh: ()=>Promise<boolean>,disableInput: ()=>void,isClosed: ()=>boolean) {
+export function handoffChannel(db: Store,id: string,refresh: ()=>Promise<boolean>,disableInput: ()=>void,isClosed: ()=>boolean,
+    references?:()=>string[]) {
   const run=db.get<{plan_json:string;task_id:string}>('SELECT r.plan_json,d.task_id FROM dispatches d JOIN runs r USING(run_id) WHERE d.dispatch_id=?',id)
   if (!run) throw new Error('接替派发已失效')
   const plan:RunPlan=JSON.parse(run.plan_json)
   const task=taskOf(plan,run.task_id)
   if (!plan.handoff || task.replyTo || task.resumed) return
   const move=db.get<Transfer>('SELECT * FROM handoffs WHERE target=?',id)
-  const target=move ? targetChannel(db,id,move,!!task.writer) : undefined
+  const target=move ? targetChannel(db,id,move,!!task.writer,references) : undefined
   const policyAtStart=plan.handoff
   let stop:(()=>void)|undefined
   let notified=false
@@ -269,7 +271,7 @@ export function bindHandoff(db: Store,run: RunRow,task: TaskSpec,dispatchId: str
   db.event(run.run_id,'handoff.bound',{taskId:task.id,handoffId:move.id,epoch:move.epoch},dispatchId)
 }
 
-function targetChannel(db: Store,id: string,move: Transfer,writer:boolean) {
+function targetChannel(db: Store,id: string,move: Transfer,writer:boolean,references?:()=>string[]) {
   function workspace() {
     requireAuthority(db,id,true)
     verifyWorkspace(db,move.run_id)
@@ -319,6 +321,8 @@ function targetChannel(db: Store,id: string,move: Transfer,writer:boolean) {
       state.workspace={...task.writer,digest:item.resumeDigest}
     }
     if (task.coordinator) {
+      const ids=references?.()
+      if (ids?.length) state.delegations=ids
       state.decisions=plan.dynamic.decisions.map(({taskId,action,added,evidence})=>({taskId,action,added,evidence}))
       state.tasks=db.all<{id:string;status:string}>('SELECT task_id id,status FROM tasks WHERE run_id=? ORDER BY rowid',d.run_id)
       state.questions=plan.dynamic.inbox.map(({id,taskId,state,revision})=>({id,taskId,state,revision}))

@@ -220,16 +220,28 @@ test('5E 转人工后保留已确认的用户修正，不把修正交给答疑�
   })
   const run=await x.wait(r=>r.tasks.some(t=>t.id==='a' && t.status==='running'))
   const a=x.host.state(x.project,x.id,{tasks:[]}).session.tasks.find(t=>t.id==='a')
-  x.send({action:'submit',kind:'steer',id:x.id,taskId:'a',requestId:'steer',text:'特定修正',
-    instance:x.db.ownerId,expectedPolicyVersion:1,dispatchId:a.dispatchId,sessionId:a.sessionId})
-  await x.wait(()=>x.db.get("SELECT 1 FROM turns WHERE state='steered'"))
+  async function steer(text,correction) {
+    const {turnId}=x.send({action:'submit',kind:'steer',id:x.id,taskId:'a',requestId:text,text,correction,
+      instance:x.db.ownerId,expectedPolicyVersion:1,dispatchId:a.dispatchId,sessionId:a.sessionId})
+    await x.wait(()=>x.db.get("SELECT 1 FROM turns WHERE state='steered' AND turn_id=?",turnId))
+  }
+  await steer('旧指令')
+  await steer('特定修正',{visibility:'local',supersedes:1})
+  await steer('暂行约束')
+  await steer('撤回消息',{visibility:'withdrawn',supersedes:3})
+  await steer('继续检查')
   hold.resolve(ask('coordinator'))
   const manual=await x.wait(r=>r.inbox?.[0]?.state==='user')
   assert.equal(manual.planVersion,run.planVersion)
   assert.doesNotMatch(calls.find(c=>c.replyTo).prompt,/特定修正/)
-  x.send(response(x,manual,manual.inbox[0],'answer','继续'))
+  const answer=response(x,manual,manual.inbox[0],'answer','继续')
+  assert.deepEqual(x.send(answer),x.send(answer))
   await x.wait(r=>r.state==='completed')
-  assert.match(calls.find(c=>c.resumed).prompt,/特定修正/)
+  assert.equal(calls.filter(c=>c.resumed).length,1)
+  const prompt=calls.find(c=>c.resumed).prompt
+  assert.match(prompt,/特定修正.*继续检查/)
+  assert.doesNotMatch(prompt,/旧指令|暂行约束|撤回消息/)
+  assert.equal(x.db.get("SELECT count(*) n FROM turns WHERE state='steered'").n,5)
 })
 
 test('总 Agent 逐批拆解、验收、追加核查和交付，报告按直接依赖传递，重复回包不重派',async t=>{

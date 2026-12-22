@@ -1,4 +1,4 @@
-import { requireAuthority } from './authority.js'
+import { effectiveCorrections, requireAuthority, roleOf } from './authority.js'
 import type { RunRow, RunPlan, TaskSpec, DispatchRow, InboxEntry, DynamicPlan, InsertTasks, Control, Decision } from './domain.js'
 import type { Store } from './store.js'
 import { failure, taskOf } from './domain.js'
@@ -114,8 +114,6 @@ export function ask(db: Store,run: RunRow,plan: DynamicPlan,d: DispatchRow,q: {t
 
 function wakeWorker(db: Store,run: RunRow,plan: RunPlan,item: InboxEntry,answer: string,by: string) {
   const worker=taskOf(plan,item.taskId)
-  const corrections=db.all<{input:string}>(`SELECT t.input FROM turns t JOIN sessions s USING(session_id)
-    WHERE s.dispatch_id=? AND t.state='steered' ORDER BY t.rowid`,item.dispatchId).map(t=>t.input)
   if (!db.run("UPDATE tasks SET status='ready',version=version+1 WHERE run_id=? AND task_id=? AND status='waiting'",
     run.run_id,item.taskId).changes) throw new Error('提问任务已不再等待')
   item.state='answered'
@@ -123,9 +121,23 @@ function wakeWorker(db: Store,run: RunRow,plan: RunPlan,item: InboxEntry,answer:
   item.by=by
   item.revision++
   worker.resumed=true
-  worker.prompt+='\n以下为本任务已确认的问答资料。仅在原只读权限内继续，禁止再提问。必须提交报告并列出剩余疑点。\n'+
-    JSON.stringify({question:item.body,progress:item.progress,answer,by,corrections})
   write(db,run,plan,item,'answered')
+}
+
+// Materialize at dispatch time. Do not persist private messages in the plan or duplicate them on rotation.
+export function resumeQuestion(db:Store,project:string,d:DispatchRow,worker:TaskSpec,item:InboxEntry) {
+  const original=db.get<DispatchRow>("SELECT * FROM dispatches WHERE dispatch_id=? AND run_id=? AND task_id=? AND phase='question'",
+    item.dispatchId,d.run_id,d.task_id)
+  if (!original || original.agent!==d.agent || original.account!==d.account || !hasAccess(db,item.dispatchId))
+    throw new Error('答疑续派账号或原授权已变化')
+  const marker='\n以下为本任务已确认的问答资料。仅在原只读权限内继续，禁止再提问。必须提交报告并列出剩余疑点。\n'
+  const details={question:item.body,progress:item.progress,answer:item.answer,by:item.by}
+  // Older plans already have the answer and a raw correction list appended.
+  const old=worker.prompt.lastIndexOf(marker+JSON.stringify(details).slice(0,-1)+',"corrections":[')
+  const base=(old<0?worker.prompt:worker.prompt.slice(0,old))+marker
+  const corrections=effectiveCorrections(db,project,d.run_id,roleOf(worker),d.dispatch_id).map(n=>n.input)
+  worker.prompt=base+JSON.stringify({...details,corrections})
+  worker.resumePrompt=base+JSON.stringify(details)
 }
 
 function handToUser(db: Store,run: RunRow,plan: RunPlan,item: InboxEntry,reason: string) {
@@ -249,4 +261,11 @@ export function closeInbox(db: Store,run: RunRow) {
 export function inboxView(plan: RunPlan) {
   return plan.dynamic?.inbox?.map(({id,kind,taskId,revision,state,body,progress,reason,answer,by,targets,deadline,peer,taken,returned})=>
     ({id,kind,taskId,revision,state,body,progress,reason,answer,by,targets,deadline,peer,canReturn:!!taken && !returned}))
+}
+
+// Remote prompts are never displayed or forwarded. The versioned delegation is the
+// inbox item, independent of a coordinator's mutable batch and its local deadlines.
+export function delegationInbox(state:string) {
+  if (state==='input-required') return 'input' as const
+  if (state==='auth-required' || state==='unauthorized') return 'auth' as const
 }

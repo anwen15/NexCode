@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
 import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 14
+const apiVersion = 17
 const idleMs = 60000
 const sweepMs = 5000
 // Legacy hosts start their idle clock on connect, even when the handshake is rejected.
@@ -131,7 +131,7 @@ function serve(live: boolean) {
         let value
         if (cmd.action === 'hello') value = { ownerId:id, pid:process.pid, project, live, apiVersion }
         else if (cmd.action === 'shutdown') {
-          if (cmd.ownerId !== id || host.active.size || host.preflight.busy || host.scheduled || host.db.get("SELECT 1 FROM claims WHERE uncertain=0")) {
+          if (cmd.ownerId !== id || host.active.size || host.delegations.busy || host.preflight.busy || host.scheduled || host.db.get("SELECT 1 FROM claims WHERE uncertain=0")) {
             throw new Error('主机持有资源或目标已变更')
           }
           clearInterval(timer)
@@ -158,7 +158,7 @@ function serve(live: boolean) {
   // Keep executing after the last client disconnects. Idle hosts can be rediscovered on demand.
   const timer = setInterval(() => {
     host.checkAccountClients()
-    if (host.active.size || host.preflight.busy || host.refreshes.size || host.resets.size || Date.now()-last < idleMs || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
+    if (host.active.size || host.delegations.busy || host.preflight.busy || host.refreshes.size || host.resets.size || Date.now()-last < idleMs || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
     clearInterval(timer)
     server.close(() => host.close())
   }, sweepMs)

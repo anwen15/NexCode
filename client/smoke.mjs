@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { client } from '../dist/backend/src/ipc.js'
+import { RuntimeHost } from '../dist/backend/src/host.js'
+import { registerProject } from '../dist/backend/src/projects.js'
 import { stopTestHost } from '../support/isolated-host.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'nexcode-electron-'))
@@ -273,6 +275,53 @@ async function checkAccountForm(live) {
     [68, 47, 68, 47]
   )
   await shot('accounts')
+  // Intercept only quota reads for the two synthetic cards. No real CLI or account is involved.
+  await app.evaluate(({ ipcMain }) => {
+    const handlers = ipcMain.listeners('command')
+    ipcMain.removeAllListeners('command')
+    globalThis.quotaReads = []
+    ipcMain.on('command', (event, msg) => {
+      if (msg.action === 'account' && msg.operation === 'refresh') globalThis.quotaReads.push(msg)
+      else handlers.forEach(handler => handler(event, msg))
+    })
+    globalThis.restoreCommands = () => {
+      ipcMain.removeAllListeners('command')
+      handlers.forEach(handler => ipcMain.on('command', handler))
+    }
+  })
+  const reads = () => app.evaluate(() => globalThis.quotaReads)
+  const finish = (error) => app.evaluate(({ BrowserWindow }, error) => {
+    const { requestId } = globalThis.quotaReads.at(-1)
+    BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { quotaResult: { requestId, error } })
+  }, error)
+  const first = page.locator('.card').first()
+  const q = state.managedAccounts[0].quota
+  q.checkedAt = Date.now() - 6 * 60_000
+  q.buckets[0].windows[0].resetsAt = Date.now() / 1000 - 5
+  q.expired = true
+  await render()
+  await first.getByText('刷新中…').waitFor()
+  assert.equal(await btn('取消登录').count(), 0)
+  assert.equal(await btn('刷新额度').isEnabled(), true)
+  await render()
+  assert.deepEqual((await reads()).map(m => m.account), ['work'])
+  await finish('服务暂不可用，请稍后重试。')
+  await first.getByText('服务暂不可用，请稍后重试。').waitFor()
+  await first.getByText('上次剩余 68%').waitFor()
+  await shot('quota-retry')
+  await first.getByRole('button', { name: '刷新额度' }).click()
+  await first.getByText('刷新中…').waitFor()
+  const requests = await reads()
+  assert.deepEqual(requests.map(m => [m.accountId, m.bindingVersion]), [['fixture-0', 1], ['fixture-0', 1]])
+  assert.notEqual(requests[0].requestId, requests[1].requestId)
+  q.checkedAt = Date.now()
+  q.expired = false
+  Object.assign(q.buckets[0].windows[0], { usedPercent: 15, resetsAt: Date.now() / 1000 + 3600 })
+  await render()
+  await finish()
+  await first.getByText(/额度已更新/).waitFor()
+  await first.getByText('剩余 85%').waitFor()
+  await app.evaluate(() => globalThis.restoreCommands())
   await click('关闭')
   await click('新建协作')
   await inputForPage().fill('检查项目实现与测试覆盖')
@@ -310,6 +359,44 @@ async function checkAccountForm(live) {
   assert.equal(await choices.last().locator('option').count(), 4)
   assert.equal((await live({ action: 'runs' })).length, 0)
 }
+// Seed actual uncertain claims in the isolated demo database. The packaged bridge
+// and Host must resolve them after restart, without a second execution.
+async function checkExecutionRecovery() {
+  await stopTestHost(send)
+  const adapter = { manageAccount() {}, execute() { throw Object.assign(new Error('fixture'), { code: 'EXECUTION_UNCERTAIN' }) } }
+  const host = new RuntimeHost({ dir: join(dir, '.nexcode', 'demo'), resolveAgent: () => adapter })
+  const plan = { tasks: [{ id: 'testing', account: 'fixture', prompt: 'test' }] }
+  let run, chat
+  try {
+    const project = registerProject(host.db, process.cwd())
+    run = host.submit(project, { kind: 'run', plan, text: '核对中断的测试任务', requestId: 'stop-run' }).id
+    chat = host.submit(project, { kind: 'chat', account: 'other', text: '核对中断的对话', requestId: 'stop-chat' }).id
+    for (let i = 0; i < 200 && (host.active.size || host.scheduled); i++) await new Promise(r => setTimeout(r, 10))
+    assert.equal(host.db.get('SELECT count(*) n FROM claims WHERE uncertain=1').n, 2)
+  } finally { host.close() }
+  await launch()
+  for (const [id, title, kind] of [[run, '核对中断的测试任务', 'dispatch'], [chat, '核对中断的对话', 'turn']]) {
+    await page.locator('.navigation').getByText(title, { exact: true }).first().click()
+    await click('待处理 1')
+    const submit = btn('确认停止并解除占用')
+    const evidence = page.getByLabel('停止依据', { exact: true })
+    await evidence.waitFor()
+    assert.equal(await evidence.inputValue(), '')
+    await evidence.fill('离线演示已核实进程退出，工具已停止')
+    assert.equal(await submit.isEnabled(), false)
+    await page.getByLabel('已核实原执行和工具全部停止').check()
+    await shot('recovery-' + kind)
+    await submit.click()
+    await submit.waitFor({ state: 'hidden' })
+    const { session } = await send({ action: 'state', id, plan })
+    assert.equal(session.recovery, undefined)
+    assert.equal(kind === 'turn' ? session.turnStatus : session.tasks[0].status, 'failed')
+  }
+  assert.equal((await send({ action: 'claims' })).length, 0)
+  await stopTestHost(send)
+  await app.close()
+}
+
 try {
   if (portable) {
     execFileSync('tar.exe',['-xf',resolve('dist/NexCode-Electron-win-x64.zip'),'-C',dir],{windowsHide:true})
@@ -474,6 +561,51 @@ try {
   await click('批准只读任务')
   await page.getByText('离线演示完成。', { exact: false }).first().waitFor({ timeout: 15000 })
   assert.equal(await btn('待处理 1').count(), 0)
+  const reviewPlan = JSON.parse(readFileSync('examples/review.json', 'utf8'))
+  const history = await send({ action: 'state', plan: reviewPlan })
+  const reviewRun = history.sessions.find((s) => s.title === '检查实现和测试覆盖情况')
+  const reviewView = await send({ action: 'state', plan: reviewPlan, id: reviewRun.id })
+  const renderReview = () => app.evaluate(
+    ({ BrowserWindow }, state) => BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { state }),
+    reviewView
+  )
+  reviewView.session.delegations = [{
+    id: 'offline', revision: 1, taskId: 'coverage', service: 'loopback', state: 'input-required', pending: 'input',
+    reserved: 3, charged: null, deadline: Date.now() + 60000, expiresAt: Date.now() + 120000, canQuery: true, canCancel: true
+  }]
+  await renderReview()
+  await click('待处理 1')
+  await btn('确认继续复核').waitFor()
+  await btn('查询原任务').waitFor()
+  await btn('申请取消复核').waitFor()
+  await shot('a2a')
+  Object.assign(reviewView.session.delegations[0], {
+    state: 'unauthorized', revision: 2, pending: 'auth', canRebind: true, authorizationRequired: true,
+    canQuery: false, canCancel: false
+  })
+  await renderReview()
+  await btn('绑定新授权').waitFor()
+  assert.equal(await btn('查询原任务').count(), 0)
+  Object.assign(reviewView.session.delegations[0], {
+    state: 'evidence', revision: 3, pending: 'review', canRebind: false, authorizationRequired: false,
+    canReview: true, canDiscard: true, canReconcile: true
+  })
+  await renderReview()
+  await btn('查看留存报告').waitFor()
+  assert.equal(await btn('验收复核报告').count(), 0)
+  await shot('a2a-review')
+  Object.assign(reviewView.session.delegations[0], {
+    state: 'candidate', revision: 4, pending: 'review', canAccept: true, canReview: false,
+    canQuery: false, canCancel: false, report: '离线复核候选'
+  })
+  await renderReview()
+  await btn('验收复核报告').waitFor()
+  await btn('弃用报告').waitFor()
+  await btn('核对最终费用').waitFor()
+  assert.equal(await btn('确认继续复核').count(), 0)
+  delete reviewView.session.delegations
+  await renderReview()
+  await btn('待处理 1').waitFor({ state: 'hidden' })
   await click('查看任务')
   await page.getByLabel('任务', { exact: true }).selectOption('coverage')
   await page.locator('.details').getByText('共享进度 v', { exact: false }).waitFor()
@@ -551,6 +683,7 @@ try {
   await launch(false, ['--plan', resolve('examples/review.json'), '--review-plan'])
   await page.getByText('核对协作计划', { exact: true }).waitFor()
   await app.close()
+  await checkExecutionRecovery()
   const live = client({ live: true })
   await live({ action: 'hello' })
   await launch(true, ['--accounts'])

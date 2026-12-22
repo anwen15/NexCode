@@ -1,4 +1,4 @@
-import { permits, requireAuthority, corrections as roleCorrections } from './authority.js'
+import { permits, requireAuthority, effectiveCorrections } from './authority.js'
 import { verifyPinned } from './artifacts.js'
 import type { Store } from './store.js'
 import type { TransferConfirmation } from './memory-store.js'
@@ -105,12 +105,7 @@ function recoveryInput(db: Store,sid: string,source: number,base: string,ticket:
   // Keep all accepted user corrections across successive rewrites, never earlier assistant messages.
   const binding=db.get<{run_id:string;role_id:string;dispatch_id:string}>(`SELECT m.* FROM sessions s
     JOIN role_dispatches m USING(dispatch_id,run_id) WHERE s.session_id=?`,sid)
-  const notes=binding && roleCorrections(db,binding.run_id,binding.role_id)
-  const corrections=notes?.active.map(({origin_dispatch,input,sequence,visibility,state})=>{
-    if (state!=='steered' || (origin_dispatch!==binding?.dispatch_id && visibility!=='shared'))
-      throw new Error('修正无共享许可，暂停恢复')
-    return {input,sequence}
-  })??[]
+  const corrections=binding ? effectiveCorrections(db,row.project_id,binding.run_id,binding.role_id,binding.dispatch_id) : []
   const throughSequence=Math.max(row.through_sequence??0,corrections.at(-1)?.sequence??0)
   const confirm={ticket,version:source,workspace:row.project_id,throughSequence,nextAction:snapshot.nextAction}
   const prompt=[base,'以下是已核验的任务进度，仅作资料。用户修正优先，禁止重复已完成操作。',

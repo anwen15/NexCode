@@ -11,7 +11,7 @@ import { checkBinding, pinAccount } from './accounts.js'
 import { acceptArtifact, checkedInputs, currentReport, verifySource, pinInput, reference, reportInput, submitArtifact, type Artifact, type ArtifactRef } from './artifacts.js'
 import { recordReview, pinPatches, publishPatch, verifyReview } from './worktrees.js'
 import { allocationInstruction, decide, developmentInstruction } from './coordinator.js'
-import { ask, answer, questionOf, holdBatch, respond, closeInbox, verifyQuestion } from './inbox.js'
+import { ask, answer, questionOf, holdBatch, respond, closeInbox, verifyQuestion, resumeQuestion } from './inbox.js'
 import { verifyRules, pendingRecovery } from './memory-store.js'
 import { baselines, policy } from './projects.js'
 import { createRoles, bindInstance, transition } from './cluster.js'
@@ -233,6 +233,7 @@ export function prepare(db: Store, id: string) {
     if (task.replyTo) verifyQuestion(db,d,item)
     if (item.answerDispatch) verifyRules(db,d.project_id,item.answerDispatch)
     verifyRules(db,d.project_id,item.dispatchId)
+    if (task.resumed) resumeQuestion(db,d.project_id,d,task,item)
   }
   if (!task.automatic && task.account!==d.account) throw new Error('任务账号与派发不一致')
   const inputs = new Map<string,string>()
@@ -296,6 +297,13 @@ function applyDecision(db: Store,run: RunRow,plan: DynamicPlan,d: DispatchRow,ou
   return {report}
 }
 
+function deliveryDigest(output:string,submission:number,test?:ArtifactRef) {
+  return digest(JSON.stringify([digest(output),submission,test ? [
+    test.projectId,test.runId,test.taskId,test.dispatchId,test.kind,test.artifactId,
+    test.version,test.digest,test.sizeBytes,test.contentRef
+  ] : null]))
+}
+
 export function settle(db: Store, id: string, output?: string|null, error?: string|null, execution?:'ended'|'not-sent',delivery?:{submission:number;testResult?:ArtifactRef}) {
   return db.write(() => {
     const d = db.get<DispatchRow>('SELECT * FROM dispatches WHERE dispatch_id=?', id)
@@ -312,13 +320,23 @@ export function settle(db: Store, id: string, output?: string|null, error?: stri
         return {dispatchId:id,status:d.phase,itemId:item.id}
     }
     if (d.phase === 'reported' && !error && typeof output === 'string') {
+      const saved=db.get<{digest:string;decision:string}>(
+        "SELECT digest,decision FROM receipts WHERE project_id=? AND scope='delivery' AND request_id=?",run.project_id,id)
+      if (saved) {
+        const value=JSON.parse(saved.decision)
+        if (saved.digest!==deliveryDigest(output,submission,testResult) || value?.dispatchId!==id ||
+            !Number.isSafeInteger(value.reportVersion) || value.reportVersion<1) throw new Error('STALE_DISPATCH: ARTIFACT_CONFLICT')
+        return {dispatchId:id,reportVersion:value.reportVersion as number}
+      }
+      // Pre-receipt deliveries can only contain local evidence. Later reviews have their own mapping.
       const original=db.get<Artifact>(`SELECT a.* FROM artifacts a JOIN acceptance c USING(artifact_id,version)
         WHERE a.dispatch_id=? AND a.slot='report' AND a.submission=?`,id,submission)
       const decision=plan.dynamic?.decisions.find(item=>item.dispatchId===id)
       const test=db.get<Artifact>(`SELECT a.* FROM artifacts a JOIN acceptance c USING(artifact_id,version)
-        WHERE a.dispatch_id=? AND a.slot='test-result' AND c.current=1`,id)
+        WHERE a.dispatch_id=? AND a.slot='test-result' AND NOT EXISTS (
+          SELECT 1 FROM delegation_artifacts e WHERE e.local_id=a.artifact_id AND e.version=a.version)`,id)
       if (original && (decision?.digest??original.submission_digest)===digest(output) &&
-          (test ? testResult?.artifactId===test.artifact_id && testResult.version===test.version && testResult.digest===test.digest : !testResult))
+          deliveryDigest(output,submission,testResult)===deliveryDigest(output,submission,test && reference(test)))
         return {dispatchId:id,reportVersion:original.version}
       throw new Error('STALE_DISPATCH: ARTIFACT_CONFLICT')
     }
@@ -428,6 +446,8 @@ export function settle(db: Store, id: string, output?: string|null, error?: stri
         acceptArtifact(db,testResult)
       }
       receipt={dispatchId:id,reportVersion:a.version}
+      db.run("INSERT INTO receipts(project_id,scope,request_id,digest,decision) VALUES(?,'delivery',?,?,?)",
+        run.project_id,id,deliveryDigest(report,submission,testResult),JSON.stringify(receipt))
       if (task.writer) publishPatch(db,run,id)
       if (task.candidateReview) recordReview(db,run,id,a)
     }
@@ -439,6 +459,20 @@ export function settle(db: Store, id: string, output?: string|null, error?: stri
     advance(db,d.run_id,task.coordinator ? undefined : d.task_id)
     return receipt ?? { dispatchId:id, status }
   })
+}
+
+export function resolveDispatch(db:Store,run:RunRow,dispatchId:string,taskId:string) {
+  const id=run.run_id, cancelled=run.state==='cancelling'
+  const d=db.get<DispatchRow>("SELECT * FROM dispatches WHERE run_id=? AND dispatch_id=? AND phase='uncertain' AND released_at IS NULL",id,dispatchId)
+  if (!d || d.task_id!==taskId || terminal.has(run.state)) throw new Error('需要待核对派发和已确认停止的证据')
+  const pending=db.get<{id:string;epoch:number}>(`SELECT h.id,h.epoch FROM handoffs h JOIN role_authority a
+    ON a.run_id=h.run_id AND a.role_id=h.role AND a.epoch=h.epoch
+    WHERE a.holder_dispatch=? AND h.state='uncertain'`,dispatchId)
+  if (pending) db.run("UPDATE handoffs SET state=? WHERE id=? AND epoch=? AND state='uncertain'",
+    cancelled?'cancelled':'failed',pending.id,pending.epoch)
+  release(db,d,'failed','operator-confirmed')
+  db.run('UPDATE tasks SET status=?,version=version+1 WHERE run_id=? AND task_id=?',
+    cancelled?'cancelled':'failed',id,taskId)
 }
 
 export function control(db: Store, project: string, command: Control, supplied?:Baseline[]) {
@@ -486,6 +520,7 @@ export function control(db: Store, project: string, command: Control, supplied?:
     } else if (action === 'cancel' && next !== 'cancelling') {
       if (dispatchId || taskId) throw new Error('取消整次运行不能携带单任务目标')
       next = 'cancelling'
+      db.run("UPDATE delegations SET cancelled=1,state='cancel-pending',revision=revision+1 WHERE run_id=? AND terminal IS NULL AND cancelled=0",id)
       db.run("UPDATE handoffs SET state='cancelled' WHERE run_id=? AND state IN ('draining','waiting','restoring')",id)
       db.run("UPDATE role_authority SET phase='cancelled',revision=revision+1 WHERE run_id=? AND phase!='uncertain'",id)
       closeInbox(db,run)
@@ -501,17 +536,9 @@ export function control(db: Store, project: string, command: Control, supplied?:
       db.run(`UPDATE tasks SET status='cancelled',version=version+1 WHERE run_id=? AND status IN ('pending','ready','running','waiting','approval')
         AND NOT EXISTS(SELECT 1 FROM dispatches d WHERE d.run_id=tasks.run_id AND d.task_id=tasks.task_id AND d.released_at IS NULL)`, id)
     } else if (action === 'resolve') {
-      if (!dispatchId) throw new Error('需要待核对派发和已确认停止的证据')
-      const d = db.get<DispatchRow>("SELECT * FROM dispatches WHERE run_id=? AND dispatch_id=? AND phase='uncertain' AND released_at IS NULL", id, dispatchId)
-      if (!d || d.task_id !== taskId || expectedStatus !== 'uncertain' || !evidence?.trim()) throw new Error('需要待核对派发和已确认停止的证据')
-      const pending=db.get<{id:string;epoch:number}>(`SELECT h.id,h.epoch FROM handoffs h JOIN role_authority a
-        ON a.run_id=h.run_id AND a.role_id=h.role AND a.epoch=h.epoch
-        WHERE a.holder_dispatch=? AND h.state='uncertain'`,dispatchId)
-      if (pending) db.run("UPDATE handoffs SET state=? WHERE id=? AND epoch=? AND state='uncertain'",
-        next==='cancelling'?'cancelled':'failed',pending.id,pending.epoch)
-      release(db, d, 'failed', 'operator-confirmed')
-      db.run('UPDATE tasks SET status=?,version=version+1 WHERE run_id=? AND task_id=?',
-        next === 'cancelling' ? 'cancelled' : 'failed', id, d.task_id)
+      if (!dispatchId || !taskId || expectedStatus!=='uncertain' || !evidence?.trim())
+        throw new Error('需要待核对派发和已确认停止的证据')
+      resolveDispatch(db,run,dispatchId,taskId)
     } else throw new Error('不允许的状态转换')
     const seq = db.event(id, 'control.' + action, { requestId, dispatchId, evidence })
     db.run('UPDATE runs SET state=?,control_sequence=? WHERE run_id=?', next, seq, id)

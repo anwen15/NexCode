@@ -37,7 +37,7 @@ export type ExecutionEvent =
   | {kind:'background';active:number|null}
   | {kind:'tool-start'|'tool-end'|'write'|'written'|'rewrite'|'rewrite-ack';id:string}
 export type Observe=(generation:number,event:ExecutionEvent,origin?:'live'|'replay'|'reconcile')=>void
-type Kind='start'|'input'|'interrupt'|'write'|'cancel'|'rewrite'
+type Kind='start'|'input'|'interrupt'|'write'|'cancel'|'rewrite'|'a2a.send'|'a2a.input'|'a2a.cancel'|'a2a.get'|'a2a.subscribe'
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
 
 export function intent(db:Store,target:string,generation:number,kind:Kind,key='',session?:string) {

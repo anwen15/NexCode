@@ -13,6 +13,8 @@ const modules = [
   'repository-probe',
   'agents',
   'acp',
+  'a2a',
+  'delegations',
   'codex',
   'workflow',
   'coordinator',

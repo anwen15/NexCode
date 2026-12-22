@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowRight, Bot, CircleUserRound, X } from 'lucide-react'
+import { ArrowDown, ArrowRight, Bot, CircleUserRound, RefreshCw, X } from 'lucide-react'
+import { canRefresh, type useQuotaRefresh } from './useQuotaRefresh'
 import { AccountImportForm } from './AccountImport'
 import { budgetText, Pending } from './Thread'
 import {
+  accountKey,
   context,
   duration,
   handoffLabel,
@@ -40,6 +42,7 @@ export function Dialog({ title, close, children }: { title: string; close: () =>
 export function Accounts({
   state,
   send,
+  quota,
   busy,
   authorizing,
   localLogin,
@@ -48,6 +51,7 @@ export function Accounts({
 }: {
   state: State
   send: Send
+  quota: ReturnType<typeof useQuotaRefresh>
   busy: boolean
   authorizing: boolean
   localLogin?: Packet['localLogin']
@@ -119,20 +123,33 @@ export function Accounts({
           </button>
         </div>
         <small>以小写字母开头，可含数字、下划线和短横线。新账号授权在浏览器中完成。</small>
-        <AccountImportForm state={state} send={send} localLogin={localLogin} imported={imported} />
         {state.managedAccounts?.map((a) => {
           const idle = a.occupancy === 'idle',
             enabled = a.state === 'enabled',
             signed = a.health === 'signed-in'
           const w = weights[a.account] ?? (a.poolWeight || 1)
+          const attempt = quota.attempts[accountKey(a)]
+          const refreshing = attempt && !attempt.finishedAt
+          const recent = attempt?.finishedAt && attempt.finishedAt >= (a.quota?.checkedAt ?? 0)
+          const unavailable = !canRefresh(a)
           return (
             <section className="card" key={a.accountId}>
-              <div className="row between">
+              <div className="row between wrap">
                 <b>
                   <CircleUserRound />
                   {a.account}
                 </b>
-                {a.occupancy === 'uncertain' ? '待核对' : !idle ? '占用中' : enabled ? '已启用' : '已停用'}
+                <div className="row">
+                  <small>{a.occupancy === 'uncertain' ? '待核对' : !idle ? '占用中' : enabled ? '已启用' : '已停用'}</small>
+                  {enabled && signed && (
+                    <button className="soft" disabled={unavailable || refreshing} aria-busy={!!refreshing}
+                      title={unavailable ? '账号操作中或待核对，暂不能刷新' : '向 Codex 查询最新额度'}
+                      onClick={() => quota.refresh(a)}>
+                      <RefreshCw className={refreshing ? 'spin' : ''} />
+                      {refreshing ? '刷新中…' : '刷新额度'}
+                    </button>
+                  )}
+                </div>
               </div>
               <small>
                 {signed
@@ -141,11 +158,22 @@ export function Accounts({
                     : '身份未核实'
                   : a.health === 'signed-out'
                     ? '已退出'
-                    : '待核实'}{' '}
-                · 绑定版本 {a.bindingVersion}
-                {a.sharedWith?.length ? ' · 共享执行位置 ' + a.sharedWith.join('、') : ''}
+                    : a.health === 'changed' ? '账号身份已变化，请重新登录' : '待核实'}
               </small>
-              {enabled && signed && !a.quota && <p className="muted">尚无额度快照，请刷新额度。</p>}
+              {(a.sharedWith?.length || a.bindingVersion) && (
+                <details className="account-diagnostics">
+                  <summary>账号详情</summary>
+                  <small>
+                    绑定版本 {a.bindingVersion}
+                    {a.sharedWith?.length ? ' · 共享执行位置 ' + a.sharedWith.join('、') : ''}
+                  </small>
+                </details>
+              )}
+              <div role="status">
+                {refreshing ? <small>正在向 Codex 查询额度…</small>
+                  : recent && attempt.error ? <small className="warn">{attempt.error}</small>
+                  : enabled && signed && !a.quota ? <small>尚无额度快照</small> : null}
+              </div>
               {enabled && signed && a.quota && (
                 <>
                   <p className={a.quota.status === 'observed' ? '' : 'warn'}>
@@ -154,12 +182,12 @@ export function Accounts({
                       : a.quota.unavailable
                         ? '读取失败，额度未知'
                         : a.quota.expired
-                          ? '已到重置时间，请刷新'
+                          ? '已过重置时间，等待新额度'
                           : a.quota.partial
                             ? '部分窗口数据缺失'
                             : a.quota.status === 'unknown'
                               ? '未提供窗口数据'
-                              : '额度快照'}{' '}
+                              : recent && !attempt.error ? '额度已更新' : '额度快照'}{' '}
                     · {new Date(a.quota.checkedAt).toLocaleString()}
                   </p>
                   {a.quota.unavailable && a.quota.observedAt && (
@@ -189,7 +217,7 @@ export function Accounts({
                         </div>
                         <progress value={100 - v.usedPercent} max="100" />
                         <small>
-                          {v.balance &&
+                          {v.balance && !a.quota?.unavailable && v.resetsAt * 1000 > Date.now() &&
                             '可分配 ' +
                               v.balance.available +
                               '% · 预留 ' +
@@ -253,14 +281,6 @@ export function Accounts({
                   </>
                 ) : (
                   <>
-                    {enabled && signed && (
-                      <button
-                        disabled={['account', 'uncertain'].includes(a.occupancy)}
-                        onClick={() => act('refresh', a)}
-                      >
-                        刷新额度
-                      </button>
-                    )}
                     <button disabled={!idle} onClick={() => act('status', a)}>
                       检查状态
                     </button>
@@ -285,6 +305,7 @@ export function Accounts({
             </section>
           )
         })}
+        <AccountImportForm state={state} send={send} localLogin={localLogin} imported={imported} />
       </fieldset>
     </>
   )
@@ -575,26 +596,34 @@ export function TaskPanel({
               <code>{item.path}</code>
             </section>
           ))}
-          <h3>交付报告{task.reportVersion != null && ' · v' + task.reportVersion}</h3>
-          <p>{task.output || '暂无报告'}</p>
-          {task.error && <p className="error">{task.error}</p>}
-          {task.diagnostic && <p className="warn">{task.diagnostic}</p>}
-          {task.blockedBy?.length ? <p className="warn">受阻于 {task.blockedBy.join('、')}</p> : null}
-          {task.evidence && <p>交付依据　{task.evidence.join('、')}</p>}
-          {task.review && (
-            <p>复核方式　{task.review === 'resolve' ? '交叉核对两份报告' : '独立核查，不接收同批报告'}</p>
+          {(task.output || task.error || task.diagnostic || task.blockedBy?.length || task.evidence || task.review) && (
+            <>
+              <h3>交付报告{task.reportVersion != null && ' · v' + task.reportVersion}</h3>
+              {task.output && <p>{task.output}</p>}
+              {task.error && <p className="error">{task.error}</p>}
+              {task.diagnostic && <p className="warn">{task.diagnostic}</p>}
+              {task.blockedBy?.length ? <p className="warn">受阻于 {task.blockedBy.join('、')}</p> : null}
+              {task.evidence && <p>交付依据　{task.evidence.join('、')}</p>}
+              {task.review && (
+                <p>复核方式　{task.review === 'resolve' ? '交叉核对两份报告' : '独立核查，不接收同批报告'}</p>
+              )}
+            </>
           )}
           {question && <Pending item={question} run={run} send={send} locked={locked} />}
-          <h3>工作区上下文{task.context && ' · 第 ' + task.context.generation + ' 代'}</h3>
-          <p>{context(task.context)}</p>
-          {task.handoffHistory?.map((move) => (
-            <p key={move.epoch}>
-              {handoffLabel(move)}
-              <br />
-              {move.progressVersion ? '共享进度 v' + move.progressVersion : '依据平台已确认记录恢复'}
-              {' · 第 ' + move.epoch + ' 任'}
-            </p>
-          ))}
+          {(task.context || task.handoffHistory?.length) && (
+            <>
+              <h3>工作区上下文{task.context && ' · 第 ' + task.context.generation + ' 代'}</h3>
+              {task.context && <p>{context(task.context)}</p>}
+              {task.handoffHistory?.map((move) => (
+                <p key={move.epoch}>
+                  {handoffLabel(move)}
+                  <br />
+                  {move.progressVersion ? '共享进度 v' + move.progressVersion : '依据平台已确认记录恢复'}
+                  {' · 第 ' + move.epoch + ' 任'}
+                </p>
+              ))}
+            </>
+          )}
           <h3>任务要求</h3>
           <p>{task.coordinator ? run.goal : task.title || task.prompt}</p>
           {task.acceptance && (

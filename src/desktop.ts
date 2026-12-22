@@ -21,11 +21,6 @@ async function accountCommand(request:Connection, {operation,account,accountId,b
     if (weight==null || !poolVersion) throw new Error('缺少账号池版本或权重')
     return request({action:'pool.set',expected,account,poolVersion,weight,requestId:randomUUID()})
   }
-  if (operation === 'refresh') {
-    const result = await request({action:'account.refresh',account,expected})
-    if (result.error) throw new Error(result.error)
-    return
-  }
   if (operation === 'resolve') {
     if (!interrupted || !evidence) throw new Error('缺少停止依据')
     return request({action:'resolve-claim',account,expected,holder:interrupted,evidence,requestId:randomUUID()})
@@ -33,7 +28,7 @@ async function accountCommand(request:Connection, {operation,account,accountId,b
   if (operation === 'disable' || operation === 'remove') {
     return request({action:operation==='disable'?'account.disable':'account.remove',account,expected})
   }
-  if (!['login','status','logout','enable'].includes(operation)) throw new Error('未知账号操作')
+  if (operation!=='login' && operation!=='status' && operation!=='logout' && operation!=='enable') throw new Error('未知账号操作')
   const {holder} = await request({action:'account.acquire',operation,account,pid:process.pid,expected})
   let success = false
   try {
@@ -72,6 +67,8 @@ async function main() {
   let selected:string|null|undefined, state:State=initial, disconnected = false, closed = false
   async function refresh(force = false) {
     if (state?.nextQuotaReset && Date.now() >= state.nextQuotaReset) force = true
+    // A grant or the retention window can expire without a local database write.
+    if (state?.session?.delegations?.some(d=>d.charged==null || d.canDiscard || d.state==='accepted')) force=true
     const next = await request({ action:'state', plan, id:selected, ownerId:force ? null : state?.instance, revision:state?.revision })
     if (!next) return
     if (selected && !next.session) throw new Error('会话不存在')
@@ -125,6 +122,32 @@ async function main() {
         void detectLogin().then(localLogin=>send({localLogin}))
       continue
     }
+    if (message.action === 'account' && message.operation === 'refresh') {
+      // Read independently of browser authorization. Only the final snapshot joins the selection queue.
+      const { requestId, account, accountId, bindingVersion, instance } = message
+      const target = state.managedAccounts?.find(a => a.accountId === accountId && a.bindingVersion === bindingVersion)
+      if (!values.live || disconnected || state.archived || instance !== state.instance ||
+          !target || target.account !== account || ['account','uncertain'].includes(target.occupancy)) {
+        send({quotaResult:{requestId,error:'账号暂不可用，请检查连接和账号状态。'}})
+        continue
+      }
+      const finish = (error?:string) => {
+        if (closed) return
+        pending = pending.then(async () => {
+          try { await refresh(true) } catch (e) { error ??= failure(e).message }
+          const current = state.managedAccounts?.find(a => a.accountId === accountId && a.bindingVersion === bindingVersion)
+          const q = current?.quota
+          if (!current || instance !== state.instance) error ??= '账号绑定已变化，请重新选择。'
+          else if (!q || q.unavailable) error ??= '未能读取最新额度，请稍后重试。'
+          else if (q.expired) error ??= '服务仍返回已过期的额度窗口，请稍后重试。'
+          else if (!q.buckets.some(b => b.windows.length)) error ??= '服务未提供额度窗口。'
+          send({quotaResult:{requestId,error}})
+        })
+      }
+      request({action:'account.refresh',account,expected:{accountId,bindingVersion,instance}})
+        .then(result => finish(result.error ?? undefined), e => finish(failure(e).message))
+      continue
+    }
     if (message.action === 'account' || message.action==='account.import') {
       if (!values.live || disconnected || state.archived || authorization || message.instance !== state.instance) {
         send({accountResult:'请在已连接的 Codex 窗口操作账号。',accountFailed:true})
@@ -142,8 +165,7 @@ async function main() {
               accountResult:error?'导入未完成，请重新核对账号状态。':'已添加 '+count+' / '+imported?.length+' 个账号'})
             return
           }
-          const notice=message.operation==='pool' ? '当前项目的账号池已更新' :
-            message.operation==='refresh' ? '额度与执行能力已重新核对' : '账号状态已更新'
+          const notice=message.operation==='pool' ? '当前项目的账号池已更新' : '账号状态已更新'
           send({accountResult:error ? failure(error).message : notice,accountFailed:!!error})
         })
       }
@@ -159,7 +181,12 @@ async function main() {
           await request({ action:message.action, requestId:message.requestId,
             expectedPolicyVersion:message.expectedPolicyVersion })
           await refresh(true)
-        } else if (message.action==='inbox.respond'||message.action==='changes.merge'||message.action==='changes.cleanup') {
+        } else if (message.action==='execution.resolve') {
+          if (disconnected || !selected || selected!==message.entryId || message.instance!==state.instance ||
+              !state.session?.recovery?.some(item=>item.holder===message.holder && item.version===message.version))
+            throw new Error('待核对目标已变化，请刷新会话')
+          try {await request(message)} finally {await refresh(true)}
+        } else if (message.action==='inbox.respond'||message.action==='delegation.control'||message.action==='changes.merge'||message.action==='changes.cleanup') {
           if (disconnected || !selected || selected!==message.runId || message.instance!==state.instance)
             throw new Error('协作已变化，请重新选择')
           await request(message)

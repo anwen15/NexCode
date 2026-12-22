@@ -606,3 +606,78 @@ test('V2-03 取消等待原生中断、前台结束和子进程退出，不接�
   await assert.rejects(p.done,/取消/)
   assert.deepEqual(events.slice(-4),['cancel-requested','interrupt','foreground-ended','closed'])
 })
+
+function supervisedTurn(t,options) {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const p=protocolProbe(t,options)
+  let kills=0
+  p.child.kill=()=>{kills++}
+  p.send(initialized)
+  p.thread()
+  p.send({id:3,result:{turn:{id:'t'}}})
+  const message=(id,phase='commentary')=>p.send({method:'item/completed',
+    params:{threadId:'th',turnId:'t',item:{type:'agentMessage',id,text:'ok',phase}}})
+  const complete=()=>{
+    message('final','final_answer')
+    p.send({method:'turn/completed',params:{threadId:'th',turn:{id:'t',status:'completed'}}})
+    return p.done
+  }
+  return {...p,message,complete,kills:()=>kills,tick:ms=>t.mock.timers.tick(ms)}
+}
+
+test('长任务持续进展超过十分钟，静默后只读核对，不重开轮次',async t=>{
+  const p=supervisedTurn(t)
+  for (let i=0;i<30;i++) {p.tick(60000);p.message('m'+i)}
+  assert.deepEqual(p.packets.map(m=>m.method),['initialize','initialized','thread/start','turn/start'])
+  p.tick(599999)
+  p.send({method:'item/agentMessage/delta',params:{threadId:'th',turnId:'t',delta:'text'}})
+  p.tick(599999)
+  assert.equal(p.packets.length,4)
+  p.send({method:'item/started',params:{threadId:'th',turnId:'other',item:{id:'foreign',type:'commandExecution'}}})
+  p.tick(1)
+  const first=p.packets.at(-1)
+  assert.equal(first.method,'thread/read')
+  assert.deepEqual(first.params,{threadId:'th',includeTurns:false})
+  p.send({id:first.id,result:{thread:{id:'th',status:{type:'active'}}}})
+  p.tick(600000)
+  const second=p.packets.at(-1)
+  assert.notEqual(second.id,first.id)
+  p.message('fresh')
+  p.send({id:second.id,error:{code:-1}})
+  p.tick(15001)
+  assert.equal(await p.complete(),'ok')
+  p.tick(700000)
+  assert.equal(p.kills(),0)
+  assert.equal(p.packets.filter(a=>a.method==='turn/start').length,1)
+})
+
+for (const mode of ['no-reply','idle','other-thread','error']) test('静默查询不能证明原轮次完成 '+mode,async t=>{
+  const p=supervisedTurn(t)
+  p.tick(600000)
+  assert.equal(p.kills(),0)
+  const {id}=p.packets.at(-1)
+  if (mode==='no-reply') p.tick(15000)
+  else if (mode==='error') p.send({id,error:{code:-1}})
+  else p.send({id,result:{thread:{id:mode==='idle'?'th':'other',status:{type:mode==='idle'?'idle':'active'}}}})
+  await assert.rejects(p.done,{code:'EXECUTION_UNCERTAIN'})
+  assert.equal(p.packets.filter(a=>a.method==='turn/start').length,1)
+})
+
+test('取消独立计时，迟到活动和查询回执不延长排空期限',async t=>{
+  const controller=new AbortController()
+  const p=supervisedTurn(t,{signal:controller.signal})
+  p.child.stdin.removeAllListeners('end')
+  p.tick(600000)
+  const {id}=p.packets.at(-1)
+  controller.abort()
+  assert.equal(p.packets.at(-1).method,'turn/interrupt')
+  p.tick(29000)
+  p.send({id,result:{thread:{id:'th',status:{type:'active'}}}})
+  p.message('late')
+  p.tick(1000)
+  p.tick(5000)
+  assert.equal(p.kills(),1)
+  p.tick(5000)
+  await assert.rejects(p.done,{code:'EXECUTION_UNCERTAIN'})
+  p.child.emit('close',1)
+})

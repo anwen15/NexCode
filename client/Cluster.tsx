@@ -29,7 +29,7 @@ export function Cluster({ run, expert, chosen, review, disconnected, select, tog
       : run.cluster?.roles.some((r) => r.kind === 'worker' && r.taskId === id && r.state === 'active'))
   const active = workers.some((t) => lit(t.id))
   const files = expert ? [] : run.changes?.items.filter((item) => item.patch) || []
-  const motion = paused ? '恢复集群动画' : '暂停集群动画，任务继续执行'
+  const motion = paused ? '恢复动画' : '暂停动画'
   return (
     <div className={expert ? 'top-cluster' : 'cluster-rail'}>
       <section

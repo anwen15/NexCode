@@ -398,6 +398,49 @@ test('6 用户介入只带走已确认内容，拒绝共享其他任务的私有
   assert.throws(()=>x.send({...steer,requestId:'late'}),/派发已变化/)
 })
 
+test('换人后答疑续派只接收跨任期仍有效的修正，本地指令不传给答疑者',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const gates=[Promise.withResolvers(),Promise.withResolvers()]
+  let resumed,reply
+  x.adapter.execute=async(task,inputs,{memory,handoff,onReady})=>{
+    await delay(2)
+    memory.open(randomUUID(),'turn')
+    if (task.replyTo) {reply=task.prompt;return JSON.stringify({action:'reply',answer:'按要求执行'})}
+    if (task.coordinator) return task.round?accepted:initial
+    if (task.resumed) {resumed=task;return 'done'}
+    if (task.account==='gamma') handoff.confirm(handoff.claim().ack)
+    onReady(async()=>{})
+    await gates[task.account==='beta'?0:1].promise
+    if (task.account==='beta') {await handoff.save(checkpoint);throw exhausted()}
+    return JSON.stringify({action:'ask',to:'coordinator',question:'范围？',progress:'已准备'})
+  }
+  const id=dynamicRun(x)
+  const worker=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks.find(t=>t.id==='read')
+  async function steer(text,correction) {
+    const {dispatchId,sessionId}=worker()
+    const result=x.send({action:'submit',kind:'steer',id,taskId:'read',dispatchId,sessionId,instance:x.db.ownerId,
+      expectedPolicyVersion:1,requestId:randomUUID(),text,correction})
+    await until(()=>x.db.get('SELECT 1 FROM role_corrections WHERE message_ref=?',result.turnId))
+  }
+  try {
+    await until(()=>worker()?.canSteer)
+    await steer('保留共享修正')
+    await steer('废弃共享修正')
+    gates[0].resolve()
+    await until(()=>worker()?.account==='gamma' && worker()?.canSteer)
+    await steer('替补私有修正',{visibility:'local',supersedes:2})
+    gates[1].resolve()
+    await until(()=>x.inspect(id).state!=='running')
+    assert.equal(x.inspect(id).state,'completed',JSON.stringify(x.inspect(id).tasks.map(t=>t.error)))
+    assert.equal(resumed.account,'gamma')
+    assert.match(resumed.prompt,/保留共享修正.*替补私有修正/)
+    assert.doesNotMatch(resumed.prompt,/废弃共享修正/)
+    assert.doesNotMatch(reply,/共享修正|私有修正/)
+    assert.doesNotMatch(resumed.resumePrompt,/共享修正|私有修正/)
+  } finally {for(const gate of gates) gate.resolve()}
+})
+
 test('V2-02 追加提案期间原池授权被替换，拒绝整批追加且保留已有交付',async t=>{
   const x=await setup(t)
   x.set('beta')
@@ -834,7 +877,7 @@ test('v8 升级保留固定账号历史，默认不自动授权现有账号',asy
       toV14(x.db.db)
       x.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
       x.restart()
-      assert.equal(x.db.get('PRAGMA user_version').user_version,16)
+      assert.equal(x.db.get('PRAGMA user_version').user_version,17)
       assert.deepEqual(x.inspect(id),old)
       assert.equal(members(x.db,x.project).length,0)
       assert.throws(()=>x.start(),/为空/)
@@ -1159,7 +1202,7 @@ test('V2-05 v15 单跳确认及历史介入原样迁移，重开不重复授权'
   toV15(x.db.db)
   for (let n=0;n<2;n++) {
     x.restart()
-    assert.equal(x.db.get('PRAGMA user_version').user_version,16)
+    assert.equal(x.db.get('PRAGMA user_version').user_version,17)
     assert.equal(x.db.get('PRAGMA foreign_key_check'),undefined)
     assert.deepEqual(x.db.get(select),before)
     assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,1)

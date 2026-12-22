@@ -1724,8 +1724,29 @@ dialog:has(.appearance) {
   font-size: 12px;
   color: var(--muted);
 }
+.external-report {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow: auto;
+}
 .inbox.waiting {
   border-color: var(--warning-line);
+}
+.stop-review {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.stop-review p {
+  margin: 0;
+}
+.stop-review textarea {
+  display: block;
+  margin-top: 6px;
+}
+.stop-review label {
+  font-size: 13px;
 }
 @keyframes beam {
   0% {

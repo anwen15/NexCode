@@ -33,7 +33,7 @@ type ToolCall =
 type CodexError = {codexErrorInfo?:unknown}
 type WorkerPacket = Packet & {
   result?:{
-    userAgent?:unknown;cwd?:unknown;thread?:{id:string;cwd?:unknown};turn?:{id:string};turnId?:string
+    userAgent?:unknown;cwd?:unknown;thread?:{id:string;cwd?:unknown;status?:{type:string}};turn?:{id:string};turnId?:string
     sandbox?:{type:string;networkAccess?:boolean};approvalPolicy?:string;model?:unknown;reasoningEffort?:unknown
   }
   params?: (ToolCall|{tool?:never}) & {
@@ -322,25 +322,49 @@ function runWorker(account:string,prompt:string,
     const write = (packet:object) => child.stdin.write(JSON.stringify(packet) + '\n')
     const uncertain = () => Object.assign(new Error('Codex 执行中断，需核对进程状态'), { code:'EXECUTION_UNCERTAIN' })
     const exhausted = () => Object.assign(new Error('Codex 已确认额度耗尽，未交付最终报告'),{code:'USAGE_LIMIT'})
-    let closeTimer:NodeJS.Timeout|undefined
-    const timer = setTimeout(() => {
-      if (!finished) end(started ? uncertain() : new Error('Codex 启动超时，任务正文未发送'))
-      // A kill request is not exit evidence. Hand unresolved processes to Host reconciliation.
-      closeTimer=setTimeout(()=>{
+    // Startup and interruption have deadlines. An active turn has no wall-clock limit.
+    const startupMs=60_000, silenceMs=600_000, probeMs=15_000, interruptMs=30_000, closeMs=5000
+    let timer:NodeJS.Timeout, probeId:string|undefined
+    function arm(ms:number,action:()=>void) {
+      clearTimeout(timer)
+      timer=setTimeout(action,ms)
+    }
+    function forceClose() {
+      // A kill request is not proof that the process or its tools stopped.
+      if (started) failure=uncertain()
+      arm(closeMs,()=>{
         pending?.reject(new Error('介入回执未知'))
         reject(uncertain())
-      },5000)
-      child.kill()
-    },600_000)
+      })
+      try { child.kill() } catch { /* Wait for close, otherwise retain the claim. */ }
+    }
+    function checkSilence() {
+      if (finished || stopping || !turnId) return
+      probeId='status:'+String(++nextId)
+      arm(probeMs,()=>end(uncertain()))
+      try { write({id:probeId,method:'thread/read',params:{threadId,includeTurns:false}}) }
+      catch {end(uncertain())}
+    }
+    function activity() {
+      if (finished || stopping || signal?.aborted) return
+      probeId=undefined
+      arm(silenceMs,checkSilence)
+    }
+    arm(startupMs,()=>{
+      end(new Error('Codex 启动超时，任务正文未发送'))
+      forceClose()
+    })
     function end(error?:NodeJS.ErrnoException|null) {
       if (finished) return
       finished = true
       failure = error ?? undefined
+      arm(closeMs,forceClose)
       child.stdin.end()
     }
     function interrupt() {
       if (stopping || finished || !turnId) return
       stopping=true
+      arm(interruptMs,()=>end(uncertain()))
       onRotating?.()
       interruptId=++nextId
       emit({kind:'interrupt'})
@@ -352,7 +376,8 @@ function runWorker(account:string,prompt:string,
         emit({kind:'cancel-requested'})
         revoke()
         if (!started) end(new Error('已取消，任务正文未发送'))
-        else interrupt()
+        else if (turnId) interrupt()
+        else arm(interruptMs,()=>end(uncertain()))
       } catch {end(uncertain())}
     }
     signal?.addEventListener('abort',cancel,{once:true})
@@ -411,6 +436,7 @@ function runWorker(account:string,prompt:string,
         const local=!revoked && method==='item/tool/call' && !params?.namespace && threadId && turnId &&
           params?.threadId===threadId && params.turnId===turnId
         if (local && !stopping && !saving) {
+          activity()
           try { verifyAccess() }
           catch (cause) {
             if (asError(cause).code?.startsWith('ERR_SQLITE')) return end(uncertain())
@@ -508,6 +534,14 @@ function runWorker(account:string,prompt:string,
         onLimitsChanged?.()
         return
       }
+      if (typeof id==='string' && id.startsWith('status:')) {
+        if (id!==probeId || stopping) return
+        probeId=undefined
+        if (error || result?.thread?.id!==threadId || result?.thread?.status?.type!=='active')
+          return end(uncertain())
+        activity()
+        return
+      }
       if (pending && id === pending.id) {
         if (error) pending.reject(Object.assign(new Error('Codex 拒绝介入'), { rejected:true }))
         else if (turnId && result?.turnId === turnId) {
@@ -572,12 +606,14 @@ function runWorker(account:string,prompt:string,
         expectedReply=3
         emit({kind:'sending'})
         started = true
+        arm(startupMs,()=>end(uncertain()))
         write({ id:3, method:'turn/start', params:{ threadId, input:input(prompt) } })
       } else if (id === 3) {
         expectedReply=undefined
         turnId = result?.turn?.id
         if (!threadId || typeof turnId!=='string' || !turnId.trim()) return end(uncertain())
         emit({kind:'ready'})
+        activity()
         if (signal?.aborted) interrupt()
         if (!revoked) memory.open(threadId,turnId)
         for (const packet of early.splice(0)) receive(packet)
@@ -594,6 +630,8 @@ function runWorker(account:string,prompt:string,
             if (completed.has(params.item.id)) return
             if (method==='item/completed') completed.add(params.item.id)
           }
+          if (method==='item/started' || method==='item/completed' || method==='thread/tokenUsage/updated' ||
+              method==='turn/plan/updated' || (method?.startsWith('item/') && method.endsWith('/delta'))) activity()
           if (params.item?.id && toolTypes.has(params.item.type)) {
             if (method==='item/started') {
               emit({kind:'tool-start',id:params.item.id})
@@ -663,7 +701,6 @@ function runWorker(account:string,prompt:string,
     child.once('close', () => {
       signal?.removeEventListener('abort',cancel)
       clearTimeout(timer)
-      clearTimeout(closeTimer)
       pending?.reject(new Error('介入回执未知'))
       try {emit({kind:'closed'})} catch {return reject(uncertain())}
       if (tools.size || background.size || saving) return reject(uncertain())

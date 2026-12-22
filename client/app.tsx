@@ -30,6 +30,7 @@ import { Cluster } from './Cluster'
 import { PlanForm, initialPlan, planBindings } from './Plan'
 import { Accounts, Changes, Dialog, Memory, TaskPanel } from './Panels'
 import { Thread } from './Thread'
+import { useQuotaRefresh } from './useQuotaRefresh'
 import { accountKey, name, tone, workersOf, type Command, type Packet, type State } from './model'
 import './paper.css'
 
@@ -71,6 +72,7 @@ function App() {
   const strip = useRef<HTMLDivElement>(null)
   const offsets = useRef(new Map<string, number>())
   const drag = useRef<string | null>(null)
+  const pendingCursor = useRef(0)
   const request = useRef<{ action: string; id?: string; key?: string; requestId: string } | null>(null)
   const initialized = useRef(false)
   const active = mode === 'session' ? data?.session : null
@@ -110,10 +112,13 @@ function App() {
   const key = viewKey(selected)
   const draft = drafts[key] || ''
   const locked = pending || !!paused || !!data?.archived
+  const quota = useQuotaRefresh(data, modal === 'accounts' || mode === 'plan', locked || auth)
   const canSteer = worker?.canSteer && data?.workerInput && !!worker.dispatchId && !!worker.sessionId
   const writable = !!canSteer && steering === key
-  const pendingItems =
-    run?.status === 'running' && !data?.archived ? run.inbox?.filter((i) => i.state === 'user').length || 0 : 0
+  const pendingItems = data?.archived ? 0 :
+    (active?.recovery?.length ?? 0) +
+    (run?.status === 'running' ? run.inbox?.filter((i) => i.state === 'user').length || 0 : 0) +
+    (run?.delegations?.filter((d) => d.pending).length || 0)
   const mainReady = active ? !!active.account && !data?.busy : true
   const enabled = selected !== null && !locked && (worker ? writable : !selected && mainReady)
   const accounts = data?.live
@@ -167,6 +172,10 @@ function App() {
     }
     if (packet.importProgress) {
       notify(packet.importProgress)
+      return
+    }
+    if (packet.quotaResult) {
+      quota.finish(packet.quotaResult)
       return
     }
     if (packet.accountResult) {
@@ -236,8 +245,12 @@ function App() {
     if (expert) revealPane()
   }, [expert, selected, panes, narrow, side, showNav])
   useLayoutEffect(() => {
-    if (jump)
-      strip.current?.querySelector('.selected .waiting')?.scrollIntoView({ block: 'center', inline: 'nearest' })
+    if (!jump) return
+    const waiting = [...(strip.current?.querySelectorAll('.selected .waiting') || [])]
+    if (!waiting.length) return
+    const target = waiting[pendingCursor.current % waiting.length]
+    pendingCursor.current = (pendingCursor.current + 1) % waiting.length
+    target.scrollIntoView({ block: 'center', inline: 'nearest' })
   }, [jump])
   useLayoutEffect(() => {
     const area = input.current
@@ -401,6 +414,7 @@ function App() {
   function suggest(text: string) {
     if (locked) return
     const k = viewKey('')
+    if ((drafts[k] || '').split('\n').some((line) => line.trim() === text)) return
     if ((drafts[k]?.length || 0) + text.length > 7999) {
       report('内容过长，请先缩短草稿。')
       return
@@ -933,7 +947,7 @@ function App() {
           )}
           <div className="spacer" />
           <i className={paused ? 'offline' : ''} />
-          {paused ? 'Runtime 已断开' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
+          {paused ? 'Runtime 已断开' : active?.recovery?.length ? '执行待核对' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
           <span>{!data.live ? '离线演示' : data.acp?.bindings.length ? 'Codex · ACP' : 'Codex'}</span>
         </div>
       </main>
@@ -955,7 +969,7 @@ function App() {
             <AppearanceSettings {...appearance} />
           ) : modal === 'accounts' ? (
             <Accounts state={data} busy={auth || !!paused || pending} authorizing={auth} notice={notice} send={send}
-              localLogin={localLogin} imported={imported} />
+              quota={quota} localLogin={localLogin} imported={imported} />
           ) : modal === 'changes' ? (
             run?.changes && (
               <Changes run={run} repo={repo} instance={data.instance} send={send} disabled={locked} />

@@ -1,5 +1,8 @@
 import type { Store } from './store.js'
 import type { TaskSpec } from './domain.js'
+import { checkBinding } from './accounts.js'
+import { hasAccess } from './pool.js'
+import { verifyRules } from './memory-store.js'
 
 export const authoritySchema=`
 CREATE TABLE role_authority(
@@ -167,4 +170,23 @@ export function corrections(db:Store,run:string,role:string) {
   const removed=new Set(rows.map(r=>r.supersedes))
   const active=rows.filter(r=>!removed.has(r.sequence) && r.visibility!=='withdrawn')
   return {through:rows.at(-1)?.sequence??0,active,restricted:active.some(r=>r.visibility!=='shared'||r.state!=='steered')}
+}
+
+// A question resumes on its original account. A replacement may inherit shared corrections only.
+export function effectiveCorrections(db:Store,project:string,run:string,role:string,dispatch:string) {
+  const notes=corrections(db,run,role).active
+  for (const origin of new Set(notes.map(n=>n.origin_dispatch))) {
+    if (origin===dispatch) continue
+    const source=db.get<{key:string;local:number}>(`SELECT p.agent||':'||p.account AS key,
+      (p.phase='question' AND p.agent=d.agent AND p.account=d.account) AS local
+      FROM dispatches p JOIN dispatches d USING(run_id,task_id)
+      WHERE p.run_id=? AND p.dispatch_id=? AND d.dispatch_id=?`,run,origin,dispatch)
+    if (!source || !hasAccess(db,origin)) throw new Error('修正来源授权已失效')
+    checkBinding(db,source.key,{runId:run})
+    verifyRules(db,project,origin)
+    if (!source.local && notes.some(n=>n.origin_dispatch===origin && n.visibility!=='shared'))
+      throw new Error('修正无共享许可，暂停恢复')
+  }
+  if (notes.some(n=>n.state!=='steered')) throw new Error('修正尚未确认，暂停恢复')
+  return notes.map(({input,sequence})=>({input,sequence}))
 }

@@ -83,7 +83,7 @@ export function AccountImportForm({ state, send, localLogin, imported }: {
       <div className="row between">
         <strong>导入账号</strong>
         <button onClick={() => send({ action: 'account.detect' })} disabled={!localLogin} aria-label="重新检测本机登录">
-          <RefreshCw />重新检测
+          <RefreshCw />重新检测登录
         </button>
       </div>
       <small>{!localLogin ? '正在检测本机登录…' : {

@@ -182,6 +182,20 @@ export function readAccepted(db:Store,project:string,ref:ArtifactRef) {
   return contentOf(a)
 }
 
+// An independent review is a separate candidate on an already reported source.
+// It cannot rewrite the report, replace local test evidence or contribute patch votes.
+export function stageDelegatedReview(db:Store,id:string,source:ArtifactRef,body:string) {
+  const row=db.get(`SELECT 1 FROM delegations WHERE id=? AND project_id=? AND run_id=? AND source_id=?
+    AND source_version=? AND cancelled=0 AND (terminal IS NULL OR (state='evidence' AND terminal='completed'))`,
+    id,source.projectId,source.runId,source.artifactId,source.version)
+  const current=currentReport(db,source.runId,source.taskId)
+  if (!row || !matches(current,source) || !body.trim() || !body.isWellFormed() || Buffer.byteLength(body)>65536 ||
+      db.get("SELECT 1 FROM artifacts WHERE run_id=? AND task_id=? AND slot='test-result'",source.runId,source.taskId))
+    throw new Error('复核来源或候选已变化')
+  readAccepted(db,source.projectId,source)
+  return reference(append(db,producer(db,source.dispatchId),'test-result',body,1,hash(body)))
+}
+
 export function backfillArtifacts(db:Store) {
   const rows=db.all<{dispatch_id:string;version:number;output:string;payload_digest:string;phase:string;status:string;copies:number}>(`
     SELECT r.*,d.phase,t.status,count(*) OVER (PARTITION BY d.run_id,d.task_id) copies FROM legacy_reports r

@@ -15,10 +15,11 @@ import { recoverySchema } from './memory-store.js'
 import { handoffSchema } from './handoff.js'
 import { artifactSchema, backfillArtifacts } from './artifacts.js'
 import { executionSchema } from './execution.js'
+import { delegationSchema } from './delegations.js'
 
 type SqlRow = Record<string,SQLOutputValue>
 
-const schemaVersion = 16
+const schemaVersion = 17
 const changesSchema = 'CREATE TABLE changes(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), body TEXT NOT NULL)'
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
@@ -202,7 +203,7 @@ function migrate(store: Store) {
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema,executionSchema,artifactSchema,authoritySchema][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema,executionSchema,artifactSchema,authoritySchema,delegationSchema][n - 1])
       if (n===16) migrateAuthority(store)
       if (n===15) backfillArtifacts(store)
       if (n === 2) {

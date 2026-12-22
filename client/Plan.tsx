@@ -1,13 +1,21 @@
 import { FolderOpen, GitBranch, Plus } from 'lucide-react'
 import { accountKey, duration, name, type State, type Send, type Binding } from './model'
 
-type Choice = { key: string; budget: Record<string, number> }
+type Choice = {
+  key: string
+  budget: Record<string, number>
+  budgets?: Record<string, Record<string, number>>
+}
 export type Plan = {
   dynamic: boolean
   review: boolean
   files?: string
   handoff?: string
   choices: Record<string, Choice>
+  preservedChoices?: {
+    fixed: Record<string, Choice>
+    dynamic: Record<string, Choice>
+  }
 }
 function acpKey(binding:{accountId:string;bindingVersion:number}) {
   return 'claude-acp:'+binding.accountId+':'+binding.bindingVersion
@@ -85,8 +93,32 @@ export function PlanForm({
   send: Send
 }) {
   const pool = state.managedAccounts?.filter((a) => a.poolWeight > 0) || []
+  const hasCodexAccount = state.managedAccounts?.some(
+    (a) => state.accounts.includes(a.account) && a.health === 'signed-in' && a.state === 'enabled'
+  )
   const set = (part: Partial<Plan>) => update({ ...plan, ...part })
-  const assign = (id: string, choice: Choice) => set({ choices: { ...plan.choices, [id]: choice } })
+  const assign = (id: string, choice: Choice) => {
+    const previous = plan.choices[id]
+    const budgets = { ...(previous?.budgets || {}) }
+    if (previous?.key) budgets[previous.key] = previous.budget
+    const budget = choice.key ? budgets[choice.key] || choice.budget : choice.budget
+    set({ choices: { ...plan.choices, [id]: { ...choice, budget, budgets } } })
+  }
+  function switchMode(dynamic: boolean) {
+    if (plan.dynamic === dynamic) return
+    const current = plan.dynamic ? 'dynamic' : 'fixed'
+    const target = dynamic ? 'dynamic' : 'fixed'
+    const preservedChoices = {
+      ...(plan.preservedChoices || { fixed: {}, dynamic: {} }),
+      [current]: plan.choices
+    }
+    update({
+      ...plan,
+      dynamic,
+      choices: preservedChoices[target] || {},
+      preservedChoices
+    })
+  }
   async function addRepo() {
     const path = await window.nex.choose('repository')
     if (!path) return
@@ -109,9 +141,7 @@ export function PlanForm({
             <button
               key={v}
               aria-pressed={plan.dynamic === !!i}
-              onClick={() => {
-                if (plan.dynamic !== !!i) update({ ...initialPlan, dynamic: !!i })
-              }}
+              onClick={() => switchMode(!!i)}
             >
               {v}
             </button>
@@ -208,13 +238,12 @@ export function PlanForm({
       {state.live && (
         <>
           <button className="soft" onClick={accounts}>
-            项目账号池 · {pool.length} 个账号
+            {pool.length ? '项目账号池 · ' + pool.length + ' 个账号' : '添加或管理账号'}
           </button>
-          {!plan.dynamic && state.acp?.reason && <p className="muted">{state.acp.name} 暂不可用 · {state.acp.reason}</p>}
-          <p className="muted">
-            请逐项选择账号。预算按百分点填写，固定账号可留空。自动分配样本不足时需提供上界。上界加余量不能超过
-            100。
-          </p>
+          {!plan.dynamic && state.acp?.reason && !hasCodexAccount && (
+            <p className="muted">{state.acp.name} 暂不可用 · {state.acp.reason}</p>
+          )}
+          <p className="muted">请选择执行账号。预算是可选的，只有需要限制额度时才填写。</p>
         </>
       )}
       {roles(state, plan).map((task, i) => {
@@ -261,7 +290,9 @@ export function PlanForm({
               )}
             </div>
             <p>{task.prompt}</p>
-            {!plan.dynamic && <small>上游报告　{state.plan[i].dependsOn?.join('、') || '无'}</small>}
+            {!plan.dynamic && state.plan[i].dependsOn?.length ? (
+              <small>上游报告　{state.plan[i].dependsOn.join('、')}</small>
+            ) : null}
             {stale && <p className="warn">账号绑定或项目池已变化，请重新选择执行账号。</p>}
             {automatic && <p className="muted">候选账号　{pool.map((a) => a.account).join('、')}</p>}
             {account && (account.quota?.expired || account.quota?.unavailable || !windows.length) && (

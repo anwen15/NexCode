@@ -6,7 +6,7 @@ type Scoped = { projectId?:string }
 type AccountAction = {account:string; expected:Expected}
 type ReadState = { action:'state'; plan:Plan; id?:string|null; ownerId?:string|null; revision?:number }
 type Submit = {action:'submit'} & SubmitRequest
-type ClientAction = Extract<DesktopCommand,{action:'memory.set'|'changes.merge'|'changes.cleanup'|'repository.add'|'inbox.respond'}>
+type ClientAction = Extract<DesktopCommand,{action:'memory.set'|'changes.merge'|'changes.cleanup'|'repository.add'|'inbox.respond'|'delegation.control'|'execution.resolve'}>
 export type HostCommand = Scoped & (
   | ClientAction
   | Submit

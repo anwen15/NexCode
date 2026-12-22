@@ -72,6 +72,8 @@ test('V2-04 乱序、重复、缺片、替换、跨项目与测试结果验收',
   assert.deepEqual(commit(),{dispatchId:id,reportVersion:2})
   assert.deepEqual(commit(),{dispatchId:id,reportVersion:2})
   assert.throws(()=>settle(db,id,'替换',null,'ended',{submission:2,testResult}),/CONFLICT/)
+  assert.throws(()=>settle(db,id,final,null,'ended',{submission:2}),/CONFLICT/)
+  assert.throws(()=>settle(db,id,final,null,'ended',{submission:2,testResult:{...testResult,contentRef:'wrong'}}),/CONFLICT/)
   assert.equal(db.get('SELECT count(*) n FROM acceptance').n,2)
   assert.equal(db.get("SELECT count(*) n FROM events WHERE kind='task.completed'").n,1)
   assert.equal(readAccepted(db,project,ref),final)

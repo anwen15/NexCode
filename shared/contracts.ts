@@ -100,7 +100,21 @@ export type Target = {
   state: string
   patch?: string
 }
+export type Delegation = {
+  id: string; revision: number; service: string; taskId: string; state: string
+  reserved: number; charged: number | null; deadline: number; canQuery: boolean; canCancel: boolean
+  expiresAt: number; canAccept: boolean; canReview: boolean; canDiscard: boolean
+  canRebind: boolean; canReconcile: boolean; authorizationRequired: boolean; epoch: number
+  pending?: 'input' | 'auth' | 'review'; report?: string
+}
+export type RecoveryTarget = {
+  holder: string; version: string; kind: 'dispatch' | 'turn'; taskId: string | null
+  agent: string; account: string; lastEventAt: number | null; startedAt: number | null
+  unresolved: string[]
+}
 export type Session = Entry & {
+  recovery?: RecoveryTarget[]
+  delegations?: Delegation[]
   account?: string
   messages: Message[]
   eventSequence?: number
@@ -226,6 +240,7 @@ export type Packet = {
   waitingForHost?: string
   accepted?: string
   requestId?: string
+  quotaResult?: { requestId: string; error?: string }
   accountResult?: string
   accountFailed?: boolean
 }
@@ -252,6 +267,9 @@ type Submit = { action: 'submit'; text: string; policyVersion: number; revision:
 )
 export type Command =
   | Submit
+  | { action: 'execution.resolve'; entryId: string; holder: string; version: string; evidence: string }
+  | { action: 'delegation.control'; runId: string; id: string; revision: number; epoch: number
+      operation: 'query' | 'cancel' | 'input' | 'accept' | 'review' | 'discard' | 'rebind' | 'reconcile' }
   | { action: 'select'; id: string }
   | { action: 'archive' | 'restore'; expectedPolicyVersion: number }
   | { action: 'account'; operation: AccountOperation; account: string; accountId?: string; bindingVersion: number;

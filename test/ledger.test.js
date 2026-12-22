@@ -277,6 +277,50 @@ for(const sent of [false,true]) test('V2-00 '+(sent?'开轮断线保留占用和
   assert.equal(x.db.get('SELECT count(*) n FROM dispatches').n,1)
 })
 
+test('长任务失联后只查状态，桌面核对释放原占用，已发生费用独立保留',async t=>{
+  isolate(t)
+  const x=await fixture(t)
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const packets=[]
+  child.stdin.on('data',data=>packets.push(JSON.parse(data)))
+  child.stdin.on('end',()=>child.emit('close',0))
+  t.mock.method(childProcess,'spawn',()=>child)
+  t.mock.timers.enable({apis:['setTimeout']})
+  x.adapter.execute=runCodex
+  const run=x.start('silence')
+  await until(()=>packets.length>0)
+  const send=p=>child.stdout.write(JSON.stringify(p)+'\n')
+  send({id:1,result:{userAgent:'nexcode/0.179.0'}})
+  send({id:2,result:{cwd:packets.at(-1).params.cwd,model:'test-model',reasoningEffort:'medium',
+    thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send({id:3,result:{turn:{id:'turn'}}})
+  for (let i=0;i<12;i++) {
+    t.mock.timers.tick(60000)
+    send({method:'item/completed',params:{threadId:'th',turnId:'turn',item:{id:'p'+i,type:'agentMessage',text:'ok',phase:'commentary'}}})
+  }
+  assert.equal(packets.at(-1).method,'turn/start')
+  send({method:'item/started',params:{threadId:'th',turnId:'turn',item:{id:'tool',type:'commandExecution'}}})
+  t.mock.timers.tick(600000)
+  assert.equal(packets.at(-1).method,'thread/read')
+  t.mock.timers.tick(15000)
+  await until(()=>x.inspect(run).tasks[0].status==='uncertain')
+  const state=x.send({action:'state',id:run,plan:{tasks:[{id:'test',account:'alpha',prompt:'test'}]}})
+  const [target]=state.session.recovery
+  assert.ok(target.lastEventAt)
+  assert.ok(target.unresolved.includes('tool'))
+  assert.equal(target.holder,state.session.tasks[0].dispatchId)
+  assert.equal(x.balance().reserved,3)
+  const cmd={action:'execution.resolve',entryId:run,instance:state.instance,holder:target.holder,
+    version:target.version,requestId:'check',evidence:'原进程已退出且工具已结束'}
+  const result=x.send(cmd)
+  assert.deepEqual(x.send(cmd),result)
+  assert.equal(x.balance().pending,12)
+  assert.equal(x.balance().reserved,0)
+  assert.equal(x.inspect(run).state,'failed')
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+  assert.equal(packets.filter(p=>p.method==='turn/start').length,1)
+})
+
 test('外部停止未知时保留预留和待核对量，确认停止后不误清未入账部分',async t=>{
   const x=await fixture(t)
   x.adapter.execute=async()=>{throw Object.assign(new Error('unknown'),{code:'EXECUTION_UNCERTAIN'})}

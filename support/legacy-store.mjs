@@ -1,7 +1,12 @@
 import { handoffSchema } from '../dist/backend/src/handoff.js'
 
 // Isolated fixtures only. Restore the previous one-transfer-per-role constraint.
+export function toV16(db) {
+  db.exec('DROP TABLE delegation_artifacts; DROP TABLE delegations; PRAGMA user_version=16;')
+}
+
 export function toV15(db) {
+  toV16(db)
   db.exec(`ALTER TABLE handoffs RENAME TO v16_handoffs;
     ${handoffSchema.slice(handoffSchema.indexOf('CREATE TABLE handoffs'))}
     INSERT INTO handoffs SELECT id,run_id,task_id,role,source,original,source_identity,source_scope,target,cause,state,

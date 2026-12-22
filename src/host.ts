@@ -1,4 +1,6 @@
 import { ACP_AGENT, type AcpInstallation } from './acp.js'
+import { Delegations } from './delegations.js'
+import type { ReviewService } from './a2a.js'
 import { permits, recordCorrection, recoverAuthority, corrections, roleOf, authority, changeAuthority } from './authority.js'
 import type { Control, Plan, RunPlan, RunRow, TaskRow, TaskSpec, AccountRow, TurnRow, ChatTurn, SubmitRequest, DispatchRow } from './domain.js'
 import type { Account, State } from '../shared/contracts.js'
@@ -6,6 +8,7 @@ import { failure, taskOf } from './domain.js'
 import type { HostCommand } from './protocol.js'
 import { developmentPlan, openTree, finishTree, reviewInput, changeCommand, repositoryRoot } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
+import { userInfo } from 'node:os'
 import { Preflight, type Check, type ProbeResult } from './preflight.js'
 import { Store, digest } from './store.js'
 import { getAgent, registerAcp, checkCapabilities, type AgentAdapter, type Steer, type HandoffPort, type WorkspacePort } from './agents.js'
@@ -19,15 +22,15 @@ import { authorizeHandoff, handoffChannel, prepareStandby } from './handoff.js'
 import { memoryChannel } from './mem.js'
 import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
 import { type AccountTarget, bindAcpAccount, accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts, managedAccounts,
-  checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
+  accountClaims, checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
 import { baselines, repositories, configure, policy, pinExecutionDirectory } from './projects.js'
 import { snapshotOf, readObservation, type QuotaSnapshot } from './quota.js'
 import { quote, startBudget, matchProfile, confirmBudget, waitingForQuota } from './ledger.js'
 import { budgetOf } from './estimation.js'
 import { authorizePool, changeMember, choose, evaluate, hasAccess, leadTask, members,
   poolVersion, protectLead, recordDecision, revokedDispatches } from './pool.js'
-import { createRun, getRun, claim, deferForQuota, prepare, control, settle, advance, type QueueWait } from './runs.js'
-import { createTurn, prepareTurn, finishTurn, turnEvent, snapshot, inspect } from './sessions.js'
+import { createRun, getRun, claim, deferForQuota, prepare, control, settle, advance, resolveDispatch, type QueueWait } from './runs.js'
+import { createTurn, prepareTurn, finishTurn, turnEvent, snapshot, inspect, recoveryTargets, resolveTurn } from './sessions.js'
 
 type Identity = {agent:string; account:string}
 type Quota = QuotaSnapshot
@@ -37,11 +40,13 @@ export type HostOptions = {
   dir?:string
   live?:boolean
   acp?:AcpInstallation
+  a2a?:ReviewService
   resolveAgent?:(name:string)=>AgentAdapter
   onFatal?:(error:unknown)=>void
 }
 
 export class RuntimeHost {
+  readonly delegations:Delegations
   readonly db: Store
   readonly live: boolean
   private readonly acp?:ReturnType<typeof registerAcp>
@@ -63,7 +68,7 @@ export class RuntimeHost {
   scheduled?:NodeJS.Immediate|null
   closed=false
 
-  constructor({ dir, live = false, acp, resolveAgent = live ? getAgent : resolveDemoAgent, onFatal }: HostOptions = {}) {
+  constructor({ dir, live = false, acp, a2a, resolveAgent = live ? getAgent : resolveDemoAgent, onFatal }: HostOptions = {}) {
     const pilot=live && acp ? registerAcp(acp) : undefined
     this.acp=pilot
     this.db = new Store(dir)
@@ -71,10 +76,12 @@ export class RuntimeHost {
     this.resolve = pilot ? name=>name===pilot.name ? pilot.adapter : resolveAgent(name) : resolveAgent
     this.onFatal = onFatal
     try {
+      this.delegations=new Delegations(this.db,a2a)
       this.reconcile()
       if (pilot) this.db.write(()=>{
         for (const binding of pilot.bindings) bindAcpAccount(this.db,pilot.name,binding)
       })
+      this.delegations.recover()
     } catch (error) {this.db.close();throw error}
   }
 
@@ -118,15 +125,21 @@ export class RuntimeHost {
       view.poolVersion=poolVersion(pool)
       const weights=new Map(pool.map(m=>[m.account_id,m.weight]))
       const rows=managedAccounts(this.db)
+      const claims=accountClaims(this.db,rows)
+      // Identity hashes include the provider. A claim on any alias blocks the same verified identity.
+      const uncertain=new Set<string>()
+      if (this.acp) for (const row of rows) {
+        if (row.identity_hash && claims.get(row.account_key)?.uncertain) uncertain.add(row.identity_hash)
+      }
       const bindings=rows.flatMap(row=>{
         const [agent,account]=row.account_key.split(':')
         if (agent!==ACP_AGENT || !this.acp?.available(account) || row.state!=='enabled' || row.health!=='signed-in' ||
-            !row.identity_hash || row.operation || occupied(this.db,row.account_key)?.uncertain) return []
+            !row.identity_hash || row.operation || uncertain.has(row.identity_hash)) return []
         return [{account,accountId:row.account_id,bindingVersion:row.version}]
       })
       view.acp={agent:ACP_AGENT,name:'Claude Code · ACP',bindings,
         reason:bindings.length ? undefined : '尚未验证执行器、账号绑定与只读隔离'}
-      const managed:Account[] = listAccounts(this.db,rows.filter(r=>!r.account_key.startsWith(ACP_AGENT+':'))).map(a=>({
+      const managed:Account[] = listAccounts(this.db,rows.filter(r=>!r.account_key.startsWith(ACP_AGENT+':')),claims).map(a=>({
         ...a,poolWeight:weights.get(a.accountId) ?? 0
       }))
       view.managedAccounts = managed
@@ -150,6 +163,10 @@ export class RuntimeHost {
       }
       view.accounts = managed.filter(a=>a.agent===DEFAULT_AGENT && a.state==='enabled' &&
         a.health==='signed-in' && !['uncertain','account'].includes(a.occupancy)).map(a=>a.account)
+    }
+    if (view.session?.kind==='run') {
+      const reviews=this.delegations.view(project,view.session.id)
+      if (reviews.length) view.session.delegations=reviews
     }
     const tasks=view.session?.tasks ?? []
     const candidates=!view.archived && view.session?.status==='running' ?
@@ -445,6 +462,28 @@ export class RuntimeHost {
           LEFT JOIN turns t ON c.holder=t.turn_id LEFT JOIN sessions s ON t.session_id=s.session_id
           LEFT JOIN dispatches d ON c.holder=d.dispatch_id LEFT JOIN runs r ON d.run_id=r.run_id
           WHERE c.kind='account' OR s.project_id=? OR r.project_id=?`, project,project)
+      case 'execution.resolve': {
+        const {entryId,holder,version,evidence,instance,requestId}=message
+        if (instance!==db.ownerId || !entryId || !holder || !version) throw new Error('请重新选择原会话的待核对记录')
+        if (typeof evidence!=='string' || !evidence.trim() || evidence.length>500)
+          throw new Error('请填写 1 至 500 字的停止依据')
+        const result=db.receipt(project,action,requestId,[instance,entryId,holder,version,evidence],()=>{
+          const target=recoveryTargets(db,project,entryId).find(t=>t.holder===holder)
+          if (!target || target.version!==version || this.active.has(holder)) throw new Error('待核对目标已变化，请刷新会话')
+          const proof={holder,entryId,version,instance,evidence:evidence.trim(),operator:userInfo().username,at:Date.now()}
+          if (target.kind==='turn') resolveTurn(db,project,holder)
+          else {
+            const run=getRun(db,project,entryId)
+            resolveDispatch(db,run,holder,target.taskId!)
+            const sequence=db.event(entryId,'control.resolve',{dispatchId:holder,requestId,evidence:proof.evidence},holder)
+            db.run('UPDATE runs SET control_sequence=? WHERE run_id=?',sequence,entryId)
+            advance(db,entryId)
+          }
+          return {...proof,released:true}
+        })
+        this.wake()
+        return result
+      }
       case 'resolve-claim': {
         const { holder, evidence, requestId } = message
         const result = db.receipt(project, 'resolve-claim', requestId, [holder,evidence], () => {
@@ -454,20 +493,12 @@ export class RuntimeHost {
             checkSelection(db,message.account,message.expected)
             if (entry.kind!=='account' || !message.account || entry.account_key!==defaultAccountKey(message.account)) throw new Error('账号操作不匹配')
           }
-          if (entry.kind === 'turn') {
-            const t = db.get<TurnRow>(`SELECT t.* FROM turns t JOIN sessions s USING(session_id)
-              WHERE s.project_id=? AND t.turn_id=? AND t.state='uncertain'`, project, holder)
-            if (!t) throw new Error('无效的会话目标')
-            db.run("UPDATE turns SET state='failed',error='已确认停止，未自动重投' WHERE turn_id=?", holder)
-            db.run("UPDATE sessions SET state='idle' WHERE session_id=?", t.session_id)
-            turnEvent(db,t.session_id,holder,'turn.resolved')
-          }
+          if (entry.kind === 'turn') resolveTurn(db,project,holder)
           if (entry.kind === 'account') {
             db.run(`UPDATE managed_accounts SET state='disabled',operation=NULL,health='unknown',version=version+1
               WHERE account_key=? AND state!='removed' AND operation IS NOT NULL`,entry.account_key)
+            db.run('DELETE FROM claims WHERE holder=?',holder)
           }
-          db.run('DELETE FROM claims WHERE holder=?',holder)
-          if (entry.kind==='turn') finishEffects(db,holder,'operator-confirmed')
           return { holder, evidence, released:true }
         })
         this.wake()
@@ -510,6 +541,7 @@ export class RuntimeHost {
         return Promise.resolve().then(() => this.resolve(agent).readIdentity?.(account,lease.operation==='logout'?'identity':'full'))
           .then(finish, () => finish())
       }
+      case 'delegation.control': return this.delegations.control(project,message)
       case 'inbox.respond':
       case 'pause':
       case 'resume':
@@ -518,6 +550,7 @@ export class RuntimeHost {
       case 'cancel': {
         const result = control(db, project, message)
         if (action==='cancel') {
+          this.delegations.cancelRun(message.runId)
           for (const d of db.all<{dispatch_id:string}>("SELECT dispatch_id FROM dispatches WHERE run_id=? AND released_at IS NULL",message.runId)) {
             this.workers.delete(d.dispatch_id)
             this.stops.get(d.dispatch_id)?.abort()
@@ -562,6 +595,7 @@ export class RuntimeHost {
 
   fail(error: unknown) {
     this.closed = true
+    this.delegations.close()
     this.preflight.close()
     if (this.onFatal) this.onFatal(error)
     else throw error
@@ -951,7 +985,8 @@ export class RuntimeHost {
         const result=await this.refreshAccount(latest)
         return !result.error && !this.closed && this.active.has(id)
       }
-      handoff=handoffChannel(db,id,refresh,()=>this.workers.delete(id),()=>this.closed)
+      handoff=handoffChannel(db,id,refresh,()=>this.workers.delete(id),()=>this.closed,
+        ()=>this.delegations.references(runId))
       if (handoff && 'observe' in handoff && account) {
         const {observe}=handoff
         observerKey=account.account_id+':'+account.version
@@ -1134,6 +1169,7 @@ export class RuntimeHost {
 
   close() {
     this.closed = true
+    this.delegations.close()
     this.preflight.close()
     for (const stop of this.stops.values()) stop.abort()
     clearTimeout(this.inboxTimer)
