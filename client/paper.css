@@ -319,6 +319,21 @@ h2 {
   stroke-width: 2.4;
   margin: auto;
 }
+.loading h2 {
+  justify-content: center;
+}
+.startup-wait {
+  max-width: 380px;
+  padding: 0 20px;
+}
+.startup-wait p {
+  margin: 8px 0 12px;
+  color: var(--muted);
+  line-height: 1.8;
+}
+.startup-wait summary {
+  font-size: 12px;
+}
 .app {
   height: 100dvh;
   display: grid;
@@ -994,12 +1009,151 @@ footer {
   gap: 5px;
   overflow-wrap: anywhere;
 }
-.composer select {
-  max-width: 145px;
-  padding: 3px 7px;
-}
 .composer span svg {
   color: var(--accent);
+}
+.composer .composer-actions {
+  container-type: inline-size;
+}
+.composer .picker-trigger {
+  anchor-name: --account-trigger;
+  border: 0;
+  border-radius: 9px;
+  gap: 6px;
+  padding-inline: 8px;
+  min-width: 0;
+  max-width: min(32%, 184px);
+  color: var(--ink);
+  font-size: 13px;
+}
+.composer .picker-trigger:first-child {
+  margin-left: -4px;
+}
+.composer .picker-trigger[aria-expanded='true'] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.composer .picker-trigger span {
+  color: inherit;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.composer .picker-trigger svg {
+  color: var(--muted);
+  flex: none;
+}
+.composer .picker-trigger svg:last-child:not(:first-child) {
+  width: 13px;
+  height: 13px;
+}
+.composer .model-trigger {
+  anchor-name: --model-trigger;
+  max-width: min(38%, 215px);
+}
+.model-placeholder {
+  color: var(--muted);
+  padding-inline: 6px;
+}
+.composer .picker-menu {
+  position-anchor: --account-trigger;
+  position: fixed;
+  inset: auto;
+  bottom: calc(anchor(top) + 8px);
+  left: anchor(left);
+  position-try-fallbacks: flip-inline;
+  margin: 0;
+  padding: 6px;
+  width: min(280px, 90vw);
+  background: var(--field);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 8px 28px var(--dialog-shadow);
+  font-size: 13px;
+}
+.composer .model-menu {
+  position-anchor: --model-trigger;
+  left: auto;
+  right: anchor(right);
+  width: min(256px, 90vw);
+}
+.picker-heading {
+  padding: 2px 4px 5px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+}
+.composer .picker-heading button {
+  gap: 4px;
+  font-size: 12px;
+}
+.composer .picker-heading button svg {
+  width: 14px;
+  height: 14px;
+}
+.picker-options {
+  max-height: min(330px, 47vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.composer .picker-options button {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  gap: 9px;
+  border: none;
+  border-radius: 10px;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.picker-options button div {
+  flex: 1;
+}
+.picker-options button svg {
+  flex: none;
+  color: var(--muted);
+}
+.picker-menu small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.picker-menu > small {
+  padding: 7px 10px;
+}
+.picker-options button[aria-checked='true'] {
+  color: var(--accent);
+  font-weight: 550;
+}
+.picker-options button[aria-checked='true'] svg {
+  color: currentColor;
+}
+.picker-options button:focus-visible {
+  outline-offset: -2px;
+  background: var(--hover);
+}
+.composer .composer-actions > .send {
+  margin-left: 0;
+}
+@container (max-width: 470px) {
+  .composer .picker-trigger {
+    max-width: 29%;
+    padding-inline: 4px;
+    gap: 3px;
+  }
+  .composer .model-trigger {
+    max-width: 34%;
+  }
+  .composer .model-trigger svg:first-child {
+    display: none;
+  }
 }
 .composer .send {
   border-radius: 50%;

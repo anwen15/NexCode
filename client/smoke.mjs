@@ -323,6 +323,7 @@ async function checkAccountForm(live) {
   await first.getByText('剩余 85%').waitFor()
   await app.evaluate(() => globalThis.restoreCommands())
   await click('关闭')
+  await checkComposerPickers(state, render)
   await click('新建协作')
   await inputForPage().fill('检查项目实现与测试覆盖')
   assert.equal(await btn('发送').isEnabled(), false)
@@ -366,6 +367,62 @@ async function checkAccountForm(live) {
   assert.equal(await choices.last().locator('option').count(), 4)
   assert.equal((await live({ action: 'runs' })).length, 0)
 }
+async function checkComposerPickers(state, render) {
+  const inventory = state.managedAccounts[0].quota.inventory
+  inventory.models = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+  await render()
+  const option = name => page.getByRole('menuitemradio', { name })
+  const menu = page.getByRole('menu')
+  const draft = '梳理项目结构'
+  await inputForPage().fill(draft)
+  await click('对话账号')
+  await option(/^work/).click()
+  await click('对话账号')
+  await shot('account-picker')
+  const accountBox = await menu.boundingBox()
+  assert.ok(accountBox.x > 0 && accountBox.y > 0 &&
+    accountBox.y + accountBox.height <= (await btn('对话账号').boundingBox()).y)
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'hidden' })
+  await btn('对话模型').press('ArrowDown')
+  await option(/^默认模型/).waitFor()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  assert.equal(await btn('对话模型').innerText(), 'GPT-6.3 Astra')
+  await click('对话账号')
+  await option(/^personal/).click()
+  assert.equal(await btn('对话模型').innerText(), '默认模型')
+  await click('对话模型')
+  await page.getByText(/未获取到其他模型/).waitFor()
+  await inputForPage().click()
+  await menu.waitFor({ state: 'hidden' })
+  await click('对话账号')
+  await option(/^work/).click()
+  await click('设置')
+  await click('深色')
+  await click('关闭')
+  await resize(860, 620)
+  await click('对话模型')
+  await shot('model-picker-dark')
+  assert.equal(await option('GPT-6.3 Astra').getAttribute('aria-checked'), 'true')
+  const bounds = await menu.boundingBox()
+  assert.ok(bounds.y > 0 && bounds.x >= 0 && bounds.x + bounds.width <= 860 &&
+    bounds.y + bounds.height <= (await btn('对话模型').boundingBox()).y)
+  await page.keyboard.press('Escape')
+  inventory.models = ['gpt-6.2-sol']
+  await render()
+  await page.getByText(/当前账号已无法使用所选模型/).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  await click('对话模型')
+  await option(/^默认模型/).click()
+  assert.equal(await inputForPage().inputValue(), draft)
+  assert.equal(await btn('发送').isEnabled(), true)
+  await resize(1440, 900)
+  await click('设置')
+  await click('恢复默认')
+  await click('关闭')
+}
+
 // Seed actual uncertain claims in the isolated demo database. The packaged bridge
 // and Host must resolve them after restart, without a second execution.
 async function checkExecutionRecovery() {

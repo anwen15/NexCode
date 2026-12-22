@@ -84,6 +84,7 @@ export type AccountRow = {
   identity_hash:string|null; observation_json:string|null
 }
 export type TurnRow = {
+  requested_model:string|null
   turn_id:string; session_id:string; state:string; input:string; output:string|null; error:string|null
 }
 export type ChatTurn = TurnRow & {
@@ -93,6 +94,7 @@ export type ChatTurn = TurnRow & {
 export type RepoRow = {repo_id:string; checkout_path:string; binding_version:number; dirty:number; base_ref:string|null}
 export type Baseline = Omit<RepoRow,'base_ref'> & {ref:string|null}
 export type SubmitRequest = {
+  model?:string
   kind:'chat'|'run'|'steer'; text:string; requestId:string; plan?:Plan; instance?:string; id?:string
   bindings?:Binding[]; account?:string; taskId?:string; dispatchId?:string; generation?:number; sessionId?:string
   expectedPolicyVersion?:number; expectedEventSequence?:number; dynamic?:boolean; review?:boolean

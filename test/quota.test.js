@@ -50,6 +50,7 @@ test('模型和 MCP 只保存清单摘要，未知连接不授予权限',()=>{
     [{name:'docs',runtimeStatus:'connected',authStatus:'oAuth',tools:{lookup:{description:'private'}}},
      {name:'disabled',runtimeStatus:'connected',authStatus:'notLoggedIn',tools:{},httpUrl:'private'}])
   assert.deepEqual(info.models,['m1'])
+  assert.deepEqual(inventory([{id:'row',model:'slug'},{id:'secret',model:'other',hidden:true}],[]).models,['slug'])
   assert.deepEqual(info.servers.map(s=>s.connected),[true,false])
   assert.doesNotMatch(JSON.stringify(info),/private|lookup|oAuth/)
   assert.throws(()=>checkCapabilities({id:'t',agent:'codex',requires:['mcp:docs']},getAgent()),/未支持/)

@@ -51,6 +51,37 @@ test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不�
   }
 })
 
+test('v17 退出后已打开的窗口自动连接新版，不向旧主机投递任何命令', {timeout:15000}, async t=>{
+  const dir = join(isolate(t), '.nexcode', 'demo')
+  mkdirSync(dir, {recursive:true})
+  const id = randomUUID()
+  const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\nexcode-' + id : join(dir, 'host.sock')
+  let received = false
+  const server = createServer(socket => {
+    socket.on('error', () => socket.destroy())
+    socket.on('data', () => { received = true })
+    socket.write(JSON.stringify({hello:id, live:false, apiVersion:17}) + '\n')
+  })
+  server.listen(endpoint)
+  await once(server,'listening')
+  writeFileSync(join(dir,'host.json'), JSON.stringify({id,token:randomUUID()}))
+  const child=spawn(process.execPath,['dist/backend/src/desktop.js'],{windowsHide:true,timeout:12000})
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
+  const exit=once(child,'exit')
+  try {
+    assert.match(JSON.parse((await lines.next()).value).waitingForHost,/协议 v17，/)
+    await new Promise(resolve=>server.close(resolve))
+    const {state}=JSON.parse((await lines.next()).value)
+    assert.notEqual(state.instance,id)
+    assert.equal(state.live,false)
+    assert.equal(received,false)
+  } finally {
+    if (server.listening) server.close()
+    child.stdin.end()
+    await exit
+  }
+})
+
 test('桌面控制使用当前控制版本，阻止过期指令并按请求 ID 重放回执', {timeout:15000},async t=>{
   isolate(t)
   const send=client()

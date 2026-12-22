@@ -877,7 +877,7 @@ test('v8 升级保留固定账号历史，默认不自动授权现有账号',asy
       toV14(x.db.db)
       x.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
       x.restart()
-      assert.equal(x.db.get('PRAGMA user_version').user_version,17)
+      assert.equal(x.db.get('PRAGMA user_version').user_version,18)
       assert.deepEqual(x.inspect(id),old)
       assert.equal(members(x.db,x.project).length,0)
       assert.throws(()=>x.start(),/为空/)
@@ -1202,7 +1202,7 @@ test('V2-05 v15 单跳确认及历史介入原样迁移，重开不重复授权'
   toV15(x.db.db)
   for (let n=0;n<2;n++) {
     x.restart()
-    assert.equal(x.db.get('PRAGMA user_version').user_version,17)
+    assert.equal(x.db.get('PRAGMA user_version').user_version,18)
     assert.equal(x.db.get('PRAGMA foreign_key_check'),undefined)
     assert.deepEqual(x.db.get(select),before)
     assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,1)

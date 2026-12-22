@@ -32,6 +32,7 @@ export type Steer = (text:string)=>Promise<void>
 export type IdentityScope = 'identity'|'quota'|'full'
 export type AccountAction = 'login'|'logout'|'status'
 export type ExecutionOptions = {
+  model?:string
   cwd:string
   directory:DirectoryPort
   demoInteractive?:boolean

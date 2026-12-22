@@ -113,6 +113,7 @@ export type RecoveryTarget = {
   unresolved: string[]
 }
 export type Session = Entry & {
+  requestedModel?: string
   recovery?: RecoveryTarget[]
   delegations?: Delegation[]
   account?: string
@@ -186,6 +187,7 @@ export type Account = {
     expired: boolean
     blocked: boolean
     inventory?: null | {
+      model?: string | null
       models: string[] | null
       servers: { name: string; connected: boolean; tools: number }[] | null
     }
@@ -262,7 +264,7 @@ type RunControl = { runId: string; expectedState: string; planVersion: number; e
 type ProjectEdit = { projectId: string; expectedPolicyVersion: number }
 type Submit = { action: 'submit'; text: string; policyVersion: number; revision: number } & (
   | { kind: 'steer'; id: string; taskId: string; sessionId: string; dispatchId: string; generation: number }
-  | { kind: 'chat'; account: string; id?: string; bindings?: Binding[]; eventSequence: number }
+  | { kind: 'chat'; account: string; model?: string; id?: string; bindings?: Binding[]; eventSequence: number }
   | { kind: 'run'; dynamic: boolean; review: boolean; bindings?: Binding[]; development?: string; handoff?: { poolVersion?: string }; id?: never }
 )
 export type Command =

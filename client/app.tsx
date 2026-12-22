@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { AppearanceSettings, useAppearance } from './Appearance'
 import { Cluster } from './Cluster'
+import { AccountPicker, ModelPicker } from './ComposerPicker'
 import { PlanForm, initialPlan, planBindings } from './Plan'
 import { Accounts, Changes, Dialog, Memory, TaskPanel } from './Panels'
 import { Thread } from './Thread'
@@ -50,12 +51,14 @@ function App() {
   const [chosen, choose] = useState('')
   const [steering, steer] = useState('')
   const [paused, setPaused] = useState('')
+  const [upgrading, setUpgrading] = useState(false)
   const [error, report] = useState('')
   const [pending, lock] = useState(false)
   const [modal, dialog] = useState<Modal>()
   const [repo, setRepo] = useState('')
   const [plan, setPlan] = useState(initialPlan)
   const [account, pick] = useState('')
+  const [modelChoices, setModels] = useState<Record<string, string>>({})
   const [drafts, write] = useState<Record<string, string>>({})
   const [filter, search] = useState<string | null>(null)
   const [folded, fold] = useState(false)
@@ -125,11 +128,17 @@ function App() {
     ? data.managedAccounts?.filter((a) => data.accounts.includes(a.account)) || []
     : []
   const selectedAccount = accounts.find((a) => accountKey(a) === account)
+  const chatAccount = active ? accounts.find(a => a.account === active.account) : selectedAccount
+  const chatKey = chatAccount ? accountKey(chatAccount) : ''
+  const modelKey = JSON.stringify([data?.projectId, active?.id, chatKey, active?.eventSequence])
+  const model = modelChoices[modelKey] ?? active?.requestedModel ?? ''
+  const modelMissing = !!model && !worker && !chatAccount?.quota?.inventory?.models?.includes(model)
+  const lookup = quota.attempts[chatKey]
   const bindings = data && mode === 'plan' ? planBindings(data, plan) : []
   const valid =
     mode === 'plan'
       ? bindings != null && (plan.files === undefined || !!plan.files.trim())
-      : mode !== 'chat' || !data?.live || !!selectedAccount
+      : !modelMissing && (mode !== 'chat' || !data?.live || !!selectedAccount)
   const reviewId = review[reviewAt]
 
   function reset(next: Mode) {
@@ -147,11 +156,13 @@ function App() {
   function receive(packet: Packet) {
     if (packet.invalidated) {
       update(undefined)
+      setModels({})
       write({})
       offsets.current.clear()
       dialog(undefined)
     }
     if (packet.waitingForHost || packet.fatal) {
+      setUpgrading(!!packet.waitingForHost)
       setPaused(packet.fatal || packet.waitingForHost || '')
       lock(false)
       steer('')
@@ -201,6 +212,7 @@ function App() {
       if (packet.initialView === 'accounts') dialog('accounts')
     }
     update(s)
+    setUpgrading(false)
     setPaused('')
     if (!req) return
     if (
@@ -403,6 +415,7 @@ function App() {
         if (data.live && !active && !a) return
         send({
           ...base, kind: 'chat', id: active?.id, account: active?.account || a?.account || account,
+          model: model || undefined,
           eventSequence: active?.eventSequence || 0,
           bindings: data.live && !active && a
             ? [{ account: a.account, accountId: a.accountId, bindingVersion: a.bindingVersion }]
@@ -444,7 +457,13 @@ function App() {
       <div className="loading">
         <Layers3 />
         <h2>NexCode</h2>
-        {paused || error || '正在连接本地 Runtime…'}
+        {upgrading ? (
+          <div className="startup-wait" role="status">
+            <b>正在等待旧版服务退出</b>
+            <p>若仍有旧版窗口，请保存草稿并关闭旧版。<br />服务空闲约一分钟后会自动切换，请保持此窗口打开。</p>
+            <details><summary>连接详情</summary><small>{paused}</small></details>
+          </div>
+        ) : paused || error || '正在连接本地服务…'}
       </div>
     )
   const changeMode = () => window.nex.choose('mode')
@@ -765,7 +784,8 @@ function App() {
                       <h1>从 {data.project} 开始</h1>
                       <p>
                         {data.live
-                          ? '选择账号开始只读对话，或从左侧新建协作。'
+                          ? !accounts.length ? '添加一个可用账号，就能开始只读对话。'
+                            : selectedAccount ? '输入你的问题，或选择下方示例。' : '在输入框下方选择账号，开始只读对话。'
                           : '当前为离线演示，选择一个问题或直接输入消息。'}
                       </p>
                       <div className="row wrap suggestions">
@@ -777,7 +797,7 @@ function App() {
                       </div>
                     </>
                   )}
-                  {data.live && !accounts.length && (
+                  {data.live && !accounts.length && mode === 'plan' && (
                     <button className="soft" onClick={() => dialog('accounts')}>
                       管理账号
                     </button>
@@ -871,22 +891,14 @@ function App() {
                       }
                     }}
                   />
-                  <div className="row">
+                  {modelMissing && <small className="warn" role="alert">当前账号已无法使用所选模型，请重新选择。</small>}
+                  <div className="row composer-actions">
                     {mode === 'chat' && (
-                      <select aria-label="对话账号" value={account} onChange={(e) => pick(e.target.value)}>
-                        {data.live ? (
-                          <>
-                            <option value="">选择账号</option>
-                            {accounts.map((a) => (
-                              <option key={a.account} value={accountKey(a)}>
-                                {a.account}
-                              </option>
-                            ))}
-                          </>
-                        ) : (
-                          data.accounts.map((a) => <option key={a}>{a}</option>)
-                        )}
-                      </select>
+                      <AccountPicker value={account} accounts={accounts} demo={data.live ? undefined : data.accounts}
+                        disabled={locked || auth} manage={() => dialog('accounts')} onPick={key => {
+                          pick(key)
+                          input.current?.focus()
+                        }} />
                     )}
                     {worker ? (
                       <>
@@ -905,7 +917,7 @@ function App() {
                           {writable ? '你 → ' : '总 Agent ↔ '}Worker {workers.indexOf(worker) + 1}
                         </span>
                       </>
-                    ) : (
+                    ) : mode !== 'chat' && (
                       <span>
                         <GitFork />
                         {mode === 'plan' ? '多 Agent 协作' : run ? '总 Agent' : 'Codex'}
@@ -916,6 +928,15 @@ function App() {
                     {(data.archived || data.live) && (
                       <small className="warn">{data.archived ? '已归档' : '将消耗额度'}</small>
                     )}
+                    {data.live && !worker && mode !== 'plan' && (chatAccount ? (
+                      <ModelPicker key={modelKey} account={chatAccount} value={model}
+                        disabled={locked || auth || !mainReady} busy={lookup && !lookup.finishedAt}
+                        error={lookup?.error} refresh={() => quota.refresh(chatAccount)}
+                        onPick={v => {
+                          setModels(old => ({ ...old, [modelKey]: v }))
+                          input.current?.focus()
+                        }} />
+                    ) : mode === 'chat' && <small className="model-placeholder">默认模型</small>)}
                     <button
                       className="solid send"
                       aria-label="发送"
@@ -938,6 +959,9 @@ function App() {
             <span className="footnote">
               {writable
                 ? '仅发送给当前 Worker · 报告可能交给下游账号 · Esc 退出介入'
+                : mode === 'chat' && data.live && !selectedAccount
+                  ? accounts.length ? '请选择发送账号' : '请添加或启用账号'
+                : modelMissing ? '请重新选择模型'
                 : !valid
                   ? '请核对账号、授权和预算后发送'
                   : worker

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { client, upgradeWaitMs } from './ipc.js'
+import { client, WaitingForHost } from './ipc.js'
 import { submission } from './workspace.js'
 import { parsePlan } from './workflow.js'
 import { digest } from './store.js'
@@ -50,15 +50,18 @@ async function main() {
   for (const task of plan.tasks) getAgent(task.agent)
   const connect = client({ live: values.live })
   let initial:State|undefined
+  let waitingForHost: string | undefined
   while (!initial) {
     try { initial = await connect({ action:'state', plan }) }
-    catch (cause) {
-      const error = failure(cause)
-      if (error.code !== 'OLD_HOST') throw error
-      send({ waitingForHost:error.message })
+    catch (error) {
+      if (!(error instanceof WaitingForHost)) throw error
+      if (waitingForHost !== error.message) {
+        waitingForHost = error.message
+        send({ waitingForHost })
+      }
       // Only retry the initial read. Keep the bridge alive only while its window is open.
       process.stdin.resume()
-      await delay(upgradeWaitMs, undefined, { ref:false })
+      await delay(error.retryMs, undefined, { ref:false })
       process.stdin.pause()
     }
   }

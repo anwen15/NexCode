@@ -11,11 +11,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
 import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 17
+const apiVersion = 18
 const idleMs = 60000
 const sweepMs = 5000
-// Legacy hosts start their idle clock on connect, even when the handshake is rejected.
-export const upgradeWaitMs = idleMs + sweepMs + 1000
+export class WaitingForHost extends Error {
+  readonly code = 'OLD_HOST'
+  readonly retryMs: number
+  constructor(version: number) {
+    super(`Host 协议 v${version}，当前客户端 v${apiVersion}。`)
+    // v17 resets its idle timer only on authenticated commands. Earlier versions
+    // may reset on connect, so leave them a full idle interval between probes.
+    this.retryMs = version >= 17 ? 1500 : idleMs + sweepMs + 1000
+  }
+}
 const registry = (live:boolean) => join(homedir(), '.nexcode', live ? 'live' : 'demo')
 const pipe = (dir:string, id:string) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
 
@@ -46,10 +54,8 @@ function exchange<T>(endpoint: {id:string;token:string}, payload: {command:Reque
             }
             if (packet.apiVersion !== apiVersion) {
               if (!Number.isSafeInteger(packet.apiVersion) || packet.apiVersion < 1) throw new Error('Host 协议版本无效')
-              const error = new Error(`Host 协议 v${packet.apiVersion}，当前客户端 v${apiVersion}。` +
-                (packet.apiVersion < apiVersion ? '请关闭旧版客户端，等待主机空闲退出。' : '请打开新版 NexCode 客户端。'))
-              if (packet.apiVersion < apiVersion) Object.assign(error,{code:'OLD_HOST'})
-              throw error
+              if (packet.apiVersion < apiVersion) throw new WaitingForHost(packet.apiVersion)
+              throw new Error(`Host 协议 v${packet.apiVersion}，当前客户端 v${apiVersion}。请打开新版 NexCode 客户端。`)
             }
             submitted = true
             socket.write(JSON.stringify({ apiVersion, live, token: endpoint.token, ...payload }) + '\n')

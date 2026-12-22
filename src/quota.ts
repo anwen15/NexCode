@@ -81,7 +81,8 @@ export function readLimits(result: unknown) {
 export function inventory(modelPage: unknown[]|null,servicePage: unknown[]|null) {
   const models=modelPage?.filter(record)
   const services=servicePage?.filter(record)
-  const names = models?.filter(m=>!m.hidden).map(m=>id(m.id)).filter((name):name is string=>name!==null)
+  // thread/start uses the model slug, which can differ from the catalog row ID.
+  const names = models?.filter(m=>!m.hidden).map(m=>id(m.model ?? m.id)).filter((name):name is string=>name!==null)
   const servers = services?.flatMap(s=>{
     const name=id(s.name)
     if (!name) return []

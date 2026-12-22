@@ -245,6 +245,9 @@ export class RuntimeHost {
     const config = policy(db, project)
     const { kind, requestId, id, account, expectedPolicyVersion, expectedEventSequence } = command
     const text = command.text
+    const model = command.model
+    if (model !== undefined && (kind !== 'chat' || !this.live || typeof model !== 'string' || !model))
+      throw new Error('请选择有效的对话模型')
     if (typeof text !== 'string' || !text.trim() || text.length > 8000) throw new Error('请输入 1 至 8000 个字符')
     if (kind === 'steer') return this.steer(project, config, command)
     if (!['run','chat'].includes(kind)) throw new Error('未知操作')
@@ -254,6 +257,7 @@ export class RuntimeHost {
     if (tasks && id) throw new Error('不允许指定新运行 ID')
     const payload:unknown[] = [id, kind === 'chat' ? account : null, text, tasks, expectedPolicyVersion, expectedEventSequence]
     if (command.bindings) payload.push(command.bindings)
+    if (model) payload.push({model})
     if (dynamic) payload.push('dynamic')
     if (dynamic && command.review===true) payload.push('review')
     if (command.development!=null) {
@@ -294,7 +298,9 @@ export class RuntimeHost {
     if (!tasks) {
       const result=db.receipt(project,kind,requestId,payload,()=>{
         validate()
-        return createTurn(db,project,{id,account,text,expectedEventSequence})
+        if (model && (!account || !snapshotOf(checkEnabled(db,defaultAccountKey(account)))?.inventory?.models?.includes(model)))
+          throw new Error('当前账号不支持所选模型，请刷新模型列表或重新选择。')
+        return createTurn(db,project,{id,account,text,model,expectedEventSequence})
       })
       this.wake()
       return result
@@ -1128,6 +1134,8 @@ export class RuntimeHost {
       const { cwd, report } = prepared
       db.write(() => {
         const a = checkBinding(db,accountKey(t),target)
+        if (t.requested_model && !snapshotOf(a)?.inventory?.models?.includes(t.requested_model))
+          throw new Error('所选模型已不可用，本轮未发送，请重新选择。')
         if (snapshotOf(a)?.blocked) throw new Error('账号额度受限，本轮未发送。请在账号管理中刷新额度后重试。')
         prepared.task=attachRules(db,t.project_id,t.turn_id,prepared.task)
         db.run("UPDATE turns SET state='running' WHERE turn_id=?", t.turn_id)
@@ -1139,6 +1147,7 @@ export class RuntimeHost {
         checkCapabilities(prepared.task,adapter)
         supervisor=supervise(db,t.turn_id,t.session_id,t.generation,()=>this.closed)
         const response = await adapter.execute(prepared.task, {}, { cwd, directory:pinExecutionDirectory(cwd,'project'),
+          model:t.requested_model ?? undefined,
           observe:supervisor.observe,onGeneration:supervisor.rotate,
           verifyCapabilities:confirmed=>checkCapabilities(prepared.task,adapter,confirmed),
           memory:memoryChannel(db,{turnId:t.turn_id}),

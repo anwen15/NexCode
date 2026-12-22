@@ -39,6 +39,32 @@ function setup(t) {
     get db(){return host.db} }
 }
 
+test('对话模型按账号校验，逐轮传递并在重启后恢复，默认模型不覆盖 CLI 配置',async t=>{
+  const h=setup(t)
+  const original=h.adapter.readIdentity
+  h.adapter.readIdentity=account=>({...original(account),limits:rateResponse(true),
+    inventory:{models:account==='alpha'?['m1','m2']:['m3'],servers:[]}})
+  const models=[]
+  h.adapter.execute=(_task,_inputs,options)=>{models.push(options.model);return 'ok'}
+  await h.manage('alpha','login')
+  await h.manage('beta','login')
+  const submit=(requestId,model,id)=>h.send({action:'submit',kind:'chat',account:'alpha',requestId,text:'hello',model,id})
+  assert.throws(()=>submit('bad','m3'),/所选模型/)
+  const {id}=submit('first','m1')
+  const session=()=>h.send({action:'state',id,plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]}}).session
+  await until(()=>session().turnStatus==='completed')
+  assert.throws(()=>submit('first','m2'),/REQUEST_CONFLICT/)
+  h.restart()
+  assert.equal(session().requestedModel,'m1')
+  submit('second','m2',id)
+  await until(()=>session().turnStatus==='completed')
+  assert.equal(session().requestedModel,'m2')
+  submit('third',undefined,id)
+  await until(()=>session().turnStatus==='completed')
+  assert.equal(session().requestedModel,undefined)
+  assert.deepEqual(models,['m1','m2',undefined])
+})
+
 async function until(check) {
   for (let i=0;i<300;i++) {
     if (check()) return
@@ -437,7 +463,7 @@ test('v6 升级只新增观测字段，保留账号 ID、绑定版本与历史�
   toV14(h.db.db)
   h.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
   h.restart()
-  assert.equal(h.db.get('PRAGMA user_version').user_version,17)
+  assert.equal(h.db.get('PRAGMA user_version').user_version,18)
   assert.deepEqual(h.accounts(),[before])
   const chat=h.chat('alpha','after-v7',run)
   await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')

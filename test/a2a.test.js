@@ -426,11 +426,11 @@ test('A2A 服务身份或租户变更使旧授权失效',async t=>{
   assert.throws(()=>x.control('query'))
   assert.equal(x.view().reserved,3)
 })
-test('v16 升至 v17 不从旧运行推断外部委托',async t=>{
+test('v16 升至 v18 不从旧运行推断外部委托',async t=>{
   const x=await fixture(t)
   toV16(x.db.db)
   x.restart()
-  assert.equal(x.db.get('PRAGMA user_version').user_version,17)
+  assert.equal(x.db.get('PRAGMA user_version').user_version,18)
   assert.equal(x.db.get('SELECT count(*) n FROM delegations').n,0)
   assert.equal(x.db.get('SELECT count(*) n FROM reports').n,1)
   assert.equal(x.packets.length,0)

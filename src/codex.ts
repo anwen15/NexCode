@@ -267,7 +267,7 @@ export async function runCodex(task:BoundTask, inputs:Record<string,string>, opt
 const rotate = Symbol('confirmed-thread-exit')
 
 function runWorker(account:string,prompt:string,
-  {cwd,directory,onReady,onMessage,onLimitsChanged,onProfile,onRotating,handoff,workspace,signal,observe,verifyCapabilities}:ExecutionOptions,
+  {cwd,directory,model,onReady,onMessage,onLimitsChanged,onProfile,onRotating,handoff,workspace,signal,observe,verifyCapabilities}:ExecutionOptions,
   memory:MemoryChannel,base:string,resuming:boolean):Promise<string|typeof rotate> {
   const source=handoff && 'save' in handoff ? handoff : undefined
   const target=handoff && 'claim' in handoff ? handoff : undefined
@@ -561,6 +561,7 @@ function runWorker(account:string,prompt:string,
       if (id!=null && id!==expectedReply)
         return end(started ? uncertain() : new Error('Codex 协议回执顺序错误'))
       if (error) {
+        if (id===2 && model) return end(Object.assign(new Error('无法使用所选模型启动 Codex，请刷新列表或选择默认模型。'),{code:'CODEX_MODEL'}))
         if (id===2) return end(Object.assign(new Error('Codex 线程或动态工具注册请求失败，请检查执行器版本'),{code:'CODEX_TOOLS'}))
         return end(started ? uncertain() : new Error('Codex App Server 请求失败，请检查登录状态和版本'))
       }
@@ -572,7 +573,7 @@ function runWorker(account:string,prompt:string,
         write({ method:'initialized', params:{} })
         serverVersion=version
         write({ id:2, method:'thread/start', params:{ cwd, sandbox:'read-only', approvalPolicy:'never', ephemeral:true,
-          dynamicTools } })
+          model, dynamicTools } })
       } else if (id === 2) {
         threadId = result?.thread?.id
         if (typeof threadId!=='string' || !threadId.trim() || result?.sandbox?.type !== 'readOnly' ||
@@ -581,6 +582,8 @@ function runWorker(account:string,prompt:string,
         if (typeof result.model!=='string' || !result.model.trim() ||
             (result.reasoningEffort!=null && typeof result.reasoningEffort!=='string'))
           return end(Object.assign(new Error('Codex 未确认执行模型'),{code:'CODEX_MODEL'}))
+        if (model && result.model !== model)
+          return end(Object.assign(new Error('Codex 返回的模型与所选模型不一致，消息未发送。请重新选择模型。'),{code:'CODEX_MODEL'}))
         try {
           directory.verify(result.cwd)
           if (result.thread?.cwd!==undefined) directory.verify(result.thread.cwd)

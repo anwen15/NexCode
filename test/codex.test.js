@@ -115,6 +115,15 @@ function protocolProbe(t,options={},task={}) {
   return {cwd,other,child,packets,send,thread,done,calls,memory}
 }
 
+test('对话按指定模型建立线程，服务返回其他模型时不发送正文',async t=>{
+  const p=protocolProbe(t,{model:'selected-model'})
+  p.send(initialized)
+  assert.equal(p.packets.at(-1).params.model,'selected-model')
+  p.thread()
+  await assert.rejects(p.done,{code:'CODEX_MODEL',neverStarted:true})
+  assert.equal(p.packets.some(x=>x.method==='turn/start'),false)
+})
+
 for(const [name,fields,code] of [
   ['网络开启',{sandbox:{type:'readOnly',networkAccess:true}},'CODEX_POLICY'],
   ['网络字段类型错误',{sandbox:{type:'readOnly',networkAccess:0}},'CODEX_POLICY'],

@@ -26,7 +26,7 @@ export function turnEvent(db: Store, session: string, turn: string, kind: string
     FROM session_events WHERE session_id=?`, session, kind, turn, session)
 }
 
-export function createTurn(db: Store, project: string, { id, account, text, expectedEventSequence }: Pick<SubmitRequest,"id"|"account"|"text"|"expectedEventSequence">) {
+export function createTurn(db: Store, project: string, { id, account, text, model, expectedEventSequence }: Pick<SubmitRequest,"id"|"account"|"text"|"model"|"expectedEventSequence">) {
   checkName(account)
   let session: Direct | undefined = id ? db.get<Direct>(`SELECT * FROM sessions WHERE project_id=? AND kind='direct'
     AND (source_run_id=? OR (source_run_id IS NULL AND session_id=?))`, project, id, id) : undefined
@@ -44,7 +44,7 @@ export function createTurn(db: Store, project: string, { id, account, text, expe
     pinAccount(db,defaultAccountKey(account),{sessionId:session.session_id})
   }
   const turnId = randomUUID()
-  db.run("INSERT INTO turns(turn_id,session_id,state,input) VALUES(?,?,'queued',?)", turnId, session.session_id, text)
+  db.run("INSERT INTO turns(turn_id,session_id,state,input,requested_model) VALUES(?,?,'queued',?,?)", turnId, session.session_id, text, model ?? null)
   db.run("UPDATE sessions SET state='running' WHERE session_id=?", session.session_id)
   turnEvent(db, session.session_id, turnId, 'turn.queued')
   return { id: id || session.session_id, sessionId: session.session_id, turnId }
@@ -313,6 +313,7 @@ export function snapshot(db: Store, project: string, id: string | null | undefin
       if (direct.source_run_id) session.finalId = session.tasks?.find(t => t.dispatchId === direct.source_dispatch)?.id
       for (const t of db.all<TurnRow>('SELECT * FROM turns WHERE session_id=? ORDER BY rowid', direct.session_id)) {
         session.turnStatus = t.state
+        session.requestedModel = t.requested_model ?? undefined
         session.messages.push({ role: 'user', text: t.input, delivery: t.state })
         if (t.output) session.messages.push({ role: 'assistant', text: t.output })
         if (t.error) session.messages.push({ role: 'error', text: t.error })
