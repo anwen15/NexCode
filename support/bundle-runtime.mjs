@@ -6,7 +6,13 @@ import { fileURLToPath } from 'node:url'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const modules = [
   'domain',
+  'artifacts',
+  'authority',
+  'execution',
+  'preflight',
+  'repository-probe',
   'agents',
+  'acp',
   'codex',
   'workflow',
   'coordinator',
@@ -26,6 +32,8 @@ const modules = [
   'ipc',
   'cluster',
   'accounts',
+  'account-import',
+  'login-files',
   'quota',
   'ledger',
   'estimation',

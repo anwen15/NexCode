@@ -65,69 +65,126 @@ export function recordUsage(db: Store,a: AccountRow,q: QuotaSnapshot) {
   }
 }
 
-function balance(db: Store,meter: string,reset: number,minutes: number,exclude='',runId: string='',taskId: string='') {
-  const usage=db.get<Meter>('SELECT * FROM quota_usage WHERE meter=?',meter)
-  if (!usage || usage.resets!==reset || reset*1000<=Date.now()) return null
-  const {pending,reserved:work}=db.get<{pending:number;reserved:number}>(`SELECT coalesce(sum(pending),0) pending,
-      coalesce(sum(CASE WHEN dispatch_id=? THEN 0 ELSE future END),0) reserved
-    FROM quota_lines WHERE meter=? AND (resets=? OR (resets<? AND (ended IS NULL OR ended>=?)))`,
-    exclude,meter,reset,reset,(reset-minutes*60)*1000)!
-  const held=db.get<{total:number}>(`SELECT coalesce(sum(amount),0) total FROM lead_holds WHERE meter=? AND resets=?
-    AND NOT (run_id=? AND task_id=?)`,meter,reset,runId,taskId)!.total
-  const reserved=work+held
-  return {pending,reserved,used:usage.used,available:Math.max(0,100-usage.used-pending-reserved)}
+type WindowRequest = {meter:string;reset:number;minutes:number;taskId?:string}
+type Balance = NonNullable<QuotaWindow['balance']>
+
+// A JSON array uses one SQL parameter regardless of the number of windows. Keep
+// reservations and lead holds separate so their rows cannot multiply each other.
+function balances(db:Store,requests:WindowRequest[],runId='',exclude='') {
+  const result=new Map<number,Balance>()
+  if (!requests.length) return result
+  const rows=db.all<{idx:number;used:number;pending:number;reserved:number}>(`WITH wanted AS (
+    SELECT key idx,value->>'meter' meter,value->>'reset' reset,value->>'minutes' minutes,
+      coalesce(value->>'taskId','') task_id FROM json_each(?)
+  )
+  SELECT w.idx,u.used,coalesce(sum(l.pending),0) pending,
+    coalesce(sum(CASE WHEN l.dispatch_id=? THEN 0 ELSE l.future END),0) +
+      (SELECT coalesce(sum(h.amount),0) FROM lead_holds h WHERE h.meter=w.meter AND h.resets=w.reset
+        AND NOT (h.run_id=? AND h.task_id=w.task_id)) reserved
+  FROM wanted w JOIN quota_usage u ON u.meter=w.meter AND u.resets=w.reset
+  LEFT JOIN quota_lines l ON l.meter=w.meter AND (l.resets=w.reset OR
+    (l.resets<w.reset AND (l.ended IS NULL OR l.ended>=(w.reset-w.minutes*60)*1000)))
+  WHERE w.reset*1000>? GROUP BY w.idx`,JSON.stringify(requests),exclude,runId,Date.now())
+  for (const {idx,used,pending,reserved} of rows)
+    result.set(idx,{pending,reserved,used,available:Math.max(0,100-used-pending-reserved)})
+  return result
 }
 
-export function attachBalances(db: Store,q: QuotaView|null) {
-  if (!q) return null
-  for (const w of windows(q)) {
-    const b=balance(db,meterOf(q.scope,w),w.resetsAt,w.windowDurationMins)
-    if (b && !q.unavailable) w.balance=b
+// At confirmation the turn is already reserved. Quoting it again would charge its upper bound twice.
+export function coversStartedTurn(db:Store,id:string,q:QuotaSnapshot) {
+  const slots=windows(q)
+  const lines=db.all<Line>('SELECT * FROM quota_lines WHERE dispatch_id=? AND started IS NOT NULL AND ended IS NULL',id)
+  if (!slots.length || lines.length!==slots.length) return false
+  const requests=slots.map(w=>({meter:meterOf(q.scope,w),reset:w.resetsAt,minutes:w.windowDurationMins}))
+  const current=balances(db,requests)
+  return requests.every(({meter,reset},i)=>{
+    const b=current.get(i)
+    return b && b.used+b.pending+b.reserved<=100 && lines.some(l=>l.meter===meter && l.resets===reset)
+  })
+}
+
+export function attachBalances(db: Store,quotas:(QuotaView|null)[]) {
+  const requests:WindowRequest[]=[], targets:QuotaWindow[]=[]
+  for (const q of quotas) {
+    if (!q || q.unavailable) continue
+    for (const w of windows(q)) {
+      requests.push({meter:meterOf(q.scope,w),reset:w.resetsAt,minutes:w.windowDurationMins})
+      targets.push(w)
+    }
   }
-  const {scope: _scope,...view}=q
-  return view
+  for (const [i,b] of balances(db,requests)) targets[i].balance=b
+  return quotas.map(q=>{
+    if (!q) return null
+    const {scope: _scope,...view}=q
+    return view
+  })
 }
 
-function profile(db: Store,run: RunRef,task: TaskSpec,a: AccountRow,q: QuotaSnapshot,meter: string) {
-  const input=db.get<{bytes:number}>(`SELECT coalesce(sum(length(CAST(r.output AS BLOB))),0) bytes
-    FROM deps x JOIN dispatches d ON d.run_id=x.run_id AND d.task_id=x.needs_id AND d.phase='reported'
-    JOIN reports r ON r.dispatch_id=d.dispatch_id WHERE x.run_id=? AND x.task_id=?`,run.run_id,task.id)
-  const bytes=Buffer.byteLength(task.prompt)+input!.bytes
+function profile(run:RunRef,task:TaskSpec,a:AccountRow,q:QuotaSnapshot,meter:string,inputBytes:number) {
+  const bytes=Buffer.byteLength(task.prompt)+inputBytes
   return hash([run.project_id,task.agent,a.account_id,a.version,meter,q.planType,
     q.inventory?.model,q.inventory?.effort,task.id,task.dependsOn.length,Math.ceil(Math.log2(1+bytes))])
 }
 
-// Called inside the same write transaction as the dispatch claim. Build every
-// window first so no partial reservation can survive a rejected quote.
+type Demand = {task:TaskSpec;account:AccountRow;q:QuotaSnapshot|null}
+
+// A snapshot only previews eligibility. Claiming always reads fresh data in the write transaction.
 export function quote(db: Store,run: RunRef,task: TaskSpec,a: AccountRow,q: QuotaSnapshot|null,dispatchId?: string) {
-  const budget=task.budget
-  const rows:Reservation[]=[]
-  const slots=windows(q)
+  return quotes(db,run,[{task,account:a,q}],dispatchId)[0]
+}
+
+export function waitingForQuota(db:Store,run:RunRef,demands:Demand[]) {
+  return demands.some(d=>d.q?.blocked) || quotes(db,run,demands).some(rows=>!rows)
+}
+
+function quotes(db:Store,run:RunRef,demands:Demand[],dispatchId?:string) {
   const previous=dispatchId ? db.all<Line>('SELECT * FROM quota_lines WHERE dispatch_id=?',dispatchId) : []
-  const required=!!budget || previous.some(r=>r.future>0)
-  if (!q?.scope || q.unavailable || !slots.length) return required ? null : rows
-  if (budget && ['primary','secondary'].some(k=>budget[k] && !slots.some(w=>w.type===k))) return null
-  for (const w of slots) {
-    const meter=meterOf(q.scope,w)
-    const b=balance(db,meter,w.resetsAt,w.windowDurationMins,dispatchId,run.run_id,task.id)
-    if (!b) {
-      if (required) return null
-      continue
+  const deps=demands.filter(d=>d.task.dependsOn.length).map(d=>d.task.id)
+  const sizes=new Map(deps.length ? db.all<{task_id:string;bytes:number}>(`SELECT x.task_id,sum(CASE WHEN x.task_id=claimed.task_id THEN a.size_bytes ELSE r.size_bytes END) bytes
+    FROM deps x LEFT JOIN dispatches claimed ON claimed.dispatch_id=? AND claimed.run_id=x.run_id
+    LEFT JOIN reports r ON r.run_id=x.run_id AND r.task_id=x.needs_id
+    LEFT JOIN artifact_inputs i ON i.dispatch_id=claimed.dispatch_id AND i.run_id=x.run_id AND i.task_id=x.task_id AND i.needs_id=x.needs_id AND i.slot='report'
+    LEFT JOIN artifacts a ON a.artifact_id=i.artifact_id AND a.version=i.version
+    WHERE x.run_id=? AND x.task_id IN (SELECT value FROM json_each(?))
+    GROUP BY x.task_id`,dispatchId??null,run.run_id,JSON.stringify(deps)).map(row=>[row.task_id,row.bytes] as const) : [])
+  const requests:WindowRequest[]=[]
+  const items=demands.map(({task,account,q})=>{
+    const slots=q?.scope && !q.unavailable ? windows(q).map(w=>{
+      const meter=meterOf(q.scope,w)
+      const index=requests.push({meter,reset:w.resetsAt,minutes:w.windowDurationMins,taskId:task.id})-1
+      return {w,meter,index,group:profile(run,task,account,q,meter,sizes.get(task.id)??0)}
+    }) : []
+    return {task,q,slots}
+  })
+  const available=balances(db,requests,run.run_id,dispatchId)
+  const groups=items.flatMap(item=>item.slots.filter(s=>available.has(s.index)).map(s=>s.group))
+  const history=Map.groupBy(groups.length ? db.all<Sample & {profile:string}>(`SELECT profile,actual,
+    json_extract(forecast,'$.predicted') predicted,json_extract(forecast,'$.base') base
+    FROM quota_lines WHERE profile IN (SELECT value FROM json_each(?)) AND learnable=1
+    ORDER BY profile,confirmed,rowid`,JSON.stringify(groups)) : [],row=>row.profile)
+  return items.map(({task,q,slots})=>{
+    const budget=task.budget
+    const rows:Reservation[]=[]
+    const required=!!budget || previous.some(r=>r.future>0)
+    if (!q || !slots.length) return required ? null : rows
+    if (budget && ['primary','secondary'].some(k=>budget[k] && !slots.some(s=>s.w.type===k))) return null
+    for (const {w,meter,index,group} of slots) {
+      const b=available.get(index)
+      if (!b) {
+        if (required) return null
+        continue
+      }
+      const f=estimate(history.get(group)??[],budget?.[w.type])
+      const buffer=budget?.buffer ?? 0
+      const future=(f.predicted ?? 0)+buffer
+      if (future>b.available || (!b.available && (b.pending || b.reserved))) return null
+      rows.push({slot:w.type,meter,minutes:w.windowDurationMins,resets:w.resetsAt,group,
+        forecast:{...f,buffer,available:b.available,model:q.inventory?.model,effort:q.inventory?.effort,
+          planType:q.planType},used:b.used,version:q.revision,future})
     }
-    const group=profile(db,run,task,a,q,meter)
-    const history=db.all<Sample>(`SELECT actual,json_extract(forecast,'$.predicted') predicted,
-      json_extract(forecast,'$.base') base FROM quota_lines WHERE profile=? AND learnable=1
-      ORDER BY confirmed,rowid`,group)
-    const f=estimate(history,budget?.[w.type])
-    const buffer=budget?.buffer ?? 0
-    const future=(f.predicted ?? 0)+buffer
-    if (future>b.available || (!b.available && (b.pending || b.reserved))) return null
-    rows.push({slot:w.type,meter,minutes:w.windowDurationMins,resets:w.resetsAt,group,
-      forecast:{...f,buffer,available:b.available,model:q.inventory?.model,effort:q.inventory?.effort,
-        planType:q.planType},used:b.used,version:q.revision,future})
-  }
-  if (previous.some(old=>old.future && !rows.some(r=>r.slot===old.slot && r.future>=old.future))) return null
-  return rows
+    if (previous.some(old=>old.future && !rows.some(r=>r.slot===old.slot && r.future>=old.future))) return null
+    return rows
+  })
 }
 
 export function reserve(db: Store,id: string,rows: Reservation[]) {
@@ -148,9 +205,10 @@ export function move(db: Store,id: string,operation: string,amounts: Record<stri
   }
   const lines=db.all<Line>('SELECT * FROM quota_lines WHERE dispatch_id=? AND ended IS NULL',id)
   if (!lines.length) throw new Error('额度记录不可用')
-  const updates=lines.map((r):[number,number,string]=>{
+  const available=balances(db,lines.map(r=>({meter:r.meter,reset:r.resets,minutes:r.minutes})),'',id)
+  const updates=lines.map((r,i):[number,number,string]=>{
     const change=amounts[r.slot]
-    const b=balance(db,r.meter,r.resets,r.minutes,id)
+    const b=available.get(i)
     if (!b || !change || !Number.isFinite(change.start) || !Number.isFinite(change.future) ||
         change.start<0 || change.future<0 || change.start>r.future || change.start+change.future>b.available)
       throw new Error('窗口额度不足或已过期')
@@ -219,7 +277,19 @@ export function confirmBudget(db:Store,project:string,{dispatchId,slot,delta,req
 }
 
 export function inspectBudget(db: Store,id: string) {
-  return db.all<Pick<Line,'slot'|'minutes'|'resets'|'forecast'|'future'|'pending'|'actual'|'started'|'ended'|'learnable'> & {delta:number|null}>(`SELECT slot,minutes,resets,forecast,future,pending,actual,started,ended,learnable,
-    after_used-before_used delta FROM quota_lines WHERE dispatch_id=? ORDER BY slot`,id)
-    .map(({forecast,...r})=>({...r,...JSON.parse(forecast) as Forecast}))
+  return inspectBudgets(db,[id]).get(id) ?? []
+}
+
+export function inspectBudgets(db: Store,ids:string[]) {
+  type Cost=Pick<Line,'slot'|'minutes'|'resets'|'forecast'|'future'|'pending'|'actual'|'started'|'ended'|'learnable'> & {delta:number|null}
+  const rows=ids.length ? db.all<Cost & {dispatch_id:string}>(`SELECT dispatch_id,slot,minutes,resets,forecast,future,pending,actual,started,ended,learnable,
+    after_used-before_used delta FROM quota_lines WHERE dispatch_id IN (SELECT value FROM json_each(?))
+    ORDER BY dispatch_id,slot`,JSON.stringify(ids)) : []
+  const costs=new Map<string,(Omit<Cost,'forecast'> & Forecast)[]>()
+  for(const {dispatch_id,forecast,...row} of rows) {
+    const list=costs.get(dispatch_id) ?? []
+    list.push({...row,...JSON.parse(forecast) as Forecast})
+    costs.set(dispatch_id,list)
+  }
+  return costs
 }

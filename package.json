@@ -18,7 +18,7 @@
     "test:memory": "npm run build:runtime && node support/memory-probe.js",
     "test:development": "npm run build:runtime && node support/memory-probe.js --development",
     "test:handoff": "npm run build:runtime && node support/memory-probe.js --handoff",
-    "test": "npm run build:runtime && node --test",
+    "test": "npm run build:runtime && node --test \"test/**/*.test.js\"",
     "build:runtime": "node support/build-runtime.mjs",
     "typecheck": "tsc -p tsconfig.runtime.json --noEmit && tsc -p client"
   },

@@ -1,5 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { runCodex } from '../dist/backend/src/codex.js'
+import { isolate } from '../support/isolated-host.js'
 import { RuntimeHost } from '../dist/backend/src/host.js'
 import { registerProject } from '../dist/backend/src/projects.js'
 import { claim, getRun, deferForQuota } from '../dist/backend/src/runs.js'
@@ -241,6 +246,35 @@ test('延迟入账可更新未确认的零增量，拒绝旧页面确认，已�
   assert.equal(task().costs[0].actual,4)
   assert.equal(task().costs[0].delta,4)
   assert.equal(task().costs[0].learnable,0)
+})
+
+for(const sent of [false,true]) test('V2-00 '+(sent?'开轮断线保留占用和预算':'目录拒绝等退出后完全释放预算'),async t=>{
+  isolate(t)
+  const x=await fixture(t)
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const packets=[]
+  child.stdin.on('data',data=>packets.push(JSON.parse(data)))
+  t.mock.method(childProcess,'spawn',()=>child)
+  x.adapter.execute=runCodex
+  const run=x.start('directory')
+  await until(()=>packets.length>0)
+  const send=p=>child.stdout.write(JSON.stringify(p)+'\n')
+  send({id:1,result:{userAgent:'nexcode/0.179.0'}})
+  const cwd=packets.at(-1).params.cwd
+  send({id:2,result:{cwd:sent?cwd:cwd+'-other',model:'test-model',reasoningEffort:'medium',
+    thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  assert.equal(packets.filter(p=>p.method==='turn/start').length,Number(sent))
+  assert.equal(x.balance().pending,12)
+  assert.equal(x.balance().reserved,3)
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,1)
+  child.emit('close',1)
+  child.emit('close',1)
+  await until(()=>x.inspect(run).tasks[0].status===(sent?'uncertain':'failed'))
+  assert.equal(x.balance().pending,sent?12:0)
+  assert.equal(x.balance().reserved,sent?3:0)
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,Number(sent))
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,0)
+  assert.equal(x.db.get('SELECT count(*) n FROM dispatches').n,1)
 })
 
 test('外部停止未知时保留预留和待核对量，确认停止后不误清未入账部分',async t=>{

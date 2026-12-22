@@ -1,6 +1,7 @@
 import type { TaskSpec } from './domain.js'
 
 export const DEFAULT_AGENT = 'codex'
+export const defaultAccountKey=(account:string)=>accountKey({agent:DEFAULT_AGENT,account})
 const namePattern = /^[a-z][a-z0-9_-]{0,47}$/
 
 export function accountKey({ agent, account }: Pick<TaskSpec, "agent" | "account">) {

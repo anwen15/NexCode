@@ -1,3 +1,4 @@
+import { toV14 } from '../support/legacy-store.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -35,7 +36,7 @@ function v1(t, inputs) {
   return { dir, file }
 }
 
-test('v12 备份副本升级保留账号绑定、会话和回执，重复提交不创建新派发',async t=>{
+for (const version of [12,13,14]) test('v'+version+' 备份副本升级保留账号绑定、会话和回执，重复提交不创建新派发',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-backup-upgrade-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
   const source=new RuntimeHost({dir:join(dir,'source')})
@@ -50,14 +51,17 @@ test('v12 备份副本升级保留账号绑定、会话和回执，重复提交�
     assert.equal(source.command(project,{action:'inspect',runId:id}).state,'completed')
     prior=source.db.get('SELECT d.dispatch_id,s.session_id,a.account_id,a.version FROM dispatches d JOIN sessions s USING(dispatch_id) JOIN run_accounts a ON d.run_id=a.run_id')
     assert.ok(prior.account_id)
-    source.db.db.exec('DROP TABLE changes; PRAGMA user_version=12;')
+    toV14(source.db.db)
+    if (version<14) source.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents;')
+    if (version===12) source.db.db.exec('DROP TABLE changes')
+    source.db.db.exec('PRAGMA user_version='+version)
     backup=source.db.backup()
   } finally {source.close()}
   const restored=mkdtempSync(join(dir,'restored-'))
   copyFileSync(backup,join(restored,'workspace.sqlite'))
   const host=new RuntimeHost({dir:restored})
   try {
-    assert.equal(host.db.get('PRAGMA user_version').user_version,13)
+    assert.equal(host.db.get('PRAGMA user_version').user_version,16)
     assert.equal(host.submit(project,request).id,id)
     const view=host.command(project,{action:'inspectCluster',runId:id})
     const [attempt]=view.roles.find(r=>r.taskId==='review').history
@@ -68,7 +72,8 @@ test('v12 备份副本升级保留账号绑定、会话和回执，重复提交�
     assert.equal(host.db.get('SELECT count(*) n FROM dispatches').n,1)
     assert.equal(host.db.get('SELECT count(*) n FROM changes').n,0)
     assert.equal(host.db.get('SELECT count(*) n FROM pool_members').n,0)
-    assert.equal(inspectBackup(backup).version,12)
+    assert.equal(inspectBackup(backup).version,version)
+    assert.equal(host.db.get("PRAGMA foreign_key_check"),undefined)
   } finally {host.close()}
 })
 
@@ -87,25 +92,27 @@ test('持久化策略与回执损坏时拒绝继续，不重新执行操作',()=
   } finally {db.close()}
 })
 
-test('v12 → v13 备份旧库，历史运行不取得写入权',t=>{
+test('v12 → v16 备份旧库，历史运行不取得写入权',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v12-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
   const old=new Store(dir)
-  old.db.exec("DROP TABLE changes; PRAGMA user_version=12;")
+  toV14(old.db)
+  old.db.exec("DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; PRAGMA user_version=12;")
   old.close()
   const db=new Store(dir)
   try {
-    assert.equal(db.get('PRAGMA user_version').user_version,13)
+    assert.equal(db.get('PRAGMA user_version').user_version,16)
     assert.equal(db.get('SELECT count(*) n FROM changes').n,0)
     assert.equal(readdirSync(dir).filter(name=>name.startsWith('before-v12-') && name.endsWith('.sqlite')).length,1)
   } finally { db.close() }
 })
 
-test('v11 → v13 旧运行不自动获得跨账号权限，重开不重复迁移',t=>{
+test('v11 → v16 旧运行不自动获得跨账号权限，重开不重复迁移',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v11-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
   const old=new Store(dir)
-  old.db.exec(`DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress;
+  toV14(old.db)
+  old.db.exec(`DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress;
     INSERT INTO projects(project_id,name,state) VALUES('p','demo','active');
     INSERT INTO runs(run_id,project_id,plan_version,plan_json,state) VALUES('r','p',1,'{"tasks":[]}','completed');
     PRAGMA user_version=11;`)
@@ -113,7 +120,7 @@ test('v11 → v13 旧运行不自动获得跨账号权限，重开不重复迁�
   for (let n=0;n<2;n++) {
     const db=new Store(dir)
     try {
-      assert.equal(db.get('PRAGMA user_version').user_version,13)
+      assert.equal(db.get('PRAGMA user_version').user_version,16)
       assert.equal(db.get('SELECT count(*) n FROM handoffs').n,0)
       assert.equal(db.get('SELECT count(*) n FROM handoff_progress').n,0)
       assert.equal(JSON.parse(db.get('SELECT plan_json FROM runs').plan_json).handoff,undefined)
@@ -122,11 +129,12 @@ test('v11 → v13 旧运行不自动获得跨账号权限，重开不重复迁�
   assert.equal(readdirSync(dir).filter(name=>name.startsWith('before-v11-') && name.endsWith('.sqlite')).length,1)
 })
 
-test('v10 → v13 旧快照与上下文内容原样保留，未伪造换代确认',t=>{
+test('v10 → v16 旧快照与上下文内容原样保留，未伪造换代确认',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v10-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
   const old=new Store(dir)
-  old.db.exec(`DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations;
+  toV14(old.db)
+  old.db.exec(`DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations;
     INSERT INTO projects(project_id,name,state) VALUES('p','demo','active');
     INSERT INTO sessions(session_id,project_id,kind,agent,account,state) VALUES('old','p','direct','codex','alpha','idle');
     INSERT INTO mem_contexts(session_id,generation,thread_ref,turn_ref,account_id,binding_version,policy_version,state,request_id,base_version)
@@ -136,18 +144,19 @@ test('v10 → v13 旧快照与上下文内容原样保留，未伪造换代确�
   old.close()
   const db=new Store(dir)
   try {
-    assert.equal(db.get('PRAGMA user_version').user_version,13)
+    assert.equal(db.get('PRAGMA user_version').user_version,16)
     assert.equal(db.get('SELECT body_json FROM mem_snapshots').body_json,'{"goal":"legacy"}')
     assert.equal(db.get('SELECT count(*) n FROM mem_rotations').n,0)
     assert.equal(db.get('PRAGMA foreign_key_check'),undefined)
   } finally { db.close() }
 })
 
-test('v9 → v13 自动备份一次，保留历史会话且不伪造快照',t=>{
+test('v9 → v16 自动备份一次，保留历史会话且不伪造快照',t=>{
   const dir=mkdtempSync(join(tmpdir(),'nexcode-v9-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}))
   const old=new Store(dir)
-  old.db.exec(`DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  toV14(old.db)
+  old.db.exec(`DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     INSERT INTO projects(project_id,name,state) VALUES('p','demo','active');
     INSERT INTO sessions(session_id,project_id,kind,agent,account,state) VALUES('old','p','direct','codex','alpha','idle');
     PRAGMA user_version=9;`)
@@ -155,7 +164,7 @@ test('v9 → v13 自动备份一次，保留历史会话且不伪造快照',t=>{
   for(let i=0;i<2;i++) {
     const db=new Store(dir)
     try {
-      assert.equal(db.get('PRAGMA user_version').user_version,13)
+      assert.equal(db.get('PRAGMA user_version').user_version,16)
       assert.equal(db.get("SELECT generation FROM sessions WHERE session_id='old'").generation,1)
       assert.equal(db.get('SELECT count(*) n FROM mem_snapshots').n,0)
       assert.equal(db.get('PRAGMA foreign_key_check'),undefined)
@@ -164,11 +173,11 @@ test('v9 → v13 自动备份一次，保留历史会话且不伪造快照',t=>{
   assert.equal(readdirSync(dir).filter(name=>name.startsWith('before-v9-') && name.endsWith('.sqlite')).length,1)
 })
 
-test('v1 → v13 固定两份输入，重复启动与会话归属约束',t=>{
+test('v1 → v16 固定两份输入，重复启动与会话归属约束',t=>{
   const {dir}=v1(t,sources)
   for(let i=0;i<2;i++) {
     const db=new Store(dir)
-    assert.equal(db.get('PRAGMA user_version').user_version,13)
+    assert.equal(db.get('PRAGMA user_version').user_version,16)
     assert.equal(db.all('SELECT * FROM dispatch_inputs').length,2)
     const cluster = inspectCluster(db,'p','r')
     assert.equal(cluster.activeCount,0)
@@ -239,7 +248,8 @@ test('v4 升级保留运行、派发与占用，不把未确认启动重新标�
   prior.close()
   // Recreate the exact v4 shape in the temporary fixture, including a lost startup acknowledgement.
   const db=new DatabaseSync(file)
-  db.exec(`DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  toV14(db)
+  db.exec(`DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members;
     DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage;
     DROP TABLE session_accounts;

@@ -3,7 +3,7 @@ import type { AccountRow } from './domain.js'
 import type { Expected } from './protocol.js'
 import type { Observation } from './quota.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { checkName } from './workflow.js'
+import { checkName, defaultAccountKey } from './workflow.js'
 import { quotaView, saveObservation } from './quota.js'
 import { attachBalances } from './ledger.js'
 
@@ -34,7 +34,7 @@ const current = (db: Store,key:string) => db.get<AccountRow>("SELECT * FROM mana
 
 export function checkSelection(db: Store,account: unknown,expected: Expected) {
   checkName(account)
-  const a = current(db,'codex:'+account)
+  const a = current(db,defaultAccountKey(account))
   if (expected.instance !== db.ownerId || (a?.account_id ?? null) !== (expected.accountId ?? null) ||
       (a?.version ?? 0) !== expected.bindingVersion) throw new Error('账号已变化，请重新选择后再操作')
 }
@@ -57,24 +57,31 @@ export function occupied(db: Store,key: string) {
     WHERE a.account_key=? AND a.state!='removed' AND b.state!='removed') LIMIT 1`,key,key)
 }
 
-export function listAccounts(db: Store) {
-  return db.all<AccountRow>("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key").map(a => {
+export function managedAccounts(db:Store) {
+  return db.all<AccountRow>("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key")
+}
+
+export function listAccounts(db: Store,rows=managedAccounts(db)) {
+  const aliases=Map.groupBy(rows,a=>a.identity_hash)
+  const claims=new Map(db.all<NonNullable<ReturnType<typeof occupied>>>(`SELECT * FROM claims
+    WHERE account_key IN (SELECT value FROM json_each(?))`,JSON.stringify(rows.map(a=>a.account_key))).map(c=>[c.account_key,c]))
+  const quotas=attachBalances(db,rows.map(a=>quotaView(a)))
+  return rows.map((a,i) => {
     const [agent,account] = a.account_key.split(':')
-    const claim = occupied(db,a.account_key)
-    return { agent, account, accountId:a.account_id, bindingVersion:a.version, quota:attachBalances(db,quotaView(a)),
+    const sharedWith=a.identity_hash ? aliases.get(a.identity_hash)!.filter(b=>a.account_id!==b.account_id).map(b=>b.account_key) : []
+    const claim=claims.get(a.account_key) ?? sharedWith.map(key=>claims.get(key)).find(Boolean)
+    return { agent, account, accountId:a.account_id, bindingVersion:a.version, quota:quotas[i],
       interruptedOperation:claim?.uncertain && claim.kind==='account' && claim.account_key===a.account_key
         ? claim.holder : null,
       state:a.state, health:a.health, identityVerified:!!a.identity_hash && a.health==='signed-in',
-      sharedWith:a.identity_hash ? db.all<{account_key:string}>(`SELECT account_key FROM managed_accounts
-        WHERE identity_hash=? AND account_id!=? AND state!='removed' ORDER BY account_key`,
-        a.identity_hash,a.account_id).map(row=>row.account_key) : [],
+      sharedWith,
       occupancy:claim?.uncertain ? 'uncertain' : claim?.kind ?? 'idle' }
   })
 }
 
 export function changeAccount(db: Store,account: string,remove: boolean) {
   checkName(account)
-  const key = 'codex:' + account
+  const key = defaultAccountKey(account)
   const a = current(db,key)
   if (!a) throw new Error('账号尚未登记')
   const claim = occupied(db,key)
@@ -89,7 +96,7 @@ export function changeAccount(db: Store,account: string,remove: boolean) {
 
 export function acquireAccount(db: Store,account: string,operation: string) {
   checkName(account)
-  const key = 'codex:' + account
+  const key = defaultAccountKey(account)
   if (occupied(db,key)) throw new Error('账号占用中或待核对')
   if (operation) {
     if (!['login','status','logout','enable'].includes(operation)) throw new Error('未知账号操作')
@@ -167,6 +174,22 @@ export function checkEnabled(db: Store,key: string) {
     throw Object.assign(new Error('账号已停用、正在变更或绑定已过期，请确认后重新提交'),{code:'STALE_ACCOUNT'})
   }
   return a
+}
+
+// Only identities attested by the supervisor may become bindings. A label is not an identity.
+export function bindAcpAccount(db:Store,provider:string,binding:{account:string;subject:string;revision:number}) {
+  checkName(binding.account)
+  const key=provider+':'+binding.account
+  const identity=identityHash(key,{loggedIn:true,userId:binding.subject})
+  if (!identity) throw new Error('ACP 身份未确认')
+  const prior=current(db,key)
+  if (prior && (binding.revision<prior.version || (binding.revision===prior.version && prior.identity_hash!==identity)))
+    throw new Error('ACP 绑定版本已过期或身份不一致')
+  if (prior && prior.version===binding.revision) return
+  if (occupied(db,key)) throw new Error('ACP 账号仍有未核对的占用')
+  const a=prior??register(db,key,true)
+  db.run("UPDATE managed_accounts SET identity_hash=?,version=?,health='signed-in',state='enabled' WHERE account_id=?",
+    identity,binding.revision,a.account_id)
 }
 
 export function pinAccount(db: Store,key: string,target: AccountTarget) {

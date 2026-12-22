@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { mkdirSync, renameSync, symlinkSync } from 'node:fs'
+import { join, toNamespacedPath } from 'node:path'
 import { accountEnv, manageAccount, readIdentity, runCodex } from '../dist/backend/src/codex.js'
 import { isolate } from '../support/isolated-host.js'
 
@@ -59,6 +61,218 @@ test('只通过账号专属 CLI 核对身份，忽略邮箱和显示名，不创
   await assert.rejects(readIdentity('beta'),/核实账号/)
 })
 
+test('串行身份与额度读取超过 12 秒仍能完成，超时保留已核实身份并在 IPC 截止前停止',async t=>{
+  isolate(t)
+  t.mock.timers.enable({apis:['setTimeout']})
+  let child, killed=false
+  t.mock.method(childProcess,'spawn',()=>{
+    child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),
+      kill(){killed=true;child.emit('close',null)}})
+    child.stdin.resume()
+    child.stdin.on('end',()=>child.emit('close',0))
+    return child
+  })
+  function start() {
+    const result=readIdentity('work','quota')
+    child.stdout.write(JSON.stringify({id:1,result:{}})+'\n')
+    t.mock.timers.tick(8000)
+    child.stdout.write(JSON.stringify({id:2,result:{account:{type:'chatgpt'},userId:'test'}})+'\n')
+    return result
+  }
+  const slow=start()
+  t.mock.timers.tick(7000)
+  assert.equal(killed,false)
+  child.stdout.write(JSON.stringify({id:3,result:{rateLimits:{}}})+'\n')
+  assert.deepEqual((await slow).limits,{rateLimits:{}})
+  const stuck=start()
+  t.mock.timers.tick(21000)
+  assert.equal(killed,true)
+  assert.deepEqual(await stuck,{loggedIn:true,userId:'test',limits:null})
+})
+
+const initialized={id:1,result:{userAgent:'nexcode/0.179.0 (fixture)'}}
+function threadReply(id) {
+  return {id:2,result:{thread:{id},cwd:process.cwd(),model:'test-model',sandbox:{type:'readOnly'},approvalPolicy:'never'}}
+}
+
+function protocolProbe(t,options={},task={}) {
+  const home=isolate(t)
+  const cwd=join(home,'project'), other=join(home,'project-other')
+  mkdirSync(cwd)
+  mkdirSync(other)
+  const packets=[], calls=[]
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  child.stdin.on('data',chunk=>packets.push(JSON.parse(chunk)))
+  child.stdin.on('end',()=>child.emit('close',0))
+  t.mock.method(childProcess,'spawn',()=>child)
+  const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
+  const thread=(fields={})=>send({id:2,result:{cwd,thread:{id:'th'},model:'test-model',
+    sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:'never',...fields}})
+  const memory={verify(){calls.push('verify')},open(){calls.push('open')}}
+  const extra=typeof options==='function'?options(cwd):options
+  const done=runCodex({account:'alpha',prompt:'private-goal',dependsOn:['up'],...task},{up:'private-input'},
+    {cwd,memory,onReady:()=>calls.push('ready'),...extra})
+  return {cwd,other,child,packets,send,thread,done,calls,memory}
+}
+
+for(const [name,fields,code] of [
+  ['网络开启',{sandbox:{type:'readOnly',networkAccess:true}},'CODEX_POLICY'],
+  ['网络字段类型错误',{sandbox:{type:'readOnly',networkAccess:0}},'CODEX_POLICY'],
+  ['沙箱可写',{sandbox:{type:'workspaceWrite'}},'CODEX_POLICY'],
+  ['需审批',{approvalPolicy:'on-request'},'CODEX_POLICY'],
+  ['线程标识为空',{thread:{id:'  '}},'CODEX_POLICY'],
+  ['线程目录冲突',{thread:{id:'th',cwd:'elsewhere'}},'CODEX_CWD'],
+  ['无模型',{model:null},'CODEX_MODEL'],
+  ['推理参数异常',{reasoningEffort:42},'CODEX_MODEL']
+]) test('V2-00 '+name+' 时不读取交接材料',async t=>{
+  let claims=0
+  const p=protocolProbe(t,{handoff:{claim(){claims++}}})
+  p.send(initialized)
+  assert.deepEqual(p.packets.at(-1).params.dynamicTools.map(x=>x.name),['nexcode_save_context','nexcode_accept_handoff'])
+  p.thread(fields)
+  await assert.rejects(p.done,{code,neverStarted:true})
+  assert.equal(claims,0)
+  assert.deepEqual(p.calls,[])
+  assert.equal(p.packets.length,3)
+})
+
+test('V2-00 工具注册失败不移除工具重试，关闭前不能释放',async t=>{
+  const p=protocolProbe(t,{handoff:{save(){}}})
+  p.child.stdin.removeAllListeners('end')
+  p.send(initialized)
+  assert.deepEqual(p.packets.at(-1).params.dynamicTools.map(x=>x.name),['nexcode_save_context','nexcode_handoff_progress'])
+  p.send({id:2,error:{code:-32600,message:'dynamicTools private-error'}})
+  assert.equal(p.child.stdin.writableEnded,true)
+  assert.deepEqual(p.packets.map(x=>x.method),['initialize','initialized','thread/start'])
+  p.child.emit('close',1)
+  p.child.emit('close',1)
+  await assert.rejects(p.done,e=>e.neverStarted && e.code==='CODEX_TOOLS' && !e.message.includes('private-error'))
+})
+
+test('V2-00 未验证版本和乱序回执不能绕过工具注册',async t=>{
+  for(const [label,packet] of [['缺少版本',{id:1,result:{}}],['旧版本',{id:1,result:{userAgent:'nexcode/0.1.0'}}],['提前回执',threadReply('premature')]]){
+    await t.test(label,async t=>{
+      const p=protocolProbe(t)
+      p.send(packet)
+      await assert.rejects(p.done,{neverStarted:true})
+      assert.deepEqual(p.packets.map(x=>x.method),['initialize'])
+    })
+  }
+})
+
+test('V2-00 Windows 长路径与大小写指向同一目录时开轮一次，重复回执不重发',async t=>{
+  const p=protocolProbe(t)
+  p.send(initialized)
+  p.thread({cwd:toNamespacedPath(p.cwd),thread:{id:'th',cwd:process.platform==='win32'?p.cwd.toUpperCase():p.cwd}})
+  assert.equal(p.packets.at(-1).method,'turn/start')
+  p.thread()
+  await assert.rejects(p.done,{code:'EXECUTION_UNCERTAIN'})
+  assert.equal(p.packets.filter(x=>x.method==='turn/start').length,1)
+})
+
+test('V2-00 介入前再次校验授权，撤销后不转发正文',async t=>{
+  let steer
+  const p=protocolProbe(t,{onReady:send=>{steer=send}})
+  p.send(initialized)
+  p.thread()
+  p.send({id:3,result:{turn:{id:'t'}}})
+  p.memory.verify=()=>{throw Object.assign(new Error('已撤销'),{code:'MEM_REVOKED'})}
+  assert.throws(()=>steer('private-steer'),{rejected:true})
+  assert.equal(p.packets.at(-1).method,'turn/start')
+  p.send({method:'turn/completed',params:{threadId:'th',turn:{id:'t',status:'completed'}}})
+  await assert.rejects(p.done,/授权已失效/)
+})
+
+test('V2-00 认领后目录变化，交接材料不能发送',async t=>{
+  const p=protocolProbe(t,{handoff:{claim(){
+    renameSync(p.cwd,p.cwd+'-old')
+    mkdirSync(p.cwd)
+    return {body:'private-transfer',ack:{id:'private-ack'}}
+  }}})
+  p.send(initialized)
+  p.thread()
+  await assert.rejects(p.done,{code:'CODEX_CWD',neverStarted:true})
+  assert.doesNotMatch(JSON.stringify(p.packets),/turn\/start|private-/)
+})
+
+test('V2-00 写任务缺失独立工作树时不启动执行器',async t=>{
+  const p=protocolProbe(t,{}, {writer:{repo:'main',file:'sample.txt'}})
+  await assert.rejects(p.done,/独立工作区/)
+  assert.deepEqual(p.packets,[])
+})
+
+test('V2-00 交接确认前无法编辑，目录被替换后同时关闭编辑与介入',async t=>{
+  let writes=0,steer,closed=false
+  const p=protocolProbe(t,cwd=>({
+    workspace:{cwd,write(){writes++}},
+    handoff:{claim:()=>({body:'private-transfer',ack:{id:'secret-id',digest:'secret-digest'}}),confirm(){}},
+    onReady:fn=>{steer=fn},onRotating:()=>{closed=true}
+  }),{writer:{repo:'main',file:'sample.txt'}})
+  const tool=name=>p.send({id:60,method:'item/tool/call',params:{threadId:'th',turnId:'t',tool:name,arguments:{}}})
+  p.send(initialized)
+  assert.deepEqual(p.packets.at(-1).params.dynamicTools.map(x=>x.name),['nexcode_save_context','nexcode_edit_file','nexcode_accept_handoff'])
+  tool('nexcode_edit_file')
+  assert.equal(p.packets.at(-1).error.code,-32601)
+  p.thread()
+  p.send({id:3,result:{turn:{id:'t'}}})
+  tool('nexcode_edit_file')
+  assert.equal(p.packets.at(-1).result.success,false)
+  assert.equal(steer,undefined)
+  assert.equal(writes,0)
+  tool('nexcode_accept_handoff')
+  tool('nexcode_edit_file')
+  assert.equal(writes,1)
+  renameSync(p.cwd,p.cwd+'-old')
+  mkdirSync(p.cwd)
+  tool('nexcode_edit_file')
+  assert.equal(writes,1)
+  assert.ok(closed)
+  assert.throws(()=>steer('private-steer'),{rejected:true})
+  p.send({method:'turn/completed',params:{threadId:'th',turn:{id:'t',status:'completed'}}})
+  await assert.rejects(p.done,/授权已失效/)
+})
+
+test('V2-00 无退出证据时超时进入待核对，迟到回执不会重开轮次',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const p=protocolProbe(t)
+  p.child.stdin.removeAllListeners('end')
+  let kills=0
+  p.child.kill=()=>{kills++}
+  p.send(initialized)
+  t.mock.timers.tick(600000)
+  p.thread()
+  t.mock.timers.tick(5000)
+  await assert.rejects(p.done,{code:'EXECUTION_UNCERTAIN'})
+  assert.equal(kills,1)
+  assert.equal(p.packets.length,3)
+  p.child.emit('close',1)
+})
+
+for (const kind of ['different','missing','relative','sibling-link','replaced']) {
+  test('V2-00 禁止向未核实的执行目录发送任务 '+kind,async t=>{
+    const p=protocolProbe(t)
+    p.send(initialized)
+    let cwd=p.other
+    if(kind==='missing')cwd=undefined
+    if(kind==='relative')cwd='project'
+    if(kind==='sibling-link'){
+      cwd=p.cwd+'-alias'
+      symlinkSync(p.cwd,cwd,'junction')
+    }
+    if(kind==='replaced'){
+      cwd=p.cwd
+      renameSync(cwd,cwd+'-old')
+      mkdirSync(cwd)
+    }
+    p.thread({cwd})
+    if(!p.child.stdin.writableEnded)p.send({id:3,error:{code:-1}})
+    await assert.rejects(p.done,{code:'CODEX_CWD',neverStarted:true})
+    assert.deepEqual(p.packets.map(x=>x.method),['initialize','initialized','thread/start'])
+    assert.doesNotMatch(JSON.stringify(p.packets),/private-goal|private-input/)
+    assert.deepEqual(p.calls,[])
+  })
+}
+
 test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文，结束后不可再投', async t => {
   const child = Object.assign(new EventEmitter(), { stdin:new PassThrough(), stdout:new PassThrough() })
   const requests = [], notes = []
@@ -75,10 +289,10 @@ test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文�
     cwd:process.cwd(), memory:{verify(){},open(){}}, onReady:fn => { steer=fn }, onMessage:msg => notes.push(msg), onLimitsChanged:()=>changes++
   })
   const send = value => child.stdout.write(JSON.stringify(value)+'\n')
-  send({id:1,result:{}})
+  send(initialized)
   assert.equal(requests.at(-1).params.sandbox,'read-only')
   assert.equal(requests.at(-1).params.ephemeral,true)
-  send({id:2,result:{thread:{id:'thread'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send(threadReply('thread'))
   send({id:3,result:{turn:{id:'turn'}}})
   send({method:'account/rateLimits/updated',params:{rateLimits:{limitId:'codex'}}})
   assert.equal(changes,1)
@@ -100,7 +314,7 @@ test('Worker 只向原 App Server 轮次插话，区分拒绝、接收与正文�
   assert.throws(() => steer('迟到'),{rejected:true})
 })
 
-function memoryWorker(t,handoff) {
+function memoryWorker(t,handoff,beforeResume) {
   const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
   const packets=[], notes=[], saved=[]
   child.stdin.on('data',data=>packets.push(JSON.parse(data)))
@@ -115,7 +329,7 @@ function memoryWorker(t,handoff) {
     compacted(){this.compressed=true},
     missed(){this.failed=true}
   }
-  const done=runCodex({account:'alpha',prompt:'review',dependsOn:[]},{},{cwd:process.cwd(),memory,handoff,onMessage:note=>notes.push(note)})
+  const done=runCodex({account:'alpha',prompt:'review',dependsOn:[]},{},{cwd:process.cwd(),memory,handoff,beforeResume,onMessage:note=>notes.push(note)})
   const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
   const notify=(method,params={})=>send({method,params:{threadId:'th',turnId:'t',...params}})
   const tool=(turnId='t',requestId='private-request')=>send({id:90,method:'item/tool/call',params:{
@@ -126,13 +340,41 @@ function memoryWorker(t,handoff) {
     return done
   }
   assert.equal(packets[0].params.capabilities.experimentalApi,true)
-  send({id:1,result:{}})
+  send(initialized)
   assert.equal(packets.at(-1).params.dynamicTools[0].name,'nexcode_save_context')
-  send({id:2,result:{thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send(threadReply('th'))
   send({id:3,result:{turn:{id:'t'}}})
   const update=()=>notify('thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:71000}}})
   return {notify,update,tool,final,send,packets,notes,saved,memory,child,done}
 }
+
+test('V2-00 换代线程目录不符时不认领快照，保留首代的已用预算',async t=>{
+  isolate(t)
+  const second=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()})
+  const sent=[]
+  second.stdin.on('data',data=>{
+    const packet=JSON.parse(data)
+    sent.push(packet)
+    if(packet.id===1)setImmediate(()=>second.stdout.write(JSON.stringify(initialized)+'\n'))
+    if(packet.id===2)setImmediate(()=>{
+      const reply=threadReply('new')
+      reply.result.cwd=join(process.cwd(),'test')
+      second.stdout.write(JSON.stringify(reply)+'\n')
+    })
+  })
+  second.stdin.on('end',()=>second.emit('close',0))
+  const p=memoryWorker(t,undefined,async()=>{t.mock.method(childProcess,'spawn',()=>second)})
+  let claims=0
+  p.memory.rotate=()=>({verify(){},claim(){claims++;return {prompt:'private-snapshot'}}})
+  p.update()
+  p.send({id:4,result:{turnId:'t'}})
+  p.tool()
+  p.notify('turn/completed',{turn:{id:'t',status:'interrupted'}})
+  await assert.rejects(p.done,e=>e.code==='CODEX_CWD' && !e.neverStarted)
+  assert.equal(claims,0)
+  assert.deepEqual(sent.map(x=>x.method),['initialize','initialized','thread/start'])
+  assert.deepEqual(sent.at(-1).params.dynamicTools.map(x=>x.name),['nexcode_save_context','nexcode_confirm_context'])
+})
 
 for (const [kind,retry,turn,expected] of [
   ['usageLimitExceeded',false,'t',true],['usageLimitExceeded',true,'t',false],
@@ -170,7 +412,6 @@ test('6 平台被动中断不要求原 Agent 再写快照，等待工具和轮�
 for (const lost of [true,false]) test('4F 中断后等待轮次和工具退出，'+(lost?'丢失回执时不重放':'撤权时拒绝恢复'),async t=>{
   const {notify,update,send,tool,packets,memory,child,done}=memoryWorker(t)
   let verified=false
-  memory.verify=()=>{verified=true;throw new Error('策略已变更')}
   memory.rotate=()=>assert.fail('结果未知或撤权后禁止换代')
   update()
   send({id:4,result:{turnId:'t'}})
@@ -179,6 +420,7 @@ for (const lost of [true,false]) test('4F 中断后等待轮次和工具退出�
   tool()
   const interrupt=packets.at(-1)
   assert.equal(interrupt.method,'turn/interrupt')
+  memory.verify=()=>{verified=true;throw new Error('策略已变更')}
   send({id:interrupt.id,result:{}})
   assert.equal(child.stdin.writableEnded,false)
   notify('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:'旧报告'}})
@@ -257,8 +499,8 @@ test('Worker 线程初始化后授权撤销，禁止发送任务正文和上游�
   t.mock.method(childProcess,'spawn',()=>child)
   const result=runCodex({account:'alpha',prompt:'private',dependsOn:['upstream']},{upstream:'confidential'},
     {cwd:process.cwd(),memory:{verify(){}},onProfile:()=>false,onReady:()=>assert.fail('不应开启轮次')})
-  child.stdout.write(JSON.stringify({id:1,result:{}})+'\n')
-  child.stdout.write(JSON.stringify({id:2,result:{thread:{id:'t'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})+'\n')
+  child.stdout.write(JSON.stringify(initialized)+'\n')
+  child.stdout.write(JSON.stringify(threadReply('t'))+'\n')
   await assert.rejects(result,{code:'POOL_REVOKED_BEFORE_TURN'})
   assert.deepEqual(packets.map(p=>p.method),['initialize','initialized','thread/start'])
   assert.doesNotMatch(JSON.stringify(packets),/private|confidential/)
@@ -281,11 +523,11 @@ test('Codex 临时线程固定账号和只读策略，提示及上游资料只�
   const inputs={one:'审查 A',two:'审查 B\n"$HOME"'}
   const result=runCodex(task,inputs,{cwd:process.cwd(),memory:{verify(){},open(){}}})
   const send=packet=>child.stdout.write(JSON.stringify(packet)+'\n')
-  send({id:1,result:{}})
+  send(initialized)
   const {sandbox,approvalPolicy,ephemeral}=packets.at(-1).params
   assert.deepEqual({sandbox,approvalPolicy,ephemeral},{sandbox:'read-only',approvalPolicy:'never',ephemeral:true})
   assert.doesNotMatch(JSON.stringify(packets),/合并两个报告|审查 A/)
-  send({id:2,result:{thread:{id:'th'},sandbox:{type:'readOnly'},approvalPolicy:'never'}})
+  send(threadReply('th'))
   const {text}=packets.at(-1).params.input[0]
   assert.ok(text.startsWith(task.prompt))
   assert.ok(text.endsWith(JSON.stringify(inputs)))
@@ -298,7 +540,7 @@ test('Codex 临时线程固定账号和只读策略，提示及上游资料只�
 test('App Server 失败时不把协议错误中的敏感内容写入结果',async t=>{
   const {send,done}=memoryWorker(t)
   send({id:4,error:{message:'private'}})
-  await assert.rejects(done,{message:'Codex App Server 请求失败，请检查登录状态和版本'})
+  await assert.rejects(done,{code:'EXECUTION_UNCERTAIN',message:'Codex 执行中断，需核对进程状态'})
 })
 
 test('缺少上下文通道时在启动执行器之前拒绝任务',async t=>{
@@ -320,4 +562,47 @@ test('撤权后的迟到报告和本地工具请求均不再生效',async t=>{
   assert.equal(packets.at(-1).error.code,-32601)
   assert.deepEqual(saved,[])
   await assert.rejects(final(),/授权已失效/)
+})
+
+test('V2-03 原生轮次回执前的通知按目标补齐，重复消息不重复展示，提前结束不开介入',async t=>{
+  const notes=[]
+  const p=protocolProbe(t,{onMessage:text=>notes.push(text)})
+  p.send(initialized)
+  p.thread()
+  const notify=(method,params)=>p.send({method,params:{threadId:'th',turnId:'t',...params}})
+  const item={type:'agentMessage',id:'m',phase:'commentary',text:'进度'}
+  notify('item/completed',{turnId:'other',item:{...item,text:'other'}})
+  notify('item/completed',{item})
+  notify('item/completed',{item})
+  notify('item/completed',{item:{id:'end',type:'agentMessage',phase:'final_answer',text:'结果'}})
+  notify('turn/completed',{turn:{id:'t',status:'completed'}})
+  p.send({id:3,result:{turn:{id:'t'}}})
+  assert.equal(await p.done,'结果')
+  assert.deepEqual(notes,['进度'])
+  assert.ok(!p.calls.includes('ready'))
+})
+
+for (const terminal of [false,true]) test('V2-03 原生子 Agent 工具完成与后台退出分别核对 '+terminal,async t=>{
+  const {notify,final}=memoryWorker(t)
+  const child=(id,status)=>notify('item/completed',{item:{id,type:'collabAgentToolCall',tool:'spawnAgent',
+    receiverThreadIds:['worker'],agentsStates:{worker:{status}}}})
+  child('one','running')
+  if (terminal) child('two','completed')
+  if (terminal) assert.equal(await final(),'正式报告')
+  else await assert.rejects(final(),{code:'EXECUTION_UNCERTAIN'})
+})
+
+test('V2-03 取消等待原生中断、前台结束和子进程退出，不接受迟到的正文',async t=>{
+  const controller=new AbortController(),events=[]
+  const p=protocolProbe(t,{signal:controller.signal,observe:(_,event)=>events.push(event.kind)})
+  p.send(initialized)
+  p.thread()
+  p.send({id:3,result:{turn:{id:'t'}}})
+  controller.abort()
+  const interrupt=p.packets.at(-1)
+  assert.equal(interrupt.method,'turn/interrupt')
+  p.send({id:interrupt.id,result:{}})
+  p.send({method:'turn/completed',params:{threadId:'th',turn:{id:'t',status:'interrupted'}}})
+  await assert.rejects(p.done,/取消/)
+  assert.deepEqual(events.slice(-4),['cancel-requested','interrupt','foreground-ended','closed'])
 })

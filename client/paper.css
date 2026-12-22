@@ -1529,6 +1529,61 @@ fieldset > .row,
 .quota progress {
   margin: 6px 0;
 }
+.account-import {
+  margin: 16px 0;
+  padding: 12px 16px;
+  background: var(--rail);
+  border-radius: 16px;
+}
+.account-import button:not(.solid) {
+  color: var(--accent);
+}
+.account-import button[aria-pressed='true'] {
+  background: var(--tint);
+}
+.import-list {
+  display: grid;
+  gap: 8px;
+  max-height: 245px;
+  padding: 4px;
+  overflow: auto;
+}
+.import-row label {
+  cursor: pointer;
+}
+.import-row input:disabled {
+  color: var(--muted);
+  background: transparent;
+}
+.account-import > .wrap {
+  margin: 8px 0 2px;
+}
+.import-preview {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+.import-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 42%) 32px;
+  gap: 8px;
+  align-items: center;
+}
+.import-results {
+  padding: 0;
+  list-style: none;
+  max-height: 155px;
+  overflow: auto;
+}
+.import-results [data-status='ok'] {
+  color: var(--positive);
+}
+.import-results [data-status='failed'],
+.account-import [role='alert'] {
+  color: var(--negative);
+}
 .options {
   display: grid;
   gap: 12px;

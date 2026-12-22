@@ -1,3 +1,4 @@
+import { requireAuthority } from './authority.js'
 import type { Store } from './store.js'
 import type { DesktopCommand, Rule } from '../shared/contracts.js'
 import type { TaskSpec } from './domain.js'
@@ -5,6 +6,7 @@ import type { SnapshotBody } from './mem.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { policy } from './projects.js'
 import { checkBinding } from './accounts.js'
+import { readAccepted, reference, type Artifact } from './artifacts.js'
 import { hasAccess } from './pool.js'
 
 type TransferPair = {
@@ -119,6 +121,7 @@ function transferPair(db: Store,project: string,source: string,target: string,ve
   if (!row || row.runState!=='running' || row.compacted || row.policyVersion!==config.version ||
       !config.allowCrossAccount || hash(row.body)!==row.digest || !hasAccess(db,row.newDispatch) ||
       !hasAccess(db,row.oldDispatch)) throw new Error('交接来源、目标或授权无效')
+  requireAuthority(db,row.newDispatch)
   checkBinding(db,'codex:'+row.account,{runId:row.runId})
   verifyRules(db,project,row.oldDispatch)
   verifyRules(db,project,row.newDispatch)
@@ -127,11 +130,12 @@ function transferPair(db: Store,project: string,source: string,target: string,ve
 
 function verifyEvidence(db: Store,pair: TransferPair,progress: ApprovedProgress) {
   for(const ref of progress.evidence) {
-    const report=db.get<{output:string;payload_digest:string}>(`SELECT r.output,r.payload_digest FROM dispatch_inputs a
-      JOIN dispatch_inputs b USING(source_dispatch_id,report_version)
-      JOIN reports r ON r.dispatch_id=a.source_dispatch_id AND r.version=a.report_version
-      WHERE a.dispatch_id=? AND b.dispatch_id=? AND a.needs_id=?`,pair.oldDispatch,pair.newDispatch,ref)
-    if (!report || hash(report.output)!==report.payload_digest) throw new Error('只能交接双方均获授权的有效报告引用')
+    const report=db.get<Artifact>(`SELECT a.* FROM artifact_inputs x JOIN artifact_inputs y USING(artifact_id,version,digest,slot)
+      JOIN artifacts a USING(artifact_id,version) JOIN acceptance c USING(artifact_id,version)
+      WHERE x.dispatch_id=? AND y.dispatch_id=? AND x.needs_id=? AND x.slot='report' AND a.run_id=?`,
+      pair.oldDispatch,pair.newDispatch,ref,pair.runId)
+    if (!report || !hasAccess(db,report.dispatch_id)) throw new Error('只能交接双方均获授权的有效报告引用')
+    readAccepted(db,report.project_id,reference(report))
   }
 }
 

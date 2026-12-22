@@ -92,6 +92,9 @@ test('4D 连续三次换代保留实例、派发、用户修正和依赖，确�
     assert.equal(x.db.get('SELECT count(*) n FROM claims').n,1)
   }
   assert.equal(x.db.get("SELECT count(*) n FROM mem_rotations WHERE phase='confirmed'").n,3)
+  assert.equal(channel.save(snapshot(channel.usage(usage(71000)))).version,4)
+  assert.throws(()=>channel.rotate('原始任务'),/换代三次/)
+  assert.equal(x.view(id).tasks[0].context.generation,4)
   call.resolve('交付')
   const audit=await until(()=>x.calls[1])
   assert.deepEqual(audit.inputs,{a:'交付'})

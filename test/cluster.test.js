@@ -193,3 +193,43 @@ test('同名项目隔离、归档只读、重定位后旧窗口不得读取新�
   assert.equal(window.status,0,window.stderr)
   assert.deepEqual(JSON.parse(window.stdout).state.session.cluster,current)
 })
+
+test('V2-05 协调者跨轮重绑原任期，B 兼任上一跳目标和下一跳来源',async t=>{
+  const stop=Promise.withResolvers(),views=[]
+  const {db,send}=setup(t,async(task,inputs,{handoff,memory})=>{
+    await delay(2)
+    memory.open('thread-'+views.length,'turn')
+    if (!task.coordinator) return 'report'
+    if (handoff.claim) handoff.confirm(handoff.claim().ack)
+    const current=db.get("SELECT * FROM role_authority WHERE role_id='coordinator'")
+    views.push(current)
+    if (task.round===0 && current.epoch<=2) {
+      await handoff.save({mode:'request',completed:'done',pending:'verify',nextAction:'continue'})
+      if (current.epoch===2) await stop.promise
+      return 'late'
+    }
+    if (task.round===0) return JSON.stringify({action:'add',reason:'check',tasks:[
+      {id:'work',scope:'read-only',goal:'read',acceptance:'paths',deliverable:'report',dependsOn:[]}]})
+    return JSON.stringify({action:'finish',answer:'done',evidence:['work']})
+  })
+  const {id}=send({action:'submit',kind:'run',requestId:'chain',dynamic:true,text:'test',handoff:{}})
+  try {
+    await until(()=>views.length===2 && db.get("SELECT 1 FROM handoffs WHERE state='draining' AND epoch=3"))
+    const b=views[1].holder_dispatch
+    const rows=db.all('SELECT * FROM handoffs WHERE source=? OR target=? ORDER BY epoch',b,b)
+    assert.deepEqual(rows.map(r=>r.state),['confirmed','draining'])
+    assert.throws(()=>db.run("UPDATE handoffs SET state='uncertain' WHERE id=?",rows[0].id),/immutable/)
+    assert.throws(()=>db.run(`INSERT INTO handoffs(id,run_id,task_id,role,original,source_identity,source_scope,cause,state,epoch,plan_version,created_at)
+      VALUES('extra',?,'coord-0','coordinator','a','x','y','exhausted','waiting',4,1,0)`,id),/UNIQUE/)
+    stop.resolve()
+    await until(()=>send({action:'inspect',runId:id}).state==='completed')
+    assert.deepEqual(views.map(v=>v.epoch),[1,2,3,3])
+    assert.equal(new Set(views.map(v=>v.holder_dispatch)).size,4)
+    assert.ok(views[3].revision>views[2].revision)
+    const roles=send(cluster(id)).roles
+    assert.deepEqual(roles.find(r=>r.taskId==='coord-0').history.map(h=>h.epoch),[1,2,3])
+    assert.equal(roles.find(r=>r.taskId==='coord-1').history[0].authorityRole,'coordinator')
+    assert.equal(roles.find(r=>r.taskId==='work').history.length,1)
+    assert.equal(db.get('SELECT count(*) n FROM role_authority WHERE holder_dispatch IS NOT NULL').n,0)
+  } finally {stop.resolve()}
+})

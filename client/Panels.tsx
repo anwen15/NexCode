@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowRight, Bot, CircleUserRound, X } from 'lucide-react'
+import { AccountImportForm } from './AccountImport'
 import { budgetText, Pending } from './Thread'
 import {
   context,
@@ -12,6 +13,7 @@ import {
   type Rule,
   type Send,
   type AccountOperation,
+  type Packet,
   type Session,
   type State,
   type Task
@@ -39,11 +41,17 @@ export function Accounts({
   state,
   send,
   busy,
+  authorizing,
+  localLogin,
+  imported,
   notice
 }: {
   state: State
   send: Send
   busy: boolean
+  authorizing: boolean
+  localLogin?: Packet['localLogin']
+  imported?: Packet['imported']
   notice: string
 }) {
   const [alias, setAlias] = useState('')
@@ -89,7 +97,12 @@ export function Accounts({
     <>
       <small>账号池仅用于 {state.project}。停用和退出登录会影响所有项目。</small>
       {notice && <p role="status">{notice}</p>}
-      {busy && <button onClick={() => send({ action: 'cancelLogin' })}>取消登录</button>}
+      {imported && <ul className="import-results">
+        {imported.map(row => <li key={row.account} data-status={row.status}>
+          <strong>{row.account}</strong> · {row.message}
+        </li>)}
+      </ul>}
+      {authorizing && <button onClick={() => send({ action: 'cancelLogin' })}>取消登录</button>}
       <fieldset disabled={busy || state.archived}>
         <div className="row wrap">
           <input
@@ -105,7 +118,8 @@ export function Accounts({
             登录 Codex
           </button>
         </div>
-        <small>以小写字母开头，可含数字、下划线和短横线。登录仅在浏览器中完成。</small>
+        <small>以小写字母开头，可含数字、下划线和短横线。新账号授权在浏览器中完成。</small>
+        <AccountImportForm state={state} send={send} localLogin={localLogin} imported={imported} />
         {state.managedAccounts?.map((a) => {
           const idle = a.occupancy === 'idle',
             enabled = a.state === 'enabled',
@@ -573,16 +587,14 @@ export function TaskPanel({
           {question && <Pending item={question} run={run} send={send} locked={locked} />}
           <h3>工作区上下文{task.context && ' · 第 ' + task.context.generation + ' 代'}</h3>
           <p>{context(task.context)}</p>
-          {task.handoff && (
-            <p>
-              {handoffLabel(task.handoff)}
+          {task.handoffHistory?.map((move) => (
+            <p key={move.epoch}>
+              {handoffLabel(move)}
               <br />
-              {task.handoff.progressVersion
-                ? '共享进度 v' + task.handoff.progressVersion
-                : '依据平台已确认记录恢复'}
-              {task.coordinator && ' · 协调权版本 ' + task.handoff.epoch}
+              {move.progressVersion ? '共享进度 v' + move.progressVersion : '依据平台已确认记录恢复'}
+              {' · 第 ' + move.epoch + ' 任'}
             </p>
-          )}
+          ))}
           <h3>任务要求</h3>
           <p>{task.coordinator ? run.goal : task.title || task.prompt}</p>
           {task.acceptance && (

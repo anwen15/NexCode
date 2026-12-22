@@ -120,7 +120,8 @@ test('5I 交还后必须由新答疑任务决定，原答复即使迟到也无�
     if (task.coordinator) return task.round ? finish('a') : add(worker('a'))
     return task.resumed ? '已完成' : ask('coordinator')
   })
-  const r=await x.wait(r=>r.tasks.some(t=>t.replyTo && t.status==='running'))
+  // A claimed task already has status=running. Wait until the old executor owns the deferred reply.
+  const r=await x.wait(r=>count===1 && r.tasks.some(t=>t.replyTo && t.phase==='running'))
   x.send(response(x,r,r.inbox[0],'takeover'))
   const taken=x.inspect()
   assert.equal(taken.inbox[0].canReturn,true)
@@ -129,6 +130,30 @@ test('5I 交还后必须由新答疑任务决定，原答复即使迟到也无�
   const final=await x.wait(r=>r.state==='completed')
   assert.equal(final.inbox[0].answer,'覆盖取消路径')
   assert.equal(count,2)
+})
+
+test('V2-02 满槽且有对话排队时仍按截止时间转人工，迟到答复不能恢复',async t=>{
+  const hold=Promise.withResolvers()
+  const x=setup(t,task=>task.replyTo || task.id.startsWith('busy') ? hold.promise :
+    task.coordinator ? add(worker('a')) : ask('coordinator'))
+  try {
+    const r=await x.wait(r=>r.tasks.some(t=>t.replyTo && t.phase==='running'))
+    const busy=x.send({action:'submit',kind:'run',text:'busy',requestId:'busy',
+      plan:{tasks:[0,1,2].map(i=>({id:'busy'+i,account:'busy'+i,prompt:'hold'}))}})
+    await x.wait(()=>x.send({action:'inspect',runId:busy.id}).tasks.every(t=>t.phase==='running'))
+    x.send({action:'submit',kind:'chat',account:'chat',text:'queued',requestId:'chat'})
+    t.mock.method(Date,'now',()=>r.inbox[0].deadline)
+    x.host.pump()
+    x.host.pump()
+    assert.equal(x.inspect().inbox[0].state,'user')
+    assert.equal(x.host.active.size,4)
+    assert.equal(x.db.get("SELECT count(*) n FROM turns WHERE state='queued'").n,1)
+    assert.equal(x.db.get("SELECT count(*) n FROM events WHERE kind='inbox.escalated'").n,1)
+    hold.resolve(reply)
+    const late=await x.wait(r=>r.tasks.some(t=>t.replyTo && t.status==='completed'))
+    assert.equal(late.inbox[0].state,'user')
+    assert.equal(late.tasks.find(t=>t.id==='a').status,'waiting')
+  } finally {hold.resolve(reply)}
 })
 
 test('5E 超时和取消优先，答复不会自行恢复已取消的任务',async t=>{

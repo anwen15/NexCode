@@ -11,6 +11,9 @@ import { submission } from './workspace.js'
 import { parsePlan } from './workflow.js'
 import { digest } from './store.js'
 import { getAgent } from './agents.js'
+import type { CockpitSelection } from './login-files.js'
+import { detectLogin, importAccounts } from './account-import.js'
+import type { ImportResult } from '../shared/contracts.js'
 
 async function accountCommand(request:Connection, {operation,account,accountId,bindingVersion,instance,holder:interrupted,evidence,poolVersion,weight}: Extract<DesktopCommand,{action:'account'}>, signal: AbortSignal) {
   const expected = {accountId,bindingVersion,instance}
@@ -110,29 +113,44 @@ async function main() {
   }
   setTimeout(poll, 250).unref()
   for await (const line of input) {
-    let message:DesktopCommand
+    // File paths are added by the main process after native selection and confirmation.
+    let message:DesktopCommand & {filePaths?:string[];cockpit?:CockpitSelection[]}
     try {
       message = JSON.parse(line)
       if (typeof message?.action!=='string') throw new Error('缺少操作名称')
     } catch { send({error:'无效桌面请求'}); continue }
     if (message.action === 'cancelLogin') { authorization?.abort(); continue }
-    if (message.action === 'account') {
-      if (!values.live || authorization || message.instance !== state.instance) {
+    if (message.action === 'account.detect') {
+      if (values.live && !state.archived && message.instance===state.instance)
+        void detectLogin().then(localLogin=>send({localLogin}))
+      continue
+    }
+    if (message.action === 'account' || message.action==='account.import') {
+      if (!values.live || disconnected || state.archived || authorization || message.instance !== state.instance) {
         send({accountResult:'请在已连接的 Codex 窗口操作账号。',accountFailed:true})
         continue
       }
       authorization = new AbortController()
-      const done = (error?:unknown) => {
-        authorization = null
+      const done = (error?:unknown,imported?:ImportResult[]) => {
         if (closed) return
         pending = pending.then(async ()=>{
           try { await refresh(true) } catch (e) { error ??= e }
+          authorization=null
+          if (message.action==='account.import') {
+            const count=imported?.filter(item=>item.status==='ok').length ?? 0
+            send({imported,accountFailed:!!error || count!==imported?.length,
+              accountResult:error?'导入未完成，请重新核对账号状态。':'已添加 '+count+' / '+imported?.length+' 个账号'})
+            return
+          }
           const notice=message.operation==='pool' ? '当前项目的账号池已更新' :
             message.operation==='refresh' ? '额度与执行能力已重新核对' : '账号状态已更新'
           send({accountResult:error ? failure(error).message : notice,accountFailed:!!error})
         })
       }
-      accountCommand(request,message,authorization.signal).then(()=>done(),done)
+      if (message.action==='account.import') {
+        importAccounts(request,state.instance,message,message.filePaths,authorization.signal,
+          importProgress=>send({importProgress}),message.cockpit).then(results=>done(undefined,results),done)
+      } else accountCommand(request,message,authorization.signal).then(()=>done(),done)
       continue
     }
     pending = pending.then(async () => {
@@ -179,9 +197,16 @@ async function main() {
           if (values.live && !message.id) {
             const bindings='bindings' in message ? message.bindings : undefined
             if (!Array.isArray(bindings)) throw new Error('请先选择账号')
-            if (message.kind === 'run') assigned = {tasks:plan.tasks.map(t=>({
-              ...t, account:bindings.find(b=>b.taskId===t.id)?.account ?? t.account
-            }))}
+            if (message.kind === 'run') assigned = {tasks:plan.tasks.map(t=>{
+              const selected=bindings.find(b=>b.taskId===t.id)
+              if (selected && !selected.automatic && selected.agent!==undefined && selected.agent!=='codex') {
+                if (message.dynamic || selected.agent!==state.acp?.agent || !state.acp.bindings.some(b=>
+                    b.account===selected.account && b.accountId===selected.accountId && b.bindingVersion===selected.bindingVersion))
+                  throw new Error('请重新选择可用的 ACP 执行器')
+                return {...t,agent:selected.agent,account:selected.account}
+              }
+              return {...t,account:selected?.account??t.account}
+            })}
             else if (message.kind !== 'chat') throw new Error('请重新选择可用账号')
           }
           const body = submission(assigned, { ...message, requestId,
@@ -195,8 +220,16 @@ async function main() {
             const error = failure(cause)
             if (!error.unknown) throw error
             // Never re-submit an ambiguous input. Recover the original receipt first.
-            const receipt = await request({ action:'receipt', scope:body.kind, requestId })
-            if (!receipt) throw new Error('未确认投递，请先核对历史。请求 ' + requestId)
+            const query=()=>request({action:'submission.status',scope:body.kind,requestId})
+            let receipt=await query()
+            for (let i=0;receipt?.state==='checking' && i<30;i++) {
+              await new Promise(resolve=>setTimeout(resolve,500))
+              receipt=await query()
+            }
+            if (receipt?.state!=='created') {
+              const reason=receipt?.state==='checking'?'仍在预检，请先核对历史':receipt?.reason??'未确认投递，请先核对历史'
+              throw new Error(reason+'。请求 '+requestId)
+            }
             result = { id:receipt.id, state:await request({ action:'state',id:receipt.id,plan }) }
           }
           selected = result.id

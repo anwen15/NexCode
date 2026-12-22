@@ -1,7 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, session, nativeTheme } = require('electron')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
-const { dirname, join, resolve } = require('node:path')
+const { basename, dirname, join, resolve } = require('node:path')
+const { randomUUID } = require('node:crypto')
 const { existsSync, readFileSync, writeFileSync, renameSync } = require('node:fs')
 const { pathToFileURL } = require('node:url')
 
@@ -125,6 +126,8 @@ function open(project, live, plan, initialView) {
 ipcMain.on('ready', (event) => {
   const client = source(event)
   if (!client) return
+  client.authFiles = null
+  client.cockpit = null
   client.child?.stdin.end()
   const { project, live, plan } = client
   const args = [join(runtime, 'src/desktop.js')]
@@ -161,10 +164,50 @@ ipcMain.on('ready', (event) => {
   })
 })
 
-ipcMain.on('command', (event, msg) => {
+ipcMain.on('command', async (event, msg) => {
   const client = source(event)
   if (!client) return
-  if (msg?.action === 'repository.add') {
+  if (msg?.action === 'account.detect') {
+    if (!client.live) return
+    msg = { action: msg.action, instance: msg.instance }
+  } else if (msg?.action === 'account.import') {
+    const { accounts, source: kind, instance, ids } = msg
+    const reject = (accountResult) => event.sender.send('snapshot', { accountResult, accountFailed: true })
+    if (!client.live || client.confirming || !['local', 'files', 'browser', 'cockpit'].includes(kind) ||
+        !Array.isArray(accounts) || !accounts.length || accounts.length > 20 ||
+        accounts.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9_-]{0,47}$/.test(a)) ||
+        new Set(accounts).size !== accounts.length || (kind === 'local' && accounts.length !== 1))
+      return reject('请核对导入方式与账号别名。')
+    let filePaths, cockpit
+    if (kind === 'files' || kind === 'cockpit') {
+      const files = kind === 'cockpit' ? client.cockpit : client.authFiles
+      if (!files || !Array.isArray(ids) || ids.length !== accounts.length || new Set(ids).size !== ids.length ||
+          ids.some(id => !files.has(id))) return reject('文件选择已失效，请重新选择。')
+      if (kind === 'cockpit') cockpit = ids.map(id => files.get(id))
+      else filePaths = ids.map(id => files.get(id))
+    }
+    const child = client.child
+    client.confirming = true
+    try {
+      const detail = kind === 'browser'
+        ? '将逐个打开浏览器，请核对每次授权的身份。'
+        : '登录文件含敏感凭据。将复制到当前 Windows 用户的独立账号目录，由 Codex 使用和刷新。原文件保留，两份登录状态可能互相影响。仅导入你有权使用的账号。'
+      const lines = accounts.map((a, i) => kind === 'browser' ? a :
+        (cockpit ? cockpit[i].name : filePaths ? filePaths[i] : '本机 Codex · auth.json') + '  →  ' + a)
+      const result = await dialog.showMessageBox(client.window, {
+        type: 'question', title: 'NexCode', message: '确认添加 ' + accounts.length + ' 个 Codex 账号？',
+        detail: detail + '\n\n' + lines.join('\n'), buttons: ['取消', '确认添加'], defaultId: 0, cancelId: 0
+      })
+      if (client.window.isDestroyed() || child !== client.child) return
+      if (result.response !== 1) return reject('已取消添加。')
+      if (kind === 'files') client.authFiles = null
+      if (kind === 'cockpit') client.cockpit = null
+    } catch {
+      if (!client.window.isDestroyed()) reject('无法确认导入，请重试。')
+      return
+    } finally { client.confirming = false }
+    msg = { action: 'account.import', source: kind, instance, accounts, filePaths, ids, cockpit }
+  } else if (msg?.action === 'repository.add') {
     if (!client.live || !client.repository || client.repository !== msg.path)
       return event.sender.send('snapshot', { error: '请重新选择协作仓库。' })
     client.repository = null
@@ -175,6 +218,46 @@ ipcMain.on('command', (event, msg) => {
 
 ipcMain.handle('choose', async (event, kind) => {
   const client = source(event)
+  if (client?.live && !client.confirming && (kind === 'cockpitLocal' || kind === 'cockpitExport')) {
+    const child = client.child
+    const local = kind === 'cockpitLocal'
+    let path
+    if (local) {
+      const answer = await dialog.showMessageBox(client.window, {
+        type: 'question', title: 'Cockpit Tools', message: '读取本机 Cockpit Tools 的 Codex 账号列表？',
+        detail: '预览只读取账号索引并显示脱敏名称。勾选并再次确认后才读取对应的登录文件。',
+        buttons: ['取消', '读取列表'], defaultId: 0, cancelId: 0
+      })
+      if (answer.response !== 1) return
+    } else {
+      const result = await dialog.showOpenDialog(client.window, {
+        title: '选择 Cockpit Tools 导出的 Codex 账号 JSON', properties: ['openFile'],
+        filters: [{ name: 'Cockpit Tools', extensions: ['json'] }]
+      })
+      if (result.canceled || !result.filePaths[0]) return
+      path = result.filePaths[0]
+    }
+    if (client.window.isDestroyed() || client.child !== child) return
+    try {
+      const { previewCockpit } = await import(pathToFileURL(join(runtime, 'src/login-files.js')).href)
+      const rows = previewCockpit(path)
+      client.cockpit = new Map(rows.map(row => [row.id, row]))
+      return rows.map(({ id, name }) => ({ id, name }))
+    } catch {
+      return []
+    }
+  }
+  if (client?.live && kind === 'authFiles' && !client.confirming) {
+    const child = client.child
+    const result = await dialog.showOpenDialog(client.window, {
+      title: '选择 Codex 登录文件（可多选）', properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Codex 登录文件', extensions: ['json'] }]
+    })
+    if (result.canceled || client.window.isDestroyed() || client.child !== child) return
+    if (result.filePaths.length > 20) return []
+    client.authFiles = new Map(result.filePaths.map(path => [randomUUID(), path]))
+    return [...client.authFiles].map(([id, path]) => ({ id, name: basename(path) }))
+  }
   if (!client || !['project', 'mode', 'accounts', 'plan', 'repository'].includes(kind)) return
   const { window, live, project, plan } = client
   if (kind === 'mode' && live) return open(project, false, plan)

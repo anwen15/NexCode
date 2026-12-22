@@ -62,7 +62,7 @@ export type TaskRow = {task_id:string; status:TaskStatus; version:number; error:
 export type DispatchPhase = 'claimed'|'starting'|'running'|'uncertain'|'reported'|'cancelled'|'failed'|'answered'|'question'|'replaced'|'deferred'
 export type DispatchRow = {
   run_id:string; task_id:string; dispatch_id:string; phase:DispatchPhase; agent:string; account:string
-  inputs_json:string; owner_id:string; released_at:string|null; started_at:number
+  inputs_json:string; task_version:number|null; owner_id:string; released_at:string|null; started_at:number
 }
 export type ReportInput = {taskId:string; dispatchId:string; reportVersion:number}
 
@@ -87,7 +87,8 @@ export type TurnRow = {
   turn_id:string; session_id:string; state:string; input:string; output:string|null; error:string|null
 }
 export type ChatTurn = TurnRow & {
-  project_id:string; account:string; source_run_id:string|null; source_dispatch:string|null; source_version:number|null
+  generation:number
+  project_id:string; agent:string; account:string; source_run_id:string|null; source_dispatch:string|null; source_version:number|null
 }
 export type RepoRow = {repo_id:string; checkout_path:string; binding_version:number; dirty:number; base_ref:string|null}
 export type Baseline = Omit<RepoRow,'base_ref'> & {ref:string|null}
@@ -95,6 +96,7 @@ export type SubmitRequest = {
   kind:'chat'|'run'|'steer'; text:string; requestId:string; plan?:Plan; instance?:string; id?:string
   bindings?:Binding[]; account?:string; taskId?:string; dispatchId?:string; generation?:number; sessionId?:string
   expectedPolicyVersion?:number; expectedEventSequence?:number; dynamic?:boolean; review?:boolean
+  correction?:{visibility:'local'|'shared'|'withdrawn';supersedes?:number}
   handoff?:{poolVersion?:string}; development?:string; demoInteractive?:boolean
 }
 export type Control = {

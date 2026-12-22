@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { checkSelection, checkBinding, occupied } from './accounts.js'
 import { snapshotOf } from './quota.js'
 import { quote } from './ledger.js'
+import { accountKey,DEFAULT_AGENT } from './workflow.js'
 
 type Member = AccountRow & {weight:number; grant_id:string}
 type Schedule = (a:AccountRow,q:QuotaSnapshot)=>void
@@ -76,20 +77,27 @@ export function changeMember(db:Store,project:string,{account,expected,poolVersi
 export function authorizePool(db: Store,project: string,task: Pick<TaskSpec,'agent'|'account'|'grants'|'automatic'>,selection: Extract<Binding,{automatic:true}>) {
   const list=members(db,project)
   if (!list.length || poolVersion(list)!==selection.poolVersion) throw new Error('项目账号池为空或已变化，请重新选择')
-  if (task.agent!=='codex') throw new Error('仅支持 Codex 项目账号池')
+  if (task.agent!==DEFAULT_AGENT) throw new Error('仅支持 Codex 项目账号池')
   task.account=null
   task.automatic=true
   task.grants=list.map(m=>m.grant_id)
 }
 
+const revokedGrant=`NOT EXISTS (SELECT 1 FROM pool_members p JOIN managed_accounts a
+      ON a.account_id=p.account_id AND a.version=p.version WHERE p.grant_id=d.grant_id
+      AND p.project_id=r.project_id AND a.state='enabled' AND a.identity_hash=d.identity_hash)`
+
 export function hasAccess(db: Store,dispatchId: string) {
   return !db.get(`SELECT 1 FROM pool_decisions d JOIN runs r USING(run_id)
-    WHERE d.dispatch_id=? AND NOT EXISTS (SELECT 1 FROM pool_members p JOIN managed_accounts a
-      ON a.account_id=p.account_id AND a.version=p.version WHERE p.grant_id=d.grant_id
-      AND p.project_id=r.project_id AND a.state='enabled' AND a.identity_hash=d.identity_hash)`,dispatchId)
+    WHERE d.dispatch_id=? AND ${revokedGrant}`,dispatchId)
 }
 
-function eligible(db: Store,a: AccountRow,q: QuotaSnapshot|null) {
+export function revokedDispatches(db:Store,ids:string[]) {
+  return new Set(db.all<{dispatch_id:string}>(`SELECT d.dispatch_id FROM pool_decisions d JOIN runs r USING(run_id)
+    WHERE d.dispatch_id IN (SELECT value FROM json_each(?)) AND ${revokedGrant}`,JSON.stringify(ids)).map(d=>d.dispatch_id))
+}
+
+export function eligibilityIssue(db: Store,a: AccountRow,q: QuotaSnapshot|null) {
   if (!a.identity_hash || a.health!=='signed-in' || a.operation) return '身份未核实'
   if (q?.blocked) return '额度受限'
   if (!q?.scope || q.unavailable || q.partial || !q.observedAt) return '额度未知或不完整'
@@ -105,7 +113,7 @@ function eligible(db: Store,a: AccountRow,q: QuotaSnapshot|null) {
 
 export function evaluate(db:Store,run:RunRow,task:TaskSpec,a:AccountRow,dispatchId?:string) {
   const q=snapshotOf(a)
-  const reason=eligible(db,a,q)
+  const reason=eligibilityIssue(db,a,q)
   if (reason || !q) return {reason:reason??'额度未知'}
   const rows=quote(db,run,task,a,q,dispatchId)
   if (!rows) return {reason:'窗口余量不足或预算不匹配'}
@@ -118,19 +126,22 @@ export function evaluate(db:Store,run:RunRow,task:TaskSpec,a:AccountRow,dispatch
 
 export function choose(db: Store,run: RunRow,task: TaskSpec,settings: {hold?:boolean;schedule?:Schedule}={}) {
   const {hold=false,schedule}=settings
-  const move=db.get<{source_scope:string;source_identity:string}>("SELECT source_scope,source_identity FROM handoffs WHERE run_id=? AND task_id=? AND state='waiting'",run.run_id,task.id)
+  const excluded=db.all<{source_scope:string;source_identity:string}>(`SELECT h.source_scope,h.source_identity
+    FROM handoffs w JOIN handoffs h USING(run_id,role) WHERE w.run_id=? AND w.task_id=? AND w.state='waiting'
+    AND h.epoch<=w.epoch`,run.run_id,task.id)
   const list=members(db,run.project_id).filter(a=>task.grants?.includes(a.grant_id))
   const recent=db.all<{identity_hash:string}>(`SELECT d.identity_hash FROM pool_decisions d JOIN runs r USING(run_id)
     JOIN dispatches s USING(dispatch_id) WHERE r.project_id=? AND s.phase!='deferred'
     ORDER BY d.rowid DESC LIMIT 20`,run.project_id)
   const details:Entry[]=[], options:Candidate[]=[]
   for (const a of list) {
-    const account=a.account_key.slice(6)
+    const [provider,account]=a.account_key.split(':')
+    if (provider!==task.agent) continue
     const entry:Entry={account,weight:a.weight,bindingVersion:a.version}
     details.push(entry)
     const q=snapshotOf(a)
     if (q && schedule) schedule(a,q)
-    if (move && (move.source_scope===q?.scope || move.source_identity===a.identity_hash)) {
+    if (excluded.some(move=>move.source_scope===q?.scope || move.source_identity===a.identity_hash)) {
       entry.reason='原身份或共享额度范围，不能接替'
       continue
     }
@@ -178,7 +189,7 @@ export function protectLead(db: Store,run: RunRow,task: TaskSpec,schedule: Sched
     a=winner.a
     rows=winner.rows
   } else {
-    try { a=checkBinding(db,'codex:'+task.account,{runId:run.run_id}) }
+    try { a=checkBinding(db,accountKey(task),{runId:run.run_id}) }
     catch (error) { if (failure(error).code==='STALE_ACCOUNT') return false; throw error }
     const q=snapshotOf(a)
     if (q && schedule) schedule(a,q)

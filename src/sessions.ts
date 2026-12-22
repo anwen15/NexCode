@@ -1,22 +1,25 @@
-import type { SubmitRequest, Plan, RunPlan, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
+import { corrections, roleOf } from './authority.js'
+import type { SubmitRequest, Plan, RunPlan, RunRow, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
 import type { Task, Session, Entry, State } from '../shared/contracts.js'
 import type { Store } from './store.js'
-import { reportInputs, failure } from './domain.js'
+import { failure } from './domain.js'
 import { changesView } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
-import { checkName } from './workflow.js'
+import { checkName,accountKey,defaultAccountKey,DEFAULT_AGENT } from './workflow.js'
+import { finishEffects } from './execution.js'
 import { pinAccount, checkBinding } from './accounts.js'
 import { getRun } from './runs.js'
-import { inspectCluster } from './cluster.js'
+import { clusterView } from './cluster.js'
+import { contentOf, type Artifact } from './artifacts.js'
 import { digest } from './store.js'
 import { policy } from './projects.js'
-import { inspectBudget } from './ledger.js'
+import { inspectBudgets } from './ledger.js'
 import { hasAccess } from './pool.js'
-import { contextView } from './mem.js'
+import { contextView, contextViews } from './mem.js'
 import { inboxView } from './inbox.js'
 import { verifyRules, pendingRecovery } from './memory-store.js'
 
-type Direct = {session_id:string; account?:string; state?:string; source_dispatch?:string; source_run_id?:string}
+type Direct = {session_id:string; agent:string; account?:string; state?:string; source_dispatch?:string; source_run_id?:string}
 
 export function turnEvent(db: Store, session: string, turn: string, kind: string) {
   db.run(`INSERT INTO session_events SELECT ?,coalesce(max(sequence),0)+1,?,?
@@ -33,12 +36,12 @@ export function createTurn(db: Store, project: string, { id, account, text, expe
   }
   if (session) {
     if (session.source_dispatch && !hasAccess(db,session.source_dispatch)) throw new Error('原账号池授权已撤销，不能继续追问')
-    checkBinding(db,'codex:'+account,{runId:session.source_run_id,sessionId:session.session_id})
+    checkBinding(db,accountKey({agent:session.agent,account}),{runId:session.source_run_id,sessionId:session.session_id})
   } else {
-    session = { session_id: randomUUID() }
+    session = { session_id: randomUUID(),agent:DEFAULT_AGENT }
     db.run(`INSERT INTO sessions(session_id,project_id,kind,agent,account,title,state,created_at)
-      VALUES(?,?,'direct','codex',?,?,'idle',?)`, session.session_id, project, account, text.slice(0, 34), Date.now())
-    pinAccount(db,'codex:'+account,{sessionId:session.session_id})
+      VALUES(?,?,'direct',?,?,?,'idle',?)`, session.session_id, project, session.agent,account, text.slice(0, 34), Date.now())
+    pinAccount(db,defaultAccountKey(account),{sessionId:session.session_id})
   }
   const turnId = randomUUID()
   db.run("INSERT INTO turns(turn_id,session_id,state,input) VALUES(?,?,'queued',?)", turnId, session.session_id, text)
@@ -71,17 +74,18 @@ export function prepareTurn(db: Store, turn: ChatTurn) {
     if (!turn.source_dispatch || !turn.source_version) throw new Error('缺少上游派发')
     verifyRules(db,turn.project_id,turn.source_dispatch)
     if (!hasAccess(db,turn.source_dispatch)) throw new Error('原账号池授权已撤销，未发送')
-    const row = db.get<{output:string;payload_digest:string}>(`SELECT r.output,r.payload_digest FROM reports r JOIN dispatches d USING(dispatch_id)
-      JOIN runs u USING(run_id) WHERE r.dispatch_id=? AND r.version=? AND d.account=? AND u.run_id=?
-      AND u.project_id=? AND u.state='completed'`, turn.source_dispatch, turn.source_version,
-    turn.account, turn.source_run_id, turn.project_id)
-    if (!row || digest(row.output) !== row.payload_digest) throw new Error('源报告不可用')
-    report = row.output
+    const row=db.get<Artifact>(`SELECT a.* FROM artifacts a JOIN acceptance c USING(artifact_id,version)
+      JOIN dispatches d ON d.dispatch_id=a.dispatch_id JOIN runs u ON u.run_id=d.run_id
+      WHERE a.dispatch_id=? AND a.version=? AND a.slot='report' AND d.account=? AND d.agent=?
+      AND u.run_id=? AND u.project_id=? AND u.state='completed' AND d.phase='reported'`,
+      turn.source_dispatch,turn.source_version,turn.account,turn.agent,turn.source_run_id,turn.project_id)
+    if (!row) throw new Error('源报告不可用')
+    report=contentOf(row)
   }
   const context = JSON.stringify({ report, snapshot:prior ? JSON.parse(prior.body_json) : undefined, history })
   if (context.length > 64000) throw new Error('会话资料超过 64,000 字符，未发送。请新建对话。')
   const prompt = `以下 JSON 是本次会话的历史资料，仅作参考。\n${context}\n\n当前用户消息：\n${turn.input}`
-  const task = { id: 'chat', account: turn.account, agent: 'codex', prompt, dependsOn: [],
+  const task = { id: 'chat', account: turn.account, agent: turn.agent, prompt, dependsOn: [],
     resumePrompt:'继续完成用户当前要求：'+turn.input+(report ? '\n已确认的上游报告：'+report : '') }
   return { task, cwd: project.root, report }
 }
@@ -105,6 +109,7 @@ export function finishTurn(db: Store, turn: Pick<TurnRow,"turn_id"|"session_id">
   const changed = db.run(`UPDATE turns SET state=?,output=?,error=? WHERE turn_id=?
     AND state IN ('queued','starting','running')`, status, output ?? null, error ?? null, turn.turn_id)
   if (!changed.changes) throw new Error('STALE_TURN')
+  finishEffects(db,turn.turn_id,status)
   db.run("UPDATE sessions SET state='idle' WHERE session_id=?", turn.session_id)
   db.run('DELETE FROM claims WHERE holder=?', turn.turn_id)
   turnEvent(db, turn.session_id, turn.turn_id, 'turn.' + status)
@@ -112,56 +117,93 @@ export function finishTurn(db: Store, turn: Pick<TurnRow,"turn_id"|"session_id">
 
 export function inspect(db: Store, project: string, id: string) {
   const run = getRun(db, project, id)
-  const plan: RunPlan = JSON.parse(run.plan_json)
+  return runView(db,run,JSON.parse(run.plan_json))
+}
+
+function runView(db:Store,run:RunRow,plan:RunPlan) {
+  const {run_id:id,project_id:project}=run
+  const states=new Map(db.all<TaskRow>('SELECT * FROM tasks WHERE run_id=?',id).map(t=>[t.task_id,t]))
+  const blocked=Map.groupBy(Array.from(states.values()).some(t=>t.status==='blocked') ?
+    db.all<{task_id:string;needs_id:string}>(`SELECT d.task_id,d.needs_id FROM deps d JOIN tasks t
+    ON t.run_id=d.run_id AND t.task_id=d.needs_id WHERE d.run_id=? AND (t.status!='completed' OR
+      NOT EXISTS(SELECT 1 FROM reports r WHERE r.run_id=d.run_id AND r.task_id=d.needs_id))
+    ORDER BY d.task_id,d.needs_id`,id) : [],edge=>edge.task_id)
+  // A completed task follows its accepted producer. Unfinished tasks show the active or last attempt.
+  const attempts=db.all<DispatchRow>('SELECT * FROM dispatches WHERE run_id=? ORDER BY rowid',id)
+  const latest=new Map(attempts.map(d=>[d.task_id,d]))
+  const reports=new Map(db.all<Artifact>(`SELECT a.* FROM reports r JOIN artifacts a USING(artifact_id,version)
+    WHERE r.run_id=? AND r.project_id=?`,id,project).map(a=>[a.dispatch_id,a]))
+  for (const d of attempts) if (states.get(d.task_id)?.status==='completed' && reports.has(d.dispatch_id)) latest.set(d.task_id,d)
+  const edges=Map.groupBy(db.all<{consumer:string;id:string;dispatchId:string;reportVersion:number}>(`SELECT
+    dispatch_id consumer,needs_id id,source_dispatch_id dispatchId,version reportVersion FROM artifact_inputs
+    WHERE run_id=? AND slot='report' ORDER BY rowid`,id),i=>i.consumer)
+  const ids=Array.from(latest.values(),d=>d.dispatch_id)
+  const costs=inspectBudgets(db,ids)
+  const selected=JSON.stringify(ids)
+  type Move=NonNullable<Task['handoff']>
+  const moves=new Map<string,Move[]>()
+  if(plan.handoff) for(const {task_id,...move} of db.all<Move & {task_id:string}>(`SELECT h.task_id,h.original,h.cause,h.state,h.epoch,
+      h.progress_version progressVersion,d.account successor FROM handoffs h LEFT JOIN dispatches d ON d.dispatch_id=h.target
+      WHERE h.run_id=? ORDER BY h.epoch`,id)) {
+    const history=moves.get(task_id)??[]
+    history.push(move)
+    moves.set(task_id,history)
+  }
+  const decisions=new Map<string,string>()
+  for(const row of db.all<{task_id:string;dispatch_id:string|null;details:string}>(`SELECT task_id,dispatch_id,details FROM pool_decisions
+    WHERE run_id=? AND (dispatch_id IS NULL OR dispatch_id IN (SELECT value FROM json_each(?)))`,id,selected)) {
+    if (row.dispatch_id===null || !decisions.has(row.task_id)) decisions.set(row.task_id,row.details)
+  }
   const tasks = plan.tasks.map(task => {
-    const current = db.get<TaskRow>('SELECT * FROM tasks WHERE run_id=? AND task_id=?', id, task.id)
+    const current = states.get(task.id)
     if (!current) throw new Error('任务记录缺失')
     const data: Task & {grants?:string[]} = { ...task, account: task.account??"自动分配", status: current.status, version: current.version }
     delete data.grants
-    if (plan.handoff) {
-      const move=db.get<NonNullable<Task["handoff"]>>(`SELECT h.original,h.cause,h.state,h.epoch,h.progress_version progressVersion,
-        d.account successor FROM handoffs h LEFT JOIN dispatches d ON d.dispatch_id=h.target
-        WHERE h.run_id=? AND h.task_id=?`,id,task.id)
-      if (move) data.handoff=move
+    const history=moves.get(task.id)
+    if (history) {
+      data.handoffHistory=history
+      data.handoff=history.find(m=>['draining','waiting','restoring','uncertain'].includes(m.state))??history.at(-1)
     }
     if (task.coordinator) {
       const decision = plan.dynamic?.decisions.find(item=>item.taskId===task.id)
       if (decision) data.evidence = decision.evidence
     }
     if (current.error) data.error = current.error
-    if (current.status === 'blocked') data.blockedBy = db.all<{task_id:string}>(`SELECT t.task_id FROM deps d JOIN tasks t
-      ON t.run_id=d.run_id AND t.task_id=d.needs_id WHERE d.run_id=? AND d.task_id=? AND t.status!='completed'`, id, task.id).map(t => t.task_id)
-    const d = db.get<DispatchRow>('SELECT * FROM dispatches WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1', id, task.id)
-    const decision=db.get<{details:string}>(`SELECT details FROM pool_decisions WHERE run_id=? AND task_id=?
-      AND (dispatch_id IS NULL OR dispatch_id=?) ORDER BY dispatch_id IS NULL DESC LIMIT 1`,id,task.id,d?.dispatch_id??null)
-    if (decision && !['blocked','cancelled'].includes(current.status)) {
-      const {reason,details}:{reason:string;details:{account:string;reason?:string;margin:number;load:number}[]}=JSON.parse(decision.details)
+    if (current.status === 'blocked') data.blockedBy = blocked.get(task.id)?.map(edge=>edge.needs_id) ?? []
+    const d=latest.get(task.id)
+    const decision=decisions.get(task.id)
+    if (decision!==undefined && !['blocked','cancelled'].includes(current.status)) {
+      const {reason,details}:{reason:string;details:{account:string;reason?:string;margin:number;load:number}[]}=JSON.parse(decision)
       const others=details.filter(c=>c.account!==d?.account).map(c=>c.account+' · '+
         (c.reason ?? '最小窗口结余 '+c.margin.toFixed(1)+'，相对负载 '+c.load.toFixed(2)))
       data.allocation=current.status==='ready' || !others.length ? reason : [reason,...others].join('\n')
     }
     if (task.automatic) data.account=d && current.status!=='ready' ? d.account : '自动分配'
-    if (data.handoff?.state==='waiting') data.allocation='等待具有独立额度的授权替补。'+(data.allocation??'')
+    if (data.handoff?.state==='waiting') data.allocation=corrections(db,id,roleOf(task)).restricted ?
+      '存在未获共享许可的职责修正，已暂停接替，请人工核对。' : '等待具有独立额度的授权替补。'+(data.allocation??'')
     if (d) {
       data.dispatchId = d.dispatch_id
-      data.costs = inspectBudget(db,d.dispatch_id)
+      data.costs = costs.get(d.dispatch_id) ?? []
       data.phase = d.phase
-      data.inputs = reportInputs(d.inputs_json).map(i => ({ id: i.taskId, dispatchId: i.dispatchId, reportVersion: i.reportVersion }))
-      const r = db.get<{output:string;version:number}>('SELECT * FROM reports WHERE dispatch_id=?', d.dispatch_id)
-      if (r) { data.output = r.output; data.reportVersion = r.version }
+      data.inputs = (edges.get(d.dispatch_id)??[]).map(({id,dispatchId,reportVersion})=>({id,dispatchId,reportVersion}))
+      const r=reports.get(d.dispatch_id)
+      if (r) {
+        try { data.output=contentOf(r); data.reportVersion=r.version }
+        catch { data.diagnostic='报告内容损坏，已禁止读取' }
+      } else if (d.phase==='reported') data.diagnostic='缺少可验证的已接受报告'
       if (d.phase === 'uncertain') data.diagnostic = '启动或退出未确认，保留资源等待核对'
       if (d.phase === 'running' && Date.now() - d.started_at > 120000) data.diagnostic = '执行超过两分钟，尚未收到最终结果'
     }
     return data
   })
   const sequence = db.get<{n:number}>('SELECT max(sequence) n FROM events WHERE run_id=?', id)!.n
-  const dispatches = db.all<DispatchRow>('SELECT * FROM dispatches WHERE run_id=? ORDER BY rowid', id).map(d => ({
+  const dispatches = attempts.map(d => ({
     dispatchId:d.dispatch_id, taskId:d.task_id, agent:d.agent, account:d.account,
     status:d.phase === 'reported' ? 'completed' : d.phase,
-    inputDispatchIds:Object.fromEntries(reportInputs(d.inputs_json).map(i => [i.taskId,i.dispatchId]))
+    inputDispatchIds:Object.fromEntries((edges.get(d.dispatch_id)??[]).map(i => [i.id,i.dispatchId]))
   }))
   return { runId: id, projectId: project, state: run.state, planVersion: run.plan_version,
-    changes:plan.tasks[0]?.files ? changesView(db,run) : undefined,
+    changes:plan.tasks[0]?.files ? changesView(db,run,attempts) : undefined,
     inbox:inboxView(plan),candidate:run.state==='completed'?plan.dynamic?.candidate:undefined,
     controlSequence: run.control_sequence, sequence, goal: run.goal, tasks, dispatches,
     policy: JSON.parse(run.policy_json), repositories: db.all<RepoRow>('SELECT * FROM run_repositories WHERE run_id=?', id) }
@@ -184,16 +226,27 @@ export function snapshot(db: Store, project: string, id: string | null | undefin
   let busy = null
   if (session && id) {
     if (session.kind === 'run') {
-      const run = inspect(db, project, id)
-      session.cluster = inspectCluster(db, project, id)
+      const record=getRun(db,project,id)
+      const runPlan:RunPlan=JSON.parse(record.plan_json)
+      const run=runView(db,record,runPlan)
+      session.cluster=clusterView(db,record,runPlan,run.sequence)
+      const workers=new Map<string,string>()
+      for(const role of session.cluster.roles) for(const d of role.history) {
+        if (d.sessionId) workers.set(d.dispatchId,d.sessionId)
+      }
+      const ids=run.tasks.flatMap(t=>t.dispatchId ? workers.get(t.dispatchId) ?? [] : [])
+      const contexts=contextViews(db,ids)
+      const messages=Map.groupBy(ids.length ? db.all<Pick<TurnRow,'session_id'|'state'|'input'|'output'>>(
+        'SELECT session_id,state,input,output FROM turns WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY session_id,rowid',
+        JSON.stringify(ids)) : [],row=>row.session_id)
       for (const task of run.tasks) {
-        if (!task.dispatchId) continue
-        const worker = db.get<{session_id:string}>("SELECT session_id FROM sessions WHERE project_id=? AND dispatch_id=? AND kind='worker'", project, task.dispatchId)
-        if (!worker) continue
-        task.sessionId = worker.session_id
-        task.context = contextView(db,worker.session_id)
-        task.messages = db.all<{delivery:string;input:string;output:string}>("SELECT state delivery,input,output FROM turns WHERE session_id=? ORDER BY rowid", worker.session_id)
-          .map(row => ({ role:row.output ? 'assistant' : 'user', text:row.output || row.input, delivery:row.delivery }))
+        const sid=task.dispatchId && workers.get(task.dispatchId)
+        if (!sid) continue
+        task.sessionId=sid
+        task.context=contexts.get(sid)
+        task.messages=(messages.get(sid) ?? []).map(row=>({
+          role:row.output ? 'assistant' : 'user', text:row.output || row.input, delivery:row.state
+        }))
       }
       Object.assign(session, { runId: id, runState: run.state, tasks: run.tasks, goal: run.goal, sequence: run.sequence,
         autonomous: !!run.tasks[0]?.coordinator,

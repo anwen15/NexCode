@@ -11,9 +11,12 @@ declare global {
     nex: {
       onAppearance: (handle: (value: Appearance, error: string) => void) => () => void
       setAppearance: (value: Appearance) => Promise<string>
+      choose: {
+        (kind: 'authFiles' | 'cockpitLocal' | 'cockpitExport'): Promise<import('../shared/contracts').ImportFile[] | undefined>
+        (kind: 'project' | 'mode' | 'accounts' | 'plan' | 'repository'): Promise<string | undefined>
+      }
       command: (msg: DesktopCommand) => void
       subscribe: (handle: (packet: Packet) => void) => () => void
-      choose: (kind: 'project' | 'mode' | 'accounts' | 'plan' | 'repository') => Promise<string | undefined>
     }
   }
 }

@@ -97,7 +97,7 @@ test('记录结果失败时停止派发，已有任务的占用保留供重启�
   t.after(()=>host.close())
   const run=host.db.run.bind(host.db)
   host.db.run=(sql,...args)=>{
-    if (sql.startsWith('INSERT INTO reports')) throw new Error('记录失败')
+    if (sql.startsWith('INSERT INTO artifacts')) throw new Error('记录失败')
     return run(sql,...args)
   }
   submit({tasks:[task('active','a'),task('broken','b'),task('queued','b')]})

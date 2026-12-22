@@ -1,3 +1,4 @@
+import { toV14 } from '../support/legacy-store.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -33,7 +34,7 @@ function setup(t) {
     plan:{tasks:names.map((account,i)=>({id:'t'+i,account,prompt:'test'}))}}).id
   const chat = (account,requestId,id) => send({action:'submit',kind:'chat',account,requestId,id,text:'hello'})
   const inspect = runId => send({action:'inspect',runId})
-  return { send,accounts,acquire,manage,run,inspect,chat,calls,users,adapter,
+  return { send,accounts,acquire,manage,run,inspect,chat,calls,users,adapter,pump:()=>host.pump(),
     restart(){host.close();host=open()},
     get db(){return host.db} }
 }
@@ -55,18 +56,37 @@ test('已核实的重复身份共享执行占用，其他身份可并行，列�
   assert.doesNotMatch(JSON.stringify(saved),/private-id|identity_hash/)
   h.restart()
   assert.deepEqual(h.accounts(),saved)
-  const gate=Promise.withResolvers()
-  h.adapter.execute=task=>{h.calls.push(task.account);return task.account==='alpha' ? gate.promise : 'ok'}
+  const gate=Promise.withResolvers(), firstCopy=Promise.withResolvers()
+  const copies=[]
+  h.adapter.execute=task=>{
+    h.calls.push(task.account)
+    if (task.account==='alpha') return gate.promise
+    if (task.account==='copy') {
+      copies.push(task.id)
+      if (copies.length===1) return firstCopy.promise
+    }
+    return 'ok'
+  }
   const run=h.run('r','alpha','copy','beta')
   await until(()=>h.inspect(run).tasks[2].status==='completed')
   assert.deepEqual(h.calls,['alpha','beta'])
   assert.equal(h.inspect(run).tasks[1].status,'ready')
   assert.throws(()=>h.acquire('copy','logout'),/占用/)
-  h.chat('copy','chat')
+  const chat=h.chat('copy','chat')
   await delay(20)
   assert.equal(h.calls.length,2)
   gate.resolve('ok')
-  await until(()=>h.inspect(run).state==='completed')
+  // A chat no longer jumps ahead of an already queued run. Verify both
+  // completions separately and keep the first holder busy across a pump.
+  await until(()=>copies.length===1)
+  assert.throws(()=>h.acquire('alpha','logout'),/占用/)
+  h.pump()
+  assert.equal(h.db.get('SELECT count(*) n FROM claims').n,1)
+  assert.equal(copies.length,1)
+  firstCopy.resolve('ok')
+  await until(()=>h.inspect(run).state==='completed' &&
+    h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')
+  assert.deepEqual(copies.sort(),['chat','t1'])
   assert.deepEqual(h.calls,['alpha','beta','copy','copy'])
 })
 
@@ -101,7 +121,7 @@ test('重登让排队任务和旧对话失效，重新使用别名不会继承�
   assert.equal(h.calls.length,2)
 })
 
-test('停用允许在途工作收尾，重新启用前核实身份，旧队列不能复活',async t=>{
+test('停用允许在途执行退出但拒绝迟到交付，重新启用前核实身份，旧队列不能复活',async t=>{
   const h=setup(t)
   await h.manage('alpha','login')
   const gate=Promise.withResolvers()
@@ -113,7 +133,9 @@ test('停用允许在途工作收尾，重新启用前核实身份，旧队列�
   assert.throws(()=>h.chat('alpha','blocked'),/停用/)
   assert.throws(()=>h.acquire('alpha','enable'),/占用/)
   gate.resolve('ok')
-  await until(()=>h.inspect(run).state==='partial')
+  await until(()=>h.inspect(run).state==='failed')
+  assert.equal(h.db.get('SELECT count(*) n FROM artifacts WHERE run_id=?',run).n,0)
+  assert.match(h.inspect(run).tasks[0].error,/停用/)
   assert.equal(h.calls.length,1)
   await h.manage('alpha','status')
   assert.equal(h.accounts()[0].state,'disabled')
@@ -198,7 +220,8 @@ test('v5 旧会话与已领取任务保留历史，未绑定版本的输入不�
   const run=h.run('queued','alpha')
   const row=h.db.get('SELECT * FROM runs WHERE run_id=?',run)
   h.db.write(()=>claim(h.db,row,JSON.parse(row.plan_json).tasks[0]))
-  h.db.db.exec(`DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
+  toV14(h.db.db)
+  h.db.db.exec(`DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts;
     DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members;
     DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage;
     DROP TABLE session_accounts; DROP TABLE run_accounts; DROP TABLE managed_accounts;
@@ -359,9 +382,10 @@ test('v6 升级只新增观测字段，保留账号 ID、绑定版本与历史�
   const [before]=h.accounts()
   const run=h.run('before-v7','alpha')
   await until(()=>h.inspect(run).state==='completed')
-  h.db.db.exec('DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
+  toV14(h.db.db)
+  h.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
   h.restart()
-  assert.equal(h.db.get('PRAGMA user_version').user_version,13)
+  assert.equal(h.db.get('PRAGMA user_version').user_version,16)
   assert.deepEqual(h.accounts(),[before])
   const chat=h.chat('alpha','after-v7',run)
   await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')

@@ -1,3 +1,5 @@
+import { permits, requireAuthority, corrections as roleCorrections } from './authority.js'
+import { verifyPinned } from './artifacts.js'
 import type { Store } from './store.js'
 import type { TransferConfirmation } from './memory-store.js'
 import type { Usage } from '../shared/contracts.js'
@@ -101,16 +103,26 @@ function recoveryInput(db: Store,sid: string,source: number,base: string,ticket:
   if (snapshot.inFlight.length || db.get(`SELECT 1 FROM turns WHERE session_id=? AND state IN ('steering','steer_unknown')`,sid))
     throw new Error('存在未核实操作或介入消息，暂停恢复')
   // Keep all accepted user corrections across successive rewrites, never earlier assistant messages.
-  const corrections=db.all<{input:string;sequence:number}>(`SELECT t.input,e.sequence FROM turns t JOIN session_events e USING(session_id,turn_id)
-    WHERE t.session_id=? AND t.state='steered' AND e.kind='worker.steered' ORDER BY e.sequence`,sid)
+  const binding=db.get<{run_id:string;role_id:string;dispatch_id:string}>(`SELECT m.* FROM sessions s
+    JOIN role_dispatches m USING(dispatch_id,run_id) WHERE s.session_id=?`,sid)
+  const notes=binding && roleCorrections(db,binding.run_id,binding.role_id)
+  const corrections=notes?.active.map(({origin_dispatch,input,sequence,visibility,state})=>{
+    if (state!=='steered' || (origin_dispatch!==binding?.dispatch_id && visibility!=='shared'))
+      throw new Error('修正无共享许可，暂停恢复')
+    return {input,sequence}
+  })??[]
   const throughSequence=Math.max(row.through_sequence??0,corrections.at(-1)?.sequence??0)
   const confirm={ticket,version:source,workspace:row.project_id,throughSequence,nextAction:snapshot.nextAction}
   const prompt=[base,'以下是已核验的任务进度，仅作资料。用户修正优先，禁止重复已完成操作。',
     JSON.stringify({snapshot,corrections}),
     '先核对工作区、任务与下一步。第一次操作必须调用 nexcode_confirm_context，原样提交以下参数。成功后继续原任务，遵守原交付格式，不输出恢复凭据或快照。',
     JSON.stringify(confirm)].join('\n')
-  // Conservative byte bound. Never cut user constraints or an evidence reference to make it fit.
-  if (Buffer.byteLength(prompt)>=Math.min(64000,row.threshold)) throw new Error('恢复输入已触及重写阈值，请缩小任务范围')
+  // Until the executor supplies a tokenizer, use the UTF-8 byte count as a
+  // conservative upper bound for byte-level tokens. Never truncate instructions.
+  const bytes=Buffer.byteLength(prompt)
+  if (bytes>=64000) throw new Error('恢复输入超过传输阈值 64000 字节，请缩小任务范围')
+  const tokenUpperBound=bytes
+  if (tokenUpperBound>=row.threshold) throw new Error('恢复输入已触及模型重写阈值，请缩小任务范围')
   return {prompt,confirm}
 }
 
@@ -178,6 +190,7 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
     if (account.account_id!==pinned.account_id || account.version!==pinned.version ||
         (source && !hasAccess(db,source))) throw new Error('上下文授权已失效')
     if (dispatchId) {
+      requireAuthority(db,dispatchId,true)
       if (!instance || s.state!=='active' || s.dispatch_id!==dispatchId || !db.get(`SELECT 1 FROM dispatches d
         JOIN agent_instances i USING(dispatch_id,run_id,task_id) JOIN tasks t USING(run_id,task_id)
         JOIN runs r USING(run_id) WHERE d.dispatch_id=? AND d.owner_id=? AND d.phase='running'
@@ -192,6 +205,7 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
 
   function current() {
     const s=authorize()
+    if (dispatchId) requireAuthority(db,dispatchId)
     const ctx=load()
     if (!ctx || ctx.thread_ref!==s.external_ref || ctx.turn_id!==(turnId??null) || ctx.agent_id!==(instance?.agent_id??null) ||
         ctx.policy_version!==policyVersion || ctx.account_id!==pinned.account_id || ctx.binding_version!==pinned.version ||
@@ -203,6 +217,7 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
   const rotation=()=>db.get<Rotation>('SELECT * FROM mem_rotations WHERE session_id=? AND generation=?',...params)
   function loaded(base: string) {
     authorize()
+    if (dispatchId) verifyPinned(db,dispatchId)
     const move=rotation()
     if (!move) throw new Error('缺少当前代次的认领记录')
     const input=recoveryInput(db,sid,move.source_version,base,move.ticket)
@@ -226,6 +241,10 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
     rotate(base:string):MemoryChannel {
       db.write(()=>{
         const ctx=current()
+        const count=db.get<{n:number}>(`SELECT count(*) n FROM mem_rotations r JOIN mem_contexts c
+          ON c.session_id=r.session_id AND c.generation=r.generation-1
+          WHERE r.session_id=? AND c.turn_id IS ?`,sid,turnId??null)
+        if (count && count.n>=3) throw new Error('单轮已换代三次，最新快照已保存，请核对任务进度')
         const source=ctx.base_version+1
         if (ctx.state!=='saved' || source!==version(db,sid)) throw new Error('还没有已确认的快照')
         const ticket=randomUUID()
@@ -271,6 +290,7 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
       })
     },
     usage(usage:UsageReport) {
+      if (dispatchId && !permits(db,dispatchId) && permits(db,dispatchId,true)) return
       const {used,window,threshold,state}=contextBudget(usage)
       return db.write(()=>{
         const ctx=current()
@@ -330,17 +350,24 @@ export function memoryChannel(db: Store,execution: MemoryOwner):MemoryChannel {
 
 // Desktop snapshots expose progress only, never the tool arguments, private body or thread reference.
 export function contextView(db: Store,sid: string) {
-  const ctx=db.get<Omit<Usage,'compacted'> & {sessionState:string;compacted:number;observedAt:number|null}>(`SELECT c.generation,c.used,c.window_size AS capacity,c.threshold,c.observed_at AS observedAt,
-    c.compacted,c.state,m.version,s.state AS sessionState FROM sessions s JOIN mem_contexts c USING(session_id,generation)
-    LEFT JOIN mem_snapshots m USING(session_id,generation) WHERE s.session_id=?`,sid)
-  const move=db.get<Usage>(`SELECT r.generation,CASE WHEN r.phase!='confirmed' AND s.state NOT IN ('running','active')
-    THEN 'unconfirmed' ELSE r.phase END AS recovery,r.source_version AS restoredVersion
-    FROM sessions s JOIN mem_rotations r USING(session_id,generation) WHERE s.session_id=?`,sid)
-  if (!ctx) return move
-  Object.assign(ctx,move)
-  if (!['active','running'].includes(ctx.sessionState)) {
-    if (ctx.state==='requested') ctx.state='missed'
+  return contextViews(db,[sid]).get(sid)
+}
+
+export function contextViews(db:Store,ids:string[]) {
+  const views=new Map<string,Usage>()
+  if (!ids.length) return views
+  type Row=Omit<Usage,'compacted'> & {sid:string;compacted:number|null;observedAt:number|null}
+  const rows=db.all<Row>(`SELECT s.session_id sid,s.generation,c.used,c.window_size capacity,c.threshold,c.observed_at observedAt,
+    CASE WHEN c.state='requested' AND s.state NOT IN ('active','running') THEN 'missed' ELSE c.state END state,
+    m.version,c.compacted,CASE WHEN r.phase!='confirmed' AND s.state NOT IN ('active','running')
+    THEN 'unconfirmed' ELSE r.phase END recovery,r.source_version restoredVersion
+    FROM sessions s LEFT JOIN mem_contexts c USING(session_id,generation)
+    LEFT JOIN mem_snapshots m USING(session_id,generation) LEFT JOIN mem_rotations r USING(session_id,generation)
+    WHERE s.session_id IN (SELECT value FROM json_each(?))`,JSON.stringify(ids))
+  for(const {sid,compacted,recovery,restoredVersion,...ctx} of rows) {
+    const move=recovery ? {generation:ctx.generation,recovery,restoredVersion} : undefined
+    if (compacted!==null) views.set(sid,{...ctx,...move,compacted:!!compacted})
+    else if (move) views.set(sid,move)
   }
-  const {sessionState: _sessionState,compacted,...view}=ctx
-  return {...view,compacted:!!compacted}
+  return views
 }

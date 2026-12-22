@@ -1,3 +1,7 @@
+import { getRun,claim,prepare,settle } from '../dist/backend/src/runs.js'
+import { transition } from '../dist/backend/src/cluster.js'
+import { readChanges,reviewInput } from '../dist/backend/src/worktrees.js'
+import { digest } from '../dist/backend/src/store.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -378,5 +382,132 @@ test('运行取消后停止写入并保留未交付的文件',async t=>{
   assert.equal(result.changes.ready,false)
   assert.equal(result.changes.items[0].state,'retained')
   assert.equal(readFileSync(join(workspace.cwd,'base.txt'),'utf8'),'pending\n')
+  assert.equal(git(x.root,'status','--porcelain'),'')
+})
+
+test('V2-04 候选 H1 一票否决，H2 必须重新双审，原输入、票据和报告仍可追溯',async t=>{
+  const x=fixture(t)
+  const execute=x.adapter.execute
+  x.adapter.execute=(task,inputs,options)=>task.id==='review-2'?'FAIL\n需要修订':execute(task,inputs,options)
+  const id=x.submit('main:base.txt')
+  const first=await x.wait()
+  const db=x.db
+  const original=readChanges(db,id),h1=original.version
+  assert.ok(h1)
+  assert.equal(first.changes.ready,false)
+  assert.equal(first.changes.targets[0].patch,undefined)
+  assert.equal(first.changes.items[0].patch,undefined)
+  assert.deepEqual(db.all('SELECT decision FROM reviews WHERE candidate_digest=? ORDER BY task_id',h1).map(r=>r.decision),['pass','fail'])
+  assert.equal(db.get("SELECT count(*) n FROM acceptance WHERE slot='patch'").n,0)
+  const old=original.items[0].dispatch
+  const firstReview=original.reviews[0].dispatch
+  // Simulate an explicitly authorized revision. No automatic reopening of a completed run.
+  db.run("UPDATE runs SET state='running' WHERE run_id=?",id)
+  db.run("UPDATE tasks SET status=CASE WHEN task_id='write-1' THEN 'ready' ELSE 'pending' END WHERE run_id=? AND task_id IN ('write-1','review-1','review-2')",id)
+  const run=getRun(db,first.projectId,id)
+  const start=taskId=>{
+    const task=JSON.parse(run.plan_json).tasks.find(t=>t.id===taskId)
+    const dispatch=db.write(()=>claim(db,run,task))
+    db.write(()=>prepare(db,dispatch))
+    if (task.candidateReview) reviewInput(db,id,dispatch,task)
+    db.write(()=>{
+      db.run("UPDATE dispatches SET phase='running' WHERE dispatch_id=?",dispatch)
+      transition(db,dispatch,'active')
+    })
+    return dispatch
+  }
+  const next=start('write-1')
+  const patch='synthetic second revision'
+  Object.assign(original.items[0],{dispatch:next,patch,digest:digest(patch),commit:'second'})
+  Object.assign(original.targets[0],{patch,commit:'second'})
+  db.run('UPDATE changes SET body=? WHERE run_id=?',JSON.stringify(original),id)
+  settle(db,next,'revised',null,'ended')
+  const h2=readChanges(db,id).version
+  assert.notEqual(h2,h1)
+  const review1=start('review-1')
+  settle(db,review1,'PASS\nchecked',null,'ended')
+  assert.equal(db.get("SELECT count(*) n FROM acceptance WHERE slot='patch'").n,0)
+  const review2=start('review-2')
+  settle(db,review2,'PASS\nindependent check',null,'ended')
+  assert.equal(db.get("SELECT version FROM acceptance WHERE slot='patch' AND current=1").version,2)
+  assert.equal(db.get("SELECT count(*) n FROM reviews WHERE candidate_digest=? AND decision='pass'",h2).n,2)
+  assert.equal(db.get("SELECT count(*) n FROM reviews WHERE candidate_digest=?",h1).n,2)
+  const input=db.get("SELECT * FROM artifact_inputs WHERE dispatch_id=? AND slot='patch'",firstReview)
+  assert.equal(input.source_dispatch_id,old)
+  assert.equal(input.version,1)
+  assert.equal(input.candidate_digest,h1)
+  assert.equal(db.get("SELECT source_dispatch_id FROM artifact_inputs WHERE dispatch_id=? AND slot='patch'",review1).source_dispatch_id,next)
+  const changed=readChanges(db,id)
+  changed.targets[0].patch+='tamper'
+  db.run('UPDATE changes SET body=? WHERE run_id=?',JSON.stringify(changed),id)
+  assert.equal(x.inspect().changes.ready,false)
+  assert.throws(()=>x.send(x.command()),/审批已失效/)
+  assert.equal(git(x.root,'status','--porcelain'),'')
+})
+
+test('V2-05 写入者连续交接只复用已核对的工作树，前两任都不能回写',async t=>{
+  const x=fixture(t),writers=[]
+  const original=x.adapter.execute
+  x.adapter.execute=async(task,inputs,options)=>{
+    if (!task.writer) return original(task,inputs,options)
+    await delay(2)
+    const {memory,handoff,workspace}=options
+    memory.open(randomUUID(),'turn')
+    const n=writers.length
+    writers.push(workspace)
+    if (n) {
+      assert.equal(workspace.cwd,writers[0].cwd)
+      const claim=handoff.claim()
+      assert.equal(claim.ack.epoch,n+1)
+      assert.throws(()=>workspace.write({content:'not yet'}))
+      assert.equal(readFileSync(join(workspace.cwd,'base.txt'),'utf8'),'stage '+n+'\n')
+      handoff.confirm(claim.ack)
+      for (const old of writers.slice(0,n)) assert.throws(()=>old.write({content:'late'}))
+    }
+    workspace.write({content:'stage '+(n+1)+'\n'})
+    if (n<2) {
+      assert.equal((await handoff.save({mode:'request',completed:'stage '+n,pending:'review',nextAction:'continue'})).accepted,true)
+      assert.throws(()=>workspace.write({content:'frozen'}))
+    }
+    return 'writer '+n
+  }
+  x.submit('main:base.txt',{handoff:{}})
+  const run=await x.wait()
+  assert.equal(run.state,'completed',JSON.stringify(run.tasks.map(t=>t.error)))
+  assert.equal(writers.length,3)
+  assert.equal(run.changes.items.length,1)
+  assert.ok(run.changes.ready)
+  assert.match(run.changes.items[0].patch,/stage 3/)
+  assert.equal(x.db.get("SELECT count(*) n FROM artifacts WHERE kind='patch'").n,1)
+  assert.equal(git(x.root,'status','--porcelain'),'')
+})
+
+test('V2-05 认领到确认之间文件漂移，不授予替补写权',async t=>{
+  const x=fixture(t)
+  const original=x.adapter.execute
+  let blocked=false
+  x.adapter.execute=async(task,inputs,options)=>{
+    if (!task.writer) return original(task,inputs,options)
+    await delay(2)
+    const {memory,handoff,workspace}=options
+    memory.open(randomUUID(),'turn')
+    if (!handoff.claim) {
+      workspace.write({content:'checkpoint\n'})
+      await handoff.save({mode:'request',completed:'保存',pending:'核对',nextAction:'继续'})
+      return 'old'
+    }
+    const {ack}=handoff.claim()
+    writeFileSync(join(workspace.cwd,'base.txt'),'external\n')
+    assert.throws(()=>handoff.confirm(ack),/差异已变化/)
+    assert.throws(()=>workspace.write({content:'not authorized'}))
+    blocked=true
+    return 'unconfirmed'
+  }
+  x.submit('main:base.txt',{handoff:{}})
+  const run=await x.wait()
+  assert.ok(blocked)
+  assert.equal(run.changes.ready,false)
+  assert.equal(x.db.get("SELECT count(*) n FROM handoffs WHERE state='confirmed'").n,0)
+  assert.equal(x.db.get("SELECT count(*) n FROM artifacts WHERE kind='patch'").n,0)
   assert.equal(git(x.root,'status','--porcelain'),'')
 })

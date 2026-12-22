@@ -9,6 +9,10 @@ export type Plan = {
   handoff?: string
   choices: Record<string, Choice>
 }
+function acpKey(binding:{accountId:string;bindingVersion:number}) {
+  return 'claude-acp:'+binding.accountId+':'+binding.bindingVersion
+}
+
 export const initialPlan: Plan = { dynamic: false, review: false, choices: {} }
 function roles(state: State, plan: Plan) {
   return plan.dynamic
@@ -30,6 +34,11 @@ export function planBindings(state: State, plan: Plan) {
     const choice = plan.choices[task.id]
     if (!choice) return null
     const { budget, key } = choice
+    const acp=!plan.dynamic && state.acp?.bindings.find(b=>acpKey(b)===key)
+    if (acp) {
+      bindings.push({taskId:task.id,agent:'claude-acp',...acp})
+      continue
+    }
     const { buffer = 0, ...bounds } = budget
     const values = Object.values(bounds)
     if (
@@ -142,7 +151,7 @@ export function PlanForm({
                 onChange={(e) => set({ handoff: e.target.checked ? state.poolVersion || 'demo' : undefined })}
               />
               {state.live
-                ? '允许从项目池自动接替，替补可读取任务、获准报告和共享进度'
+                ? '允许项目池连续接替，替补可读取任务、获准报告、共享进度和已确认的人工介入'
                 : '演示 Worker 交接和总 Agent 接替'}
             </label>
           )}
@@ -201,6 +210,7 @@ export function PlanForm({
           <button className="soft" onClick={accounts}>
             项目账号池 · {pool.length} 个账号
           </button>
+          {!plan.dynamic && state.acp?.reason && <p className="muted">{state.acp.name} 暂不可用 · {state.acp.reason}</p>}
           <p className="muted">
             请逐项选择账号。预算按百分点填写，固定账号可留空。自动分配样本不足时需提供上界。上界加余量不能超过
             100。
@@ -213,7 +223,8 @@ export function PlanForm({
           (a) => accountKey(a) === choice?.key && state.accounts.includes(a.account)
         )
         const automatic = !!pool.length && choice?.key === 'pool:' + state.poolVersion
-        const stale = !!choice?.key && !account && !automatic
+        const acp = !plan.dynamic && state.acp?.bindings.find(b=>acpKey(b)===choice?.key)
+        const stale = !!choice?.key && !account && !automatic && !acp
         const windows = (automatic ? pool : account ? [account] : []).flatMap(
           (a) => a.quota?.buckets.find((b) => b.limitId === 'codex')?.windows || []
         )
@@ -238,6 +249,9 @@ export function PlanForm({
                         {a.account}
                       </option>
                     ))}
+                  {!plan.dynamic && state.acp?.bindings.map(b=>(
+                    <option key={acpKey(b)} value={acpKey(b)}>{state.acp?.name} · {b.account} · 只读</option>
+                  ))}
                   {pool.length > 0 && task.id !== 'coord-0' && (
                     <option value={'pool:' + state.poolVersion}>自动分配 · 项目账号池</option>
                   )}
@@ -253,7 +267,8 @@ export function PlanForm({
             {account && (account.quota?.expired || account.quota?.unavailable || !windows.length) && (
               <p className="warn">窗口数据待刷新，已填写的预算保留。请在账号管理中核对额度。</p>
             )}
-            {state.live && choice?.key && !stale && (
+            {acp && <p className="muted">仅返回文本报告，不支持人工介入、自动换代、账号池或接替。</p>}
+            {state.live && choice?.key && !stale && !acp && (
               <div className="row wrap budgets">
                 {['primary', 'secondary', 'buffer'].map((key, j) => {
                   const slots = windows.filter((w) => w.type === key)

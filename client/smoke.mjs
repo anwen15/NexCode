@@ -1,7 +1,7 @@
 import { _electron as electron } from 'playwright-core'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { client } from '../dist/backend/src/ipc.js'
@@ -9,6 +9,9 @@ import { stopTestHost } from '../support/isolated-host.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'nexcode-electron-'))
 process.env.USERPROFILE = process.env.HOME = dir
+process.env.CODEX_HOME = join(dir, '.codex')
+mkdirSync(process.env.CODEX_HOME)
+writeFileSync(join(process.env.CODEX_HOME, 'auth.json'), '{"fixture":"synthetic-only"}')
 assert.equal(homedir(), dir)
 const portable = process.argv.includes('--zip')
 const exe = resolve(portable ? dir : 'dist','NexCode-Electron/NexCode.exe')
@@ -141,6 +144,78 @@ async function checkAppearance() {
   console.log('Appearance OK: themes, draft, panes, persistence, system, reset')
 }
 
+async function checkImports(live) {
+  const files = ['work.json', 'personal.json'].map(name => join(dir, name))
+  for (const path of files) writeFileSync(path, '{"fixture":"synthetic-only"}')
+  await app.evaluate(({ dialog }, filePaths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths })
+    let first = true
+    dialog.showMessageBox = async (_, options) => {
+      const cancel = first || options.detail.includes('浏览器')
+      first = false
+      return { response: cancel ? 0 : 1 }
+    }
+  }, files)
+  await btn('导入本机登录').waitFor()
+  await click('选择登录文件')
+  const first = page.getByLabel('账号别名 1')
+  assert.equal(await first.inputValue(), 'work')
+  await first.fill('personal')
+  assert.equal(await btn('确认导入 · 2').isEnabled(), false)
+  await first.fill('work')
+  await shot('import')
+  await click('确认导入 · 2')
+  await page.getByText('已取消添加。').waitFor()
+  assert.equal(await first.inputValue(), 'work')
+  await click('确认导入 · 2')
+  await page.getByText('已添加 0 / 2 个账号', { exact: true }).waitFor()
+  assert.equal(await page.locator('.import-results li').count(), 2)
+  assert.equal((await page.locator('body').innerText()).includes('synthetic-only'), false)
+  await click('导入本机登录')
+  await click('确认导入 · 1')
+  await page.getByText('已添加 0 / 1 个账号', { exact: true }).waitFor()
+  await page.evaluate(() => window.nex.command({action:'account.import',source:'files',
+    accounts:['forged'],ids:['fake-id'],filePaths:['fake.json']}))
+  await page.getByText('文件选择已失效，请重新选择。').waitFor()
+  await click('批量授权')
+  await page.locator('#batch-aliases').fill('alpha\nbeta')
+  await click('依次授权 · 2')
+  await page.getByText('已取消添加。').waitFor()
+  await click('收起')
+  const cockpit = join(dir, '.cockpit_tools')
+  mkdirSync(cockpit)
+  const accounts = ['alpha','beta','gamma'].map(id => ({id,email:id+'@example.test'}))
+  writeFileSync(join(cockpit,'codex_accounts.json'), JSON.stringify({ accounts }))
+  const exported = join(dir, 'cockpit-export.json')
+  writeFileSync(exported, JSON.stringify(accounts.map(row => ({ ...row, tokens:{access_token:'synthetic-only'} }))))
+  await app.evaluate(({dialog},path) => {
+    dialog.showOpenDialog = async () => ({canceled:false,filePaths:[path]})
+  },exported)
+  await click('Cockpit Tools')
+  await click('读取本机账号')
+  const second = page.getByRole('checkbox', {name:/b\*\*\*@example.test/})
+  await second.waitFor()
+  assert.equal(await second.isChecked(),false)
+  await second.check()
+  await page.getByLabel('账号别名 2').fill('work-team')
+  assert.equal(await btn('确认导入 · 1').isEnabled(),true)
+  assert.equal((await page.locator('body').innerText()).includes('beta@example.test'),false)
+  await click('选择导出文件')
+  await page.getByText('导出文件 · 已选 0 / 3').waitFor()
+  await click('全选')
+  await second.uncheck()
+  await page.getByLabel('账号别名 1').fill('work-team')
+  await page.getByLabel('账号别名 3').fill('personal')
+  await shot('cockpit')
+  assert.equal((await page.locator('body').innerText()).includes('synthetic-only'),false)
+  // An export replaced after preview must fail before starting the CLI.
+  writeFileSync(exported, '[]')
+  await click('确认导入 · 2')
+  await page.getByText('已添加 0 / 2 个账号', { exact: true }).waitFor()
+  assert.equal(await page.locator('.import-results li[data-status=failed]').count(), 2)
+  assert.deepEqual(await live({ action: 'accounts' }), [])
+}
+
 // Exercise real-mode presentation with synthetic data. Never authorize accounts or dispatch real work.
 async function checkAccountForm(live) {
   const plan = JSON.parse(readFileSync('examples/review.json', 'utf8'))
@@ -204,6 +279,16 @@ async function checkAccountForm(live) {
   assert.equal(await btn('发送').isEnabled(), false)
   const choices = page.locator('.role select')
   assert.equal(await choices.count(), 3)
+  assert.deepEqual(state.acp.bindings, [])
+  await page.getByText('Claude Code · ACP 暂不可用', { exact: false }).waitFor()
+  assert.equal(await choices.locator('option').filter({ hasText: 'ACP' }).count(), 0)
+  state.acp.bindings = [{ account: 'work', accountId: 'isolated', bindingVersion: 1 }]
+  delete state.acp.reason
+  await render()
+  await choices.first().selectOption({ label: 'Claude Code · ACP · work · 只读' })
+  assert.equal(await page.locator('.role').first().locator('input[type=number]').count(), 0)
+  await page.getByText('仅返回文本报告', { exact: false }).waitFor()
+  await shot('acp')
   for (const choice of await choices.all()) await choice.selectOption({ label: 'work' })
   await choices.nth(1).selectOption({ label: '自动分配 · 项目账号池' })
   const fields = page.locator('.role').first().locator('input[type=number]')
@@ -473,10 +558,11 @@ try {
   await page.getByLabel('对话账号').waitFor()
   await btn('登录 Codex').waitFor()
   assert.equal((await live({ action: 'runs' })).length, 0)
+  await checkImports(live)
   await checkAccountForm(live)
   assert.deepEqual(errors, [])
   console.log(
-    'Electron smoke passed: history, drag, keyboard, drafts, steering, reconnect, approvals, demo merge/cleanup, accounts, pool budgets, memory'
+    'Electron smoke passed: history, drag, keyboard, drafts, steering, reconnect, approvals, demo merge/cleanup, accounts, imports, pool budgets, memory'
   )
 } catch (error) {
   if (page && !page.isClosed()) {

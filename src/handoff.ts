@@ -1,35 +1,41 @@
+import { authority, changeAuthority, corrections, requireAuthority, roleOf } from './authority.js'
+import { verifyPinned } from './artifacts.js'
 import type { Store } from './store.js'
+import type { HandoffAck, Progress } from './agents.js'
 import type { AccountRow, TaskSpec, RunPlan, RunRow, RepoRow, DispatchRow, FileScope, HandoffPolicy, Decision, InboxEntry } from './domain.js'
 import { taskOf } from './domain.js'
 import type { QuotaWindow } from './quota.js'
 import { randomUUID } from 'node:crypto'
-import { checkBinding } from './accounts.js'
+import { checkBinding, pinAccount } from './accounts.js'
 import { transition } from './cluster.js'
 import { hash, verifyRules } from './memory-store.js'
-import { hasAccess, members, poolVersion } from './pool.js'
+import { coversStartedTurn } from './ledger.js'
+import { eligibilityIssue, hasAccess, members, poolVersion } from './pool.js'
 import { baselines, policy } from './projects.js'
-import { readChanges } from './worktrees.js'
+import { readChanges, verifyTransferTree } from './worktrees.js'
 import { snapshotOf } from './quota.js'
+import { accountKey,DEFAULT_AGENT } from './workflow.js'
 
 type Source = DispatchRow & Pick<RunRow,'plan_json'|'project_id'|'policy_json'|'plan_version'> & {
   run_state:string; session_state:string; session_id:string; generation:number
 }
 type Signal = 'request'|'terminal'|'observation'
 type MeterStatus = {identity:string;scope:string;windows?:QuotaWindow[];exhausted?:boolean}
-type Progress = {mode:'save'|'request';completed:string;pending:string;nextAction:string}
 type Checkpoint = {generation:number;version:number;progress:string;digest:string}
 type Transfer = {
-  id:string;run_id:string;plan_version:number;epoch:number;original:string;source:string|null
+  id:string;run_id:string;role:string;task_id:string;plan_version:number;epoch:number;target:string|null;original:string;source:string|null
   source_identity:string;source_scope:string;progress_version:number|null;claim_digest:string|null
-  sequence:number|null;state:'draining'|'waiting'|'restoring'|'confirmed'|'failed'|'cancelled'|'uncertain'
+  authority_revision:number|null;correction_sequence:number|null;sequence:number|null;state:'draining'|'waiting'|'restoring'|'confirmed'|'failed'|'cancelled'|'uncertain'
 }
-type HandoffAck = {id:string;digest:string;epoch:number;sequence:number}
 type HandoffState = {
   task:string;progress:Omit<Progress,'mode'>|null;corrections:string[];checkpoint:number|null;planVersion:number
+  correctionSequences:number[];through:number
   workspace?:FileScope & {digest:string}
+  deliveries?:{task:string;version:number;digest:string}[]
+  active?:{task:string;phase:string;effects:string[]}[]
   decisions?:Pick<Decision,'taskId'|'action'|'added'|'evidence'>[]
   tasks?:{id:string;status:string}[]
-  questions?:Pick<InboxEntry,'id'|'taskId'|'state'>[]
+  questions?:Pick<InboxEntry,'id'|'taskId'|'state'|'revision'>[]
 }
 
 // Public, purpose-written checkpoints are separate from an agent's private mem history.
@@ -66,7 +72,7 @@ export const acceptTool={
 export function authorizeHandoff(db: Store,project: string,config: {allowCrossAccount:boolean},tasks: TaskSpec[],selection: {poolVersion?:string},live: boolean):HandoffPolicy {
   if (typeof selection!=='object' || Array.isArray(selection) ||
       Object.keys(selection).some(k=>k!=='poolVersion')) throw new Error('无效的接替授权')
-  if (!config.allowCrossAccount || tasks.some(t=>t.agent!=='codex')) throw new Error('项目未允许跨账号接替')
+  if (!config.allowCrossAccount || tasks.some(t=>t.agent!==DEFAULT_AGENT)) throw new Error('项目未允许跨账号接替')
   if (!live) return {demo:true,epoch:1,grants:[]}
   const list=members(db,project)
   if (!list.length || selection.poolVersion!==poolVersion(list)) throw new Error('请核对项目替补账号池')
@@ -74,12 +80,13 @@ export function authorizeHandoff(db: Store,project: string,config: {allowCrossAc
   return {epoch:1,grants:list.map(a=>a.grant_id)}
 }
 
-function context(db: Store,id: string) {
+function context(db: Store,id: string,claim=false) {
+  requireAuthority(db,id,claim)
   const d=db.get<Source>(`SELECT d.*,r.project_id,r.plan_json,r.policy_json,r.plan_version,r.state run_state,
     s.session_id,s.generation,s.state session_state FROM dispatches d JOIN runs r USING(run_id)
     JOIN sessions s USING(dispatch_id) WHERE d.dispatch_id=? AND d.owner_id=? AND d.phase='running'
     AND d.released_at IS NULL`,id,db.ownerId)
-  if (!d || d.run_state!=='running' || d.session_state!=='active' || !hasAccess(db,id)) throw new Error('接替来源不再有效')
+  if (!d || !db.get("SELECT 1 FROM tasks WHERE run_id=? AND task_id=? AND status='running' AND version=?",d.run_id,d.task_id,d.task_version) || d.run_state!=='running' || d.session_state!=='active' || !hasAccess(db,id)) throw new Error('接替来源不再有效')
   const plan:RunPlan=JSON.parse(d.plan_json)
   const task=taskOf(plan,d.task_id)
   if (!plan.handoff || !plan.dynamic || task.replyTo || task.resumed || policy(db,d.project_id).version!==JSON.parse(d.policy_json).version)
@@ -88,8 +95,6 @@ function context(db: Store,id: string) {
   const account=checkBinding(db,d.agent+':'+d.account,{runId:d.run_id})
   return {d,plan:{...plan,handoff:plan.handoff,dynamic:plan.dynamic},task,account}
 }
-
-function roleOf(task: TaskSpec) { return task.coordinator ? 'coordinator' : 'worker:'+task.id }
 
 function observation(account: AccountRow,demo: boolean|undefined):MeterStatus|undefined {
   if (demo) return {scope:account.account_key,identity:account.account_key}
@@ -141,24 +146,29 @@ function freeze(db: Store,id: string,signal: Signal) {
   if (prior) return prior.state==='draining'
   const {d,plan,task,account}=context(db,id)
   const role=roleOf(task)
-  if (db.get('SELECT 1 FROM handoffs WHERE run_id=? AND role=?',d.run_id,role)) return false
+  const a=authority(db,d.run_id,role)
   const q=observation(account,plan.handoff.demo)
   if (!q) return false
   const low=lowBudget(q,task)
   if (!plan.handoff.demo && signal!=='terminal' && !q.exhausted && !(signal==='request' && low)) return false
   const point=db.get<Checkpoint>('SELECT * FROM handoff_progress WHERE dispatch_id=?',id)
+  if (db.get("SELECT 1 FROM turns WHERE session_id=? AND state IN ('steering','steer_unknown')",d.session_id) ||
+      db.get("SELECT 1 FROM mem_rotations WHERE session_id=? AND generation=? AND phase!='confirmed'",d.session_id,d.generation) ||
+      db.get("SELECT 1 FROM effects WHERE target_id=? AND kind IN ('write','input','rewrite') AND state IN ('pending','uncertain')",id)) {
+    if (signal==='terminal') throw Object.assign(new Error('存在未核实的介入、写入或换代'),{code:'EXECUTION_UNCERTAIN'})
+    return false
+  }
   if (!task.coordinator && !point) return false
   if (point && hash(point.progress)!==point.digest) throw new Error('共享进度校验失败')
-  if (db.get("SELECT 1 FROM turns WHERE session_id=? AND state IN ('steering','steer_unknown')",d.session_id)) return false
-  if (db.get("SELECT 1 FROM mem_rotations WHERE session_id=? AND generation=? AND phase!='confirmed'",d.session_id,d.generation)) return false
   const cause=signal==='request' && !q.exhausted?'proactive':'exhausted'
   const move=randomUUID()
   db.run(`INSERT INTO handoffs(id,run_id,task_id,role,source,original,source_identity,source_scope,cause,state,
     epoch,plan_version,progress_version,created_at) VALUES(?,?,?,?,?,?,?,?,?,'draining',?,?,?,?)`,
     move,d.run_id,d.task_id,role,id,d.account,q.identity,q.scope,cause,
-    task.coordinator ? plan.handoff.epoch+1 : 1,d.plan_version,point?.version??null,Date.now())
+    a.epoch+1,d.plan_version,point?.version??null,Date.now())
+  changeAuthority(db,a,'draining',id,a.epoch+1)
   transition(db,id,'draining')
-  db.event(d.run_id,'handoff.frozen',{handoffId:move,taskId:d.task_id,cause},id)
+  db.event(d.run_id,'handoff.frozen',{handoffId:move,taskId:d.task_id,cause,role,epoch:a.epoch+1},id)
   return true
 }
 
@@ -170,8 +180,7 @@ export function handoffChannel(db: Store,id: string,refresh: ()=>Promise<boolean
   const task=taskOf(plan,run.task_id)
   if (!plan.handoff || task.replyTo || task.resumed) return
   const move=db.get<Transfer>('SELECT * FROM handoffs WHERE target=?',id)
-  if (move) return targetChannel(db,id,move)
-  if (db.get('SELECT 1 FROM handoffs WHERE run_id=(SELECT run_id FROM dispatches WHERE dispatch_id=?) AND role=?',id,roleOf(task))) return
+  const target=move ? targetChannel(db,id,move,!!task.writer) : undefined
   const policyAtStart=plan.handoff
   let stop:(()=>void)|undefined
   let notified=false
@@ -186,8 +195,10 @@ export function handoffChannel(db: Store,id: string,refresh: ()=>Promise<boolean
     return accepted
   }
   return {
+    ...target,
     listen(fn:()=>void) { stop=fn; if (notified) stop() },
     async save(input:Progress) {
+      if (isClosed()) throw new Error('接替派发已失效')
       const version=db.write(()=>progress(db,id,input))
       if (input.mode!=='request') return {version}
       if (!policyAtStart.demo && !(await refresh())) return {version,accepted:false}
@@ -202,118 +213,174 @@ export function waitingTask(db: Store,run: RunRow,plan: RunPlan,task: TaskSpec,m
   if (!plan.handoff || run.state!=='running' || run.plan_version!==move.plan_version ||
       policy(db,run.project_id).version!==JSON.parse(run.policy_json).version) throw new Error('交接计划或权限已变化')
   if (plan.handoff.demo) {
-    task.account=task.coordinator?'standby-lead':'standby-worker'
+    const epoch=authority(db,run.run_id,roleOf(task)).epoch
+    task.account=(task.coordinator?'standby-lead':'standby-worker')+(epoch>2?'-'+epoch:'')
+    if (!db.get('SELECT 1 FROM run_accounts WHERE run_id=? AND account_key=?',run.run_id,accountKey(task)))
+      pinAccount(db,accountKey(task),{runId:run.run_id})
     task.automatic=false
   } else {
     task.account=null
     task.automatic=true
     task.grants=plan.handoff.grants
   }
-  db.run("UPDATE handoffs SET state='waiting' WHERE id=?",move.id)
+  const role=roleOf(task)
+  const a=authority(db,run.run_id,role)
+  if (a.phase!=='idle' || a.holder_dispatch) throw new Error('上一任尚未停止')
+  const epoch=move.source?a.epoch:a.epoch+1
+  if (!db.run(`UPDATE handoffs SET state='waiting' WHERE id=? AND run_id=? AND role=? AND epoch=? AND state=?`,
+    move.id,run.run_id,role,epoch,move.source?'draining':'waiting').changes) throw new Error('交接任期已变化')
+  changeAuthority(db,a,'waiting',null,epoch)
   db.run('UPDATE runs SET plan_json=? WHERE run_id=?',JSON.stringify(plan),run.run_id)
   db.run('DELETE FROM lead_holds WHERE run_id=? AND task_id=?',run.run_id,task.id)
   db.event(run.run_id,'handoff.waiting',{taskId:task.id,handoffId:move.id},move.source)
 }
 
 export function prepareStandby(db: Store,run: RunRow,plan: RunPlan) {
-  if (!plan.handoff || plan.handoff.demo || !plan.dynamic || plan.handoff.epoch!==1) return
+  if (!plan.handoff || plan.handoff.demo || !plan.dynamic) return
   const task=plan.tasks.at(-1)
-  if (!task?.coordinator || task.automatic || db.get("SELECT 1 FROM handoffs WHERE run_id=? AND role='coordinator'",run.run_id)) return
+  if (!task?.coordinator || task.replyTo || !task.account) return
+  const seat=authority(db,run.run_id,'coordinator')
+  if (seat.phase!=='idle' || seat.holder_dispatch) return
   const row=db.get<{status:string}>("SELECT status FROM tasks WHERE run_id=? AND task_id=?",run.run_id,task.id)
   if (!row || !['pending','ready'].includes(row.status) || db.get(`SELECT 1 FROM dispatches d JOIN agent_instances i USING(dispatch_id)
     WHERE d.run_id=? AND d.released_at IS NULL AND d.task_id LIKE 'coord-%'`,run.run_id)) return
-  const a=db.get<AccountRow>("SELECT * FROM managed_accounts WHERE account_key=? AND state='enabled'",'codex:'+task.account)
+  const a=db.get<AccountRow>("SELECT * FROM managed_accounts WHERE account_key=? AND state='enabled'",accountKey(task))
   const q=a && observation(a,false)
   if (!q || !(q.exhausted || lowBudget(q,task)) || policy(db,run.project_id,true).version!==JSON.parse(run.policy_json).version) return
   if (plan.dynamic.inbox?.some(m=>m.state==='user' || m.state==='coordinator')) return
-  checkBinding(db,'codex:'+task.account,{runId:run.run_id})
+  checkBinding(db,accountKey(task),{runId:run.run_id})
+  if (plan.handoff.leadGrant && !members(db,run.project_id).some(m=>m.grant_id===plan.handoff?.leadGrant)) return
   db.write(()=>{
     const id=randomUUID()
     db.run(`INSERT INTO handoffs(id,run_id,task_id,role,original,source_identity,source_scope,cause,state,epoch,plan_version,created_at)
-      VALUES(?,?,?,'coordinator',?,?,?,?,'waiting',2,?,?)`,id,run.run_id,task.id,task.account,q.identity,q.scope,
-      q.exhausted?'exhausted':'proactive',run.plan_version,Date.now())
+      VALUES(?,?,?,'coordinator',?,?,?,?,'waiting',?,?,?)`,id,run.run_id,task.id,task.account,q.identity,q.scope,
+      q.exhausted?'exhausted':'proactive',seat.epoch+1,run.plan_version,Date.now())
     waitingTask(db,run,plan,task,{id,plan_version:run.plan_version,source:null})
   })
 }
 
 export function bindHandoff(db: Store,run: RunRow,task: TaskSpec,dispatchId: string) {
   const move=db.get<Transfer>("SELECT * FROM handoffs WHERE run_id=? AND task_id=? AND state='waiting'",run.run_id,task.id)
-  if (!move) return
-  db.run("UPDATE handoffs SET state='restoring',target=? WHERE id=?",dispatchId,move.id)
+  const a=authority(db,run.run_id,roleOf(task))
+  if (!move && a.phase==='active') return
+  if (!move || a.phase!=='restoring' || a.holder_dispatch!==dispatchId || move.epoch!==a.epoch ||
+      !db.run("UPDATE handoffs SET state='restoring',target=? WHERE id=? AND epoch=? AND state='waiting' AND target IS NULL",
+        dispatchId,move.id,a.epoch).changes) throw new Error('替补授权已变化')
   db.event(run.run_id,'handoff.bound',{taskId:task.id,handoffId:move.id,epoch:move.epoch},dispatchId)
 }
 
-function targetChannel(db: Store,id: string,move: Transfer) {
-  function load() {
-    const {d,plan,task,account}=context(db,id)
+function targetChannel(db: Store,id: string,move: Transfer,writer:boolean) {
+  function workspace() {
+    requireAuthority(db,id,true)
+    verifyWorkspace(db,move.run_id)
+    return writer ? verifyTransferTree(db,move.run_id,id) : null
+  }
+  function load(fingerprint:string|null) {
+    const {d,plan,task,account}=context(db,id,true)
+    const seat=authority(db,d.run_id,move.role)
     const q=observation(account,plan.handoff.demo)
-    const current=db.get<Transfer>('SELECT * FROM handoffs WHERE target=?',id)
-    if (!current || !['restoring','confirmed'].includes(current.state) || current.plan_version!==d.plan_version || d.generation!==1 ||
-        !q || q.scope===move.source_scope || q.identity===move.source_identity || q.exhausted)
+    const current=db.get<Transfer>("SELECT * FROM handoffs WHERE id=? AND target=? AND epoch=? AND state='restoring'",move.id,id,seat.epoch)
+    if (!current || seat.phase!=='restoring' || current.plan_version!==d.plan_version || d.generation!==1 ||
+        !q || q.exhausted || db.get(`SELECT 1 FROM handoffs WHERE run_id=? AND role=? AND (source_scope=? OR source_identity=?)`,
+          d.run_id,move.role,q.scope,q.identity))
       throw new Error('替补身份、额度或计划已变化')
-    const original=checkBinding(db,'codex:'+move.original,{runId:d.run_id})
+    verifyPinned(db,id,move.source)
+    if (!plan.handoff.demo) {
+      const quota=snapshotOf(account)
+      if (!quota || eligibilityIssue(db,account,quota) || !coversStartedTurn(db,id,quota)) throw new Error('替补额度或预算不再有效')
+    }
+    const original=checkBinding(db,accountKey({agent:d.agent,account:move.original}),{runId:d.run_id})
     if (!plan.handoff.demo && (original.identity_hash!==move.source_identity ||
         snapshotOf(original)?.scope!==move.source_scope)) throw new Error('来源身份或计量范围已变化')
     if (move.source) {
       verifyRules(db,d.project_id,move.source)
       if (!hasAccess(db,move.source)) throw new Error('原授权已撤销')
     }
-    const point=move.source && db.get<Checkpoint>('SELECT * FROM handoff_progress WHERE dispatch_id=?',move.source)
-    if (move.progress_version && (!point || point.version!==move.progress_version || hash(point.progress)!==point.digest))
+    const point=move.source && db.get<Checkpoint>(`SELECT p.* FROM handoff_progress p JOIN sessions s USING(session_id,dispatch_id)
+      JOIN dispatches d USING(dispatch_id,run_id) WHERE p.dispatch_id=? AND s.run_id=? AND s.state='closed'
+      AND d.phase='replaced' AND d.released_at IS NOT NULL AND p.generation<=s.generation`,move.source,d.run_id)
+    if ((point?point.version:null)!==move.progress_version || (point && hash(point.progress)!==point.digest))
       throw new Error('交接进度损坏')
-    const corrections=move.source ? db.all<{input:string}>(`SELECT t.input FROM turns t JOIN sessions s USING(session_id)
-      WHERE s.dispatch_id=? AND t.state='steered' ORDER BY t.rowid`,move.source).map(t=>t.input) : []
-    const state:HandoffState={task:task.id,progress:point?JSON.parse(point.progress):null,corrections,
+    if (!task.coordinator && !point) throw new Error('缺少可核实的共享进度')
+    const notes=corrections(db,d.run_id,move.role)
+    if (notes.restricted) throw new Error('存在未获共享许可的职责修正，请人工核对')
+    for (const source of new Set(notes.active.map(n=>n.origin_dispatch))) {
+      const prior=db.get<DispatchRow>('SELECT * FROM dispatches WHERE dispatch_id=?',source)
+      if (!prior || !hasAccess(db,source)) throw new Error('修正来源授权已失效')
+      checkBinding(db,accountKey(prior),{runId:d.run_id})
+      verifyRules(db,d.project_id,source)
+    }
+    const state:HandoffState={task:task.id,progress:point?JSON.parse(point.progress):null,
+      corrections:notes.active.map(r=>r.input),correctionSequences:notes.active.map(r=>r.sequence),through:notes.through,
       checkpoint:move.progress_version,planVersion:move.plan_version}
     if (task.writer) {
       const item=readChanges(db,d.run_id).items.find(i=>i.dispatch===id)
-      if (!item?.resumeDigest || item.source!==move.source) throw new Error('缺少写入交接证据')
+      if (!item?.resumeDigest || item.source!==move.source || item.file!==task.writer.file || item.repo!==task.writer.repo) throw new Error('缺少写入交接证据')
       state.workspace={...task.writer,digest:item.resumeDigest}
     }
     if (task.coordinator) {
       state.decisions=plan.dynamic.decisions.map(({taskId,action,added,evidence})=>({taskId,action,added,evidence}))
       state.tasks=db.all<{id:string;status:string}>('SELECT task_id id,status FROM tasks WHERE run_id=? ORDER BY rowid',d.run_id)
-      state.questions=plan.dynamic.inbox.map(({id,taskId,state})=>({id,taskId,state}))
+      state.questions=plan.dynamic.inbox.map(({id,taskId,state,revision})=>({id,taskId,state,revision}))
+      state.deliveries=db.all<{task:string;version:number;digest:string}>(`SELECT task_id task,version,payload_digest digest
+        FROM reports WHERE run_id=? ORDER BY task_id`,d.run_id)
+      state.active=db.all<{task:string;phase:string;dispatch:string}>(`SELECT task_id task,phase,dispatch_id dispatch FROM dispatches
+        WHERE run_id=? AND released_at IS NULL AND dispatch_id!=? ORDER BY task_id`,d.run_id,id).map(({task,phase,dispatch})=>({
+          task,phase,effects:db.all<{kind:string}>("SELECT DISTINCT kind FROM effects WHERE target_id=? AND state IN ('pending','uncertain','sent','starting') ORDER BY kind",dispatch).map(r=>r.kind)
+        }))
     }
     const sequence=db.get<{n:number}>(`SELECT coalesce(max(sequence),0) n FROM events WHERE run_id=? AND
       (dispatch_id=? OR (?=1 AND kind IN ('inbox.answered','coordinator.planned','coordinator.extended','task.completed','control.cancel')))`,
       d.run_id,move.source,task.coordinator?1:0)!.n
     const body=JSON.stringify(state)
     if (Buffer.byteLength(body)>32000) throw new Error('交接资料过长，请人工核对')
-    return {d,plan,task,current,body,ack:{id:move.id,digest:hash(body),epoch:move.epoch,sequence}}
+    const digest=hash(JSON.stringify([move.id,move.source,id,d.project_id,d.session_id,seat.role_id,seat.epoch,seat.revision,seat.owner_id,
+      d.task_version,d.generation,JSON.parse(d.policy_json).version,account.account_id,account.version,fingerprint,body]))
+    return {d,plan,task,current,seat,body,through:notes.through,ack:{id:move.id,digest,epoch:move.epoch,sequence}}
   }
   return {
     claim() {
-      verifyWorkspace(db,move.run_id)
+      const fingerprint=workspace()
       return db.write(()=>{
-        const {body,ack,current}=load()
-        if (current.claim_digest && current.claim_digest!==ack.digest) throw new Error('认领内容已变化')
-        db.run('UPDATE handoffs SET claim_digest=?,sequence=? WHERE id=?',ack.digest,ack.sequence,move.id)
+        const {body,ack,seat,through}=load(fingerprint)
+        if (!db.run(`UPDATE handoffs SET claim_digest=?,sequence=?,correction_sequence=?,authority_revision=?
+          WHERE id=? AND epoch=? AND target=? AND state='restoring'`,ack.digest,ack.sequence,through,seat.revision,move.id,seat.epoch,id).changes)
+          throw new Error('认领已失效')
         return {body,ack}
       })
     },
     confirm(input:HandoffAck) {
-      verifyWorkspace(db,move.run_id)
+      const confirmed=db.get<Transfer>("SELECT * FROM handoffs WHERE id=? AND epoch=? AND target=? AND state='confirmed'",move.id,move.epoch,id)
+      if (confirmed) {
+        context(db,id)
+        if (!input || Object.keys(input).length!==4 || input.id!==move.id || input.epoch!==move.epoch ||
+            input.sequence!==confirmed.sequence || input.digest!==confirmed.claim_digest) throw new Error('接替确认已过期')
+        return {confirmed:true,epoch:move.epoch}
+      }
+      const fingerprint=workspace()
       return db.write(()=>{
-        const {ack,current,d,plan,task}=load()
-        if (current.claim_digest!==ack.digest || current.sequence!==ack.sequence || !input ||
-            Object.keys(input).length!==4 || (Object.keys(ack) as (keyof HandoffAck)[]).some(k=>ack[k]!==input[k])) throw new Error('接替确认已过期')
-        if (current.state!=='confirmed') {
-          const grant=db.get<{grant_id:string}>('SELECT grant_id FROM pool_decisions WHERE dispatch_id=?',id)
-          task.account=d.account
-          if (!plan.handoff.demo) {
-            if (!grant || !plan.handoff.grants.includes(grant.grant_id)) throw new Error('替补授权已过期')
-            task.grants=[grant.grant_id]
-          }
-          if (task.coordinator) {
-            plan.handoff.epoch=move.epoch
-            plan.handoff.lead=d.account
-            plan.handoff.leadGrant=grant?.grant_id
-          }
-          db.run("UPDATE handoffs SET state='confirmed' WHERE id=?",move.id)
-          db.run('UPDATE runs SET plan_json=? WHERE run_id=?',JSON.stringify(plan),d.run_id)
-          db.event(d.run_id,'handoff.confirmed',{taskId:task.id,handoffId:move.id,epoch:move.epoch},id)
+        const {ack,current,d,plan,task,seat,through}=load(fingerprint)
+        if (!input || Object.keys(input).length!==4 || input.id!==move.id || input.epoch!==seat.epoch ||
+            input.digest!==current.claim_digest || input.sequence!==current.sequence || current.authority_revision!==seat.revision)
+          throw new Error('接替确认已过期')
+        if (current.correction_sequence!==through || current.claim_digest!==ack.digest || current.sequence!==ack.sequence)
+          throw Object.assign(new Error('接替确认已过期，请重新认领'),{code:'STALE_HANDOFF'})
+        const grant=db.get<{grant_id:string}>('SELECT grant_id FROM pool_decisions WHERE dispatch_id=?',id)
+        task.account=d.account
+        if (!plan.handoff.demo) {
+          if (!grant || !plan.handoff.grants.includes(grant.grant_id)) throw new Error('替补授权已过期')
+          task.grants=[grant.grant_id]
         }
+        if (task.coordinator) {
+          plan.handoff.epoch=move.epoch
+          plan.handoff.lead=d.account
+          plan.handoff.leadGrant=grant?.grant_id
+        }
+        if (!db.run("UPDATE handoffs SET state='confirmed' WHERE id=? AND epoch=? AND target=? AND state='restoring' AND claim_digest=?",
+          move.id,seat.epoch,id,ack.digest).changes) throw new Error('接替确认已过期')
+        changeAuthority(db,seat,'active',id)
+        db.run('UPDATE runs SET plan_json=? WHERE run_id=?',JSON.stringify(plan),d.run_id)
+        db.event(d.run_id,'handoff.confirmed',{taskId:task.id,handoffId:move.id,epoch:move.epoch},id)
         return {confirmed:true,epoch:move.epoch}
       })
     }

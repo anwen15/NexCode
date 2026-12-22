@@ -2,8 +2,8 @@ import type { Store } from './store.js'
 import type { Baseline } from './domain.js'
 import type { Request } from './protocol.js'
 import { failure } from './domain.js'
-import { realpathSync, statSync, readFileSync } from 'node:fs'
-import { basename, isAbsolute, join } from 'node:path'
+import { realpathSync, statSync, readFileSync, lstatSync } from 'node:fs'
+import { basename, isAbsolute, join, normalize, relative, toNamespacedPath } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { checkName } from './workflow.js'
@@ -12,7 +12,7 @@ type ProjectRow = {
   project_id:string; name:string; root:string|null; directory_id:string|null
   state:'active'|'archived'; policy_version:number; policy_json:string
 }
-type Repository = Pick<Baseline,'repo_id'|'checkout_path'|'binding_version'> & {project_id:string}
+export type Repository = Pick<Baseline,'repo_id'|'checkout_path'|'binding_version'> & {project_id:string}
 type ProjectInfo = Pick<ProjectRow,'name'|'root'|'state'> & {projectId:string;policyVersion:number}
 type ProjectCommand = Extract<Request,{action:'projects'|'preview'|'import'|'archive'|'restore'|'relocate'}>
 export type Settings = {maxParallel?:number;allowCrossAccount?:boolean;repositories?:{id:string;path:string}[]}
@@ -33,6 +33,30 @@ export function directory(root: string) {
   const path = realpathSync.native(root)
   if (!statSync(path).isDirectory()) throw new Error('项目路径必须是目录')
   return process.platform === 'win32' ? path.toLowerCase() : path
+}
+
+// Pin one directory for the entire dispatch, including replacement threads.
+// A different path to the same object (e.g. a junction) is not a granted root.
+export function pinExecutionDirectory(cwd:string, kind:'project'|'worktree') {
+  const mismatch=()=>Object.assign(new Error('Codex 执行目录缺失、已变化或与授权目录不符'),{code:'CODEX_CWD'})
+  const samePath=(a:string,b:string)=>relative(toNamespacedPath(normalize(a)),toNamespacedPath(normalize(b)))===''
+  function inspect(path:unknown) {
+    if (typeof path!=='string' || !isAbsolute(path) ||
+        (process.platform==='win32' && !/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(path)) ||
+        /(^|[\\/])\.\.([\\/]|$)/.test(path) || !samePath(cwd,path)) throw mismatch()
+    // Reject unrelated paths (including network shares) before touching the filesystem.
+    try {
+      const real=realpathSync.native(path)
+      const info=lstatSync(path,{bigint:true})
+      if (!info.isDirectory() || info.isSymbolicLink() || !info.ino || !samePath(cwd,real)) throw mismatch()
+      return info
+    } catch { throw mismatch() }
+  }
+  const pinned=inspect(cwd)
+  return {kind,cwd,verify(path:unknown) {
+    const actual=inspect(path)
+    if (actual.dev!==pinned.dev || actual.ino!==pinned.ino || actual.birthtimeNs!==pinned.birthtimeNs) throw mismatch()
+  }}
 }
 
 export function registerProject(db:Store, root:string, expectedId?:string) {
@@ -106,12 +130,22 @@ export function configure(db: Store, project: string, command: Configure) {
   })
 }
 
+export function repositories(db:Store,project:string) {
+  return db.all<Repository>('SELECT * FROM repositories WHERE project_id=? ORDER BY repo_id', project)
+}
+
 export function baselines(db: Store, project: string) {
-  return db.all<Repository>('SELECT * FROM repositories WHERE project_id=? ORDER BY repo_id', project).map(repo => {
+  return probeRepositories(repositories(db,project))
+}
+
+export function probeRepositories(repos:Repository[]) {
+  return repos.map(repo => {
     const git = (args:string[]) => spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
-      { cwd: repo.checkout_path, encoding: 'utf8', windowsHide: true, timeout: 5000 })
+      { cwd: repo.checkout_path, env:{...process.env,LC_ALL:'C'}, encoding: 'utf8', windowsHide: true, timeout: 5000 })
     const head = git(['rev-parse', '--verify', 'HEAD'])
     const status = git(['status', '--porcelain'])
+    if (head.error || status.error || head.status===null || status.status===null ||
+        (status.status!==0 && !status.stderr.includes('not a git repository'))) throw new Error('Git 基线预检未完成')
     return { ...repo, ref: head.status === 0 ? head.stdout.trim() : null, dirty: status.status === 0 && !status.stdout ? 0 : 1 }
   })
 }

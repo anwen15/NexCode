@@ -1,3 +1,4 @@
+import { authoritySchema,migrateAuthority } from './authority.js'
 import type { DispatchRow } from './domain.js'
 import { reportInputs } from './domain.js'
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite'
@@ -12,10 +13,12 @@ import { poolSchema } from './pool.js'
 import { memorySchema } from './mem.js'
 import { recoverySchema } from './memory-store.js'
 import { handoffSchema } from './handoff.js'
+import { artifactSchema, backfillArtifacts } from './artifacts.js'
+import { executionSchema } from './execution.js'
 
 type SqlRow = Record<string,SQLOutputValue>
 
-const schemaVersion = 13
+const schemaVersion = 16
 const changesSchema = 'CREATE TABLE changes(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), body TEXT NOT NULL)'
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
 
@@ -199,7 +202,9 @@ function migrate(store: Store) {
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema,executionSchema,artifactSchema,authoritySchema][n - 1])
+      if (n===16) migrateAuthority(store)
+      if (n===15) backfillArtifacts(store)
       if (n === 2) {
         for (const d of store.all<DispatchRow>('SELECT * FROM dispatches')) {
           for (const { taskId, dispatchId, reportVersion } of reportInputs(d.inputs_json)) {

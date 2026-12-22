@@ -1,3 +1,4 @@
+import { requireAuthority } from './authority.js'
 import type { RunRow, RunPlan, TaskSpec, DispatchRow, InboxEntry, DynamicPlan, InsertTasks, Control, Decision } from './domain.js'
 import type { Store } from './store.js'
 import { failure, taskOf } from './domain.js'
@@ -72,6 +73,7 @@ function waitChain(plan: DynamicPlan,from:string,target:string,seen=new Set<stri
 }
 
 export function ask(db: Store,run: RunRow,plan: DynamicPlan,d: DispatchRow,q: {to:string;question:string;progress:string},output: string,insert: InsertTasks) {
+  requireAuthority(db,d.dispatch_id)
   if (db.get(`SELECT 1 FROM turns t JOIN sessions s USING(session_id)
     WHERE s.dispatch_id=? AND t.state IN ('steering','steer_unknown')`,d.dispatch_id))
     throw new Error('介入消息尚未确认，禁止自动重新派发')
@@ -137,6 +139,7 @@ function handToUser(db: Store,run: RunRow,plan: RunPlan,item: InboxEntry,reason:
 
 // The answer is control data. It never satisfies a report dependency.
 export function answer(db: Store,run: RunRow,plan: DynamicPlan,task: TaskSpec,d: DispatchRow,output: string,error: string | null | undefined) {
+  if (!error) requireAuthority(db,d.dispatch_id)
   const item=plan.dynamic.inbox.find(m=>m.id===task.replyTo)
   if (!item) throw new Error('缺少问题记录')
   if (!error) (item.replies??={})[d.dispatch_id]=hash(output)
@@ -165,6 +168,7 @@ export function answer(db: Store,run: RunRow,plan: DynamicPlan,task: TaskSpec,d:
 }
 
 export function holdBatch(db: Store,run: RunRow,plan: DynamicPlan,d: DispatchRow,decision: Decision,reason: string) {
+  requireAuthority(db,d.dispatch_id)
   const item={id:randomUUID(),kind:'approval',taskId:d.task_id,dispatchId:d.dispatch_id,
     state:'user',revision:1,planVersion:run.plan_version+1,body:reason,targets:decision.added}
   for(const id of item.targets) db.run("UPDATE tasks SET status='approval' WHERE run_id=? AND task_id=?",run.run_id,id)

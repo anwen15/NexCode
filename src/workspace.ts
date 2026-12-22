@@ -36,7 +36,7 @@ export function createWorkspace(plan: Plan, options: HostOptions & {host?:Runtim
       throw new Error('工作区状态已变化或正在执行，请刷新后确认。')
     }
     const request = submission(plan, message)
-    let result: {id:string}
+    let result: ReturnType<RuntimeHost['submit']>
     try {
       result = host.submit(project, { ...request, requestId: randomUUID() })
     } catch (err) {
@@ -46,6 +46,11 @@ export function createWorkspace(plan: Plan, options: HostOptions & {host?:Runtim
         tasks: plan.tasks.map(t => ({ ...t, account:t.account??'自动分配', status: 'skipped' })) }
       return { id: rejected.id, done: Promise.resolve() }
     }
+    if (!(result instanceof Promise)) return begin(result)
+    busy='checking'
+    return result.then(begin,error=>{busy=null;throw error})
+  }
+  function begin(result:{id:string}) {
     busy = result.id
     revision++
     async function wait() {

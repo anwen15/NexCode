@@ -51,6 +51,7 @@ export type Task = PlanTask & {
     epoch: number
     progressVersion?: number | null
   }
+  handoffHistory?: NonNullable<Task['handoff']>[]
   allocation?: string
   budget?: Record<string, number>
   estimate?: Record<string, number>
@@ -132,6 +133,8 @@ export type Session = Entry & {
         phase: string
         sessionId?: string
         generation?: number
+        authorityRole?: string
+        epoch?: number
         reportVersion?: number
         endedAt?: string
         stopReason?: string
@@ -197,6 +200,12 @@ export type State = {
   revision: number
   accounts: string[]
   managedAccounts?: Account[]
+  acp?: {
+    agent: 'claude-acp'
+    name: string
+    reason?: string
+    bindings: { account: string; accountId: string; bindingVersion: number }[]
+  }
   poolVersion?: string
   workerInput: boolean
   plan: PlanTask[]
@@ -206,6 +215,9 @@ export type State = {
   session?: Session | null
 }
 export type Packet = {
+  localLogin?: 'file' | 'system' | 'none' | 'unavailable'
+  importProgress?: string
+  imported?: ImportResult[]
   initialView?: 'accounts' | 'plan'
   state?: State
   error?: string
@@ -218,11 +230,18 @@ export type Packet = {
   accountFailed?: boolean
 }
 
+export type ImportResult = { account: string; status: 'ok' | 'failed' | 'skipped'; message: string }
+export type ImportFile = { id: string; name: string }
+export type AccountImport =
+  | { source: 'local'; accounts: [string] }
+  | { source: 'files' | 'cockpit'; accounts: string[]; ids: string[] }
+  | { source: 'browser'; accounts: string[] }
+
 export type AccountOperation = 'login' | 'logout' | 'enable' | 'disable' | 'remove' | 'status' | 'refresh' | 'pool' | 'resolve'
 export type Choice = 'takeover' | 'answer' | 'return' | 'approve' | 'reject'
 export type Binding = { taskId?: string; budget?: Record<string, number> } & (
   | { automatic: true; poolVersion: string; account?: never }
-  | { automatic?: false; account: string; accountId: string; bindingVersion: number }
+  | { automatic?: false; agent?: 'codex' | 'claude-acp'; account: string; accountId: string; bindingVersion: number }
 )
 type RunControl = { runId: string; expectedState: string; planVersion: number; expectedControlSequence: number }
 type ProjectEdit = { projectId: string; expectedPolicyVersion: number }
@@ -238,6 +257,8 @@ export type Command =
   | { action: 'account'; operation: AccountOperation; account: string; accountId?: string; bindingVersion: number;
       holder?: string; evidence?: string; poolVersion?: string; weight?: number }
   | { action: 'cancelLogin' }
+  | { action: 'account.detect' }
+  | ({ action: 'account.import' } & AccountImport)
   | ({ action: 'memory.set'; topic: string; body: string | null; confirmed: true; expectedVersion: number; instance: string } & ProjectEdit)
   | ({ action: 'repository.add'; repo: string; path: string } & ProjectEdit)
   | ({ action: 'inbox.respond'; itemId: string; revision: number; choice: Choice; text: string | null } & RunControl)

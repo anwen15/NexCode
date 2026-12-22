@@ -63,6 +63,8 @@ function App() {
   const [reviewAt, setReviewAt] = useState(0)
   const [notice, notify] = useState('')
   const [auth, authorize] = useState(false)
+  const [localLogin, setLocalLogin] = useState<Packet['localLogin']>()
+  const [imported, setImported] = useState<Packet['imported']>()
   const [jump, setJump] = useState(0)
   const [narrow, resize] = useState(window.innerWidth < 1000)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -159,8 +161,17 @@ function App() {
       steer('')
       return
     }
+    if (packet.localLogin) {
+      setLocalLogin(packet.localLogin)
+      return
+    }
+    if (packet.importProgress) {
+      notify(packet.importProgress)
+      return
+    }
     if (packet.accountResult) {
       authorize(false)
+      setImported(packet.imported)
       notify(packet.accountResult)
       return
     }
@@ -275,12 +286,19 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut)
   })
   function send(msg: Command) {
-    if (!data || paused || (request.current && msg.action !== 'cancelLogin')) return
+    if (!data || paused || (request.current && msg.action !== 'cancelLogin' && msg.action !== 'account.detect')) return
     const requestId = crypto.randomUUID()
+    if (msg.action === 'account.detect') {
+      setLocalLogin(undefined)
+      window.nex.command({ ...msg, instance: data.instance, requestId })
+      return
+    }
     report('')
-    if (msg.action === 'account') {
+    if (msg.action === 'account' || msg.action === 'account.import') {
+      setImported(undefined)
       authorize(true)
-      notify(msg.operation === 'login' ? '请在浏览器中完成授权…' : '正在核对账号…')
+      notify(msg.action === 'account.import' ? '请确认添加账号…' :
+        msg.operation === 'login' ? '请在浏览器中完成授权…' : '正在核对账号…')
     } else if (msg.action !== 'cancelLogin') {
       request.current = {
         requestId,
@@ -916,7 +934,7 @@ function App() {
           <div className="spacer" />
           <i className={paused ? 'offline' : ''} />
           {paused ? 'Runtime 已断开' : data.busy ? 'Runtime 执行中' : '本地 Runtime 已连接'}
-          <span>{data.live ? 'Codex' : '离线演示'}</span>
+          <span>{!data.live ? '离线演示' : data.acp?.bindings.length ? 'Codex · ACP' : 'Codex'}</span>
         </div>
       </main>
       {modal && (
@@ -936,7 +954,8 @@ function App() {
           {modal === 'appearance' ? (
             <AppearanceSettings {...appearance} />
           ) : modal === 'accounts' ? (
-            <Accounts state={data} busy={auth || !!paused} notice={notice} send={send} />
+            <Accounts state={data} busy={auth || !!paused || pending} authorizing={auth} notice={notice} send={send}
+              localLogin={localLogin} imported={imported} />
           ) : modal === 'changes' ? (
             run?.changes && (
               <Changes run={run} repo={repo} instance={data.instance} send={send} disabled={locked} />

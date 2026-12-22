@@ -1,3 +1,4 @@
+import { toV14, toV15 } from '../support/legacy-store.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { recordCorrection } from '../dist/backend/src/authority.js'
 import { RuntimeHost } from '../dist/backend/src/host.js'
 import { registerProject } from '../dist/backend/src/projects.js'
 import { members, poolVersion, choose } from '../dist/backend/src/pool.js'
@@ -26,10 +28,10 @@ async function setup(t,dir,root=process.cwd()) {
   const adapter={
     manageAccount(){},
     readIdentity(name) {
-      const {user=name,scope=name,used,week,blocked,unknown}=data[name]
+      const {user=name,scope=name,used,week,blocked,unknown,reason}=data[name]
       return {loggedIn:true,userId:user,inventory:{model:'test',effort:'medium'},limits:unknown ? null : {
         accountId:scope,ordinaryUsageAllowed:!blocked,
-        rateLimits:{limitId:'codex',planType:'team',
+        rateLimits:{limitId:'codex',planType:'team',rateLimitReachedType:reason,
           primary:{usedPercent:used,windowDurationMins:300,resetsAt:2000000000},
           secondary:{usedPercent:week,windowDurationMins:10080,resetsAt:2000100000}}
       }}
@@ -396,6 +398,33 @@ test('6 用户介入只带走已确认内容，拒绝共享其他任务的私有
   assert.throws(()=>x.send({...steer,requestId:'late'}),/派发已变化/)
 })
 
+test('V2-02 追加提案期间原池授权被替换，拒绝整批追加且保留已有交付',async t=>{
+  const x=await setup(t)
+  x.set('beta')
+  const gate=Promise.withResolvers()
+  const budget={primary:3,secondary:2}
+  const add=(...ids)=>JSON.stringify({action:'add',reason:'核查',tasks:ids.map(id=>({
+    id,scope:'read-only',goal:'检查'+id,acceptance:'列明依据',deliverable:'报告',dependsOn:[],estimate:{primary:2}
+  }))})
+  x.adapter.execute=task=>task.coordinator ? task.round ? gate.promise : add('first') : '证据'
+  const {id}=x.send({action:'submit',kind:'run',text:'test',dynamic:true,requestId:randomUUID(),
+    bindings:[{taskId:'coord-0',account:'alpha',...x.expected('alpha'),budget},
+      {taskId:'worker-template',automatic:true,poolVersion:x.version(),budget}]})
+  await until(()=>x.inspect(id).tasks.at(-1).id==='coord-1' && x.inspect(id).tasks.at(-1).phase==='running')
+  const before=x.inspect(id)
+  x.set('beta',0)
+  x.set('beta')
+  gate.resolve(add('extra','more'))
+  await until(()=>!x.h.active.size)
+  const after=x.inspect(id)
+  assert.equal(after.planVersion,before.planVersion)
+  assert.deepEqual(after.tasks.map(t=>t.id),['coord-0','first','coord-1'])
+  assert.deepEqual(after.tasks[1],before.tasks[1])
+  assert.match(after.tasks[2].error,/原授权/)
+  assert.equal(x.db.get('SELECT count(*) n FROM deps WHERE run_id=?',id).n,2)
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+})
+
 test('自主协作固定总 Agent，动态 Worker 沿用获准账号池和各窗口预算',async t=>{
   const x=await setup(t)
   x.set('beta')
@@ -526,6 +555,30 @@ test('按最紧窗口排序，执行器收到真实账号，固定任务与普�
   assert.equal(x.calls[2].account,'alpha')
 })
 
+test('V2-01 介入资格随派发授权更新，移出再加入不恢复旧资格',async t=>{
+  const x=await setup(t)
+  x.set('beta')
+  const gate=Promise.withResolvers()
+  x.adapter.execute=async (task,inputs,options)=>{
+    options.onReady(async()=>{})
+    await gate.promise
+    return 'done'
+  }
+  const id=x.start()
+  const current=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks[0]
+  try {
+    await until(()=>current().canSteer)
+    const before=current()
+    assert.equal('grants' in before,false)
+    x.set('beta',0)
+    assert.equal(current().canSteer,false)
+    x.set('beta')
+    assert.equal(current().canSteer,false)
+    assert.equal(current().dispatchId,before.dispatchId)
+  } finally {gate.resolve()}
+  await until(()=>!x.h.active.size)
+})
+
 test('项目池不跨项目，重复身份拒绝，重登和移出再加入都不能继承旧授权',async t=>{
   const x=await setup(t)
   x.set('alpha')
@@ -551,6 +604,50 @@ test('项目池不跨项目，重复身份拒绝，重登和移出再加入都�
   await until(()=>x.inspect(next).state==='completed')
   assert.equal(x.calls[0].account,'gamma')
   x.cancel(id)
+})
+
+test('V2-02 四槽占满时固定账号仍刷新到期额度，取消排队不再唤醒',async t=>{
+  const x=await setup(t)
+  const gate=Promise.withResolvers()
+  const calls=[]
+  const read=x.adapter.readIdentity
+  let resets=0
+  x.adapter.readIdentity=(name,scope)=>{
+    const result=read(name)
+    if (name==='beta' && scope==='full') {
+      resets++
+      result.limits.rateLimits.primary.resetsAt+=3600
+    }
+    return result
+  }
+  const specs=[]
+  for(let i=0;i<4;i++){
+    const account='busy'+i
+    x.data[account]={used:10,week:10}
+    await x.login(account)
+    specs.push({id:account,account})
+  }
+  x.adapter.execute=task=>{calls.push(task.id);return gate.promise}
+  x.start(specs)
+  await until(()=>calls.length===4)
+  try {
+    const id=x.start([{id:'pending',account:'beta'}])
+    x.send({action:'submit',kind:'chat',account:'gamma',text:'queued',requestId:'queued'})
+    const key=x.expected('beta').accountId
+    x.h.pump()
+    assert.equal(x.h.resets.get(key)?.at,2000000000000)
+    t.mock.method(Date,'now',()=>2000000000000)
+    x.h.pump()
+    await until(()=>resets===1 && x.h.resets.get(key)?.at===2000003600000)
+    assert.equal(calls.length,4)
+    assert.equal(x.inspect(id).dispatches.length,0)
+    x.cancel(id)
+    x.h.pump()
+    assert.equal(x.h.resets.has(key),false)
+  } finally {
+    x.h.close()
+    gate.resolve('done')
+  }
 })
 
 test('额度未知或预算不完整时等待，刷新只唤醒已授权任务，保留原排队顺序',async t=>{
@@ -588,9 +685,11 @@ test('启动前撤权不发送原材料，重排到已获准的其他账号，�
   x.set('gamma')
   x.set('alpha',0)
   executing.resolve('alpha-done')
-  await until(()=>x.inspect(id).state==='completed')
+  await until(()=>x.inspect(id).state==='failed')
   assert.equal(x.calls.length,1)
-  assert.throws(()=>x.send({action:'submit',kind:'chat',account:'alpha',id,text:'why',requestId:'follow'}),/撤销/)
+  assert.match(x.inspect(id).tasks[0].error,/撤销/)
+  assert.equal(x.db.get('SELECT count(*) n FROM artifacts WHERE run_id=?',id).n,0)
+  assert.throws(()=>x.send({action:'submit',kind:'chat',account:'alpha',id,text:'why',requestId:'follow'}),/会话/)
 })
 
 test('共享窗口先为汇总保留一次，竞争任务不能挪用，取消释放',async t=>{
@@ -732,9 +831,10 @@ test('v8 升级保留固定账号历史，默认不自动授权现有账号',asy
       const id=x.start([{account:'alpha'}])
       await until(()=>x.inspect(id).state==='completed')
       const old=x.inspect(id)
-      x.db.db.exec('DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
+      toV14(x.db.db)
+      x.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE pool_decisions; DROP TABLE lead_holds; DROP TABLE pool_members; PRAGMA user_version=8')
       x.restart()
-      assert.equal(x.db.get('PRAGMA user_version').user_version,13)
+      assert.equal(x.db.get('PRAGMA user_version').user_version,16)
       assert.deepEqual(x.inspect(id),old)
       assert.equal(members(x.db,x.project).length,0)
       assert.throws(()=>x.start(),/为空/)
@@ -804,4 +904,390 @@ test('7 账号池同时运行两个独立写任务，复核否决不能由总 Ag
   assert.throws(()=>x.send({action:'changes.merge',runId:id,repo:'main',version:r.changes.version,
     requestId:randomUUID(),instance:x.db.ownerId}),/审批已失效/)
   assert.equal(git('status','--porcelain').length,0)
+})
+
+for (const lead of [false,true]) test('V2-05 '+(lead?'协调职责':'Worker')+' A→B→C，B 的入站确认与出站冻结相互独立',async t=>{
+  const x=await setup(t)
+  x.set('alpha'); x.set('beta'); x.set('gamma')
+  const taskId=lead?'coord-1':'read',calls=[],gates=[Promise.withResolvers(),Promise.withResolvers()]
+  const chain=lead?['alpha','gamma','beta']:['beta','gamma','alpha']
+  let holding,old
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(2)
+    calls.push([task.id,task.account])
+    memory.open(randomUUID(),'turn')
+    if (task.id!==taskId) return task.coordinator?(task.round?accepted:initial):'原报告'
+    const index=chain.indexOf(task.account)
+    if (index>0) {
+      const claim=handoff.claim()
+      assert.equal(claim.ack.epoch,index+1)
+      assert.match(claim.body,new RegExp('step-'+(index-1)))
+      handoff.confirm(claim.ack)
+      if (index===1) old=()=>handoff.confirm(claim.ack)
+    }
+    if (index===2) {
+      holding=handoff
+      await gates[1].promise
+      return lead?accepted:'最终报告'
+    }
+    await handoff.save({...checkpoint,completed:'step-'+index})
+    if (index===1) {
+      x.data[task.account].used=99
+      const r=await handoff.save({...checkpoint,completed:'step-1',mode:'request'})
+      assert.ok(r.accepted)
+      assert.ok(handoff.terminal())
+      await gates[0].promise
+    }
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  try {
+    await until(()=>x.db.get("SELECT 1 FROM handoffs WHERE state='draining' AND epoch=3") || x.inspect(id).state!=='running')
+    const moves=x.db.all('SELECT * FROM handoffs WHERE run_id=? ORDER BY epoch',id)
+    assert.equal(moves.length,2,JSON.stringify(x.inspect(id).tasks.map(t=>t.error)))
+    const [ab,bc]=moves
+    assert.equal(ab.target,bc.source)
+    assert.equal(ab.state,'confirmed')
+    assert.equal(bc.state,'draining')
+    assert.equal(x.db.get('SELECT count(*) n FROM handoffs WHERE source=? OR target=?',ab.target,ab.target).n,2)
+    assert.throws(old,/失效|有效|过期/)
+    assert.equal(x.inspect(id).tasks.find(t=>t.id===taskId).handoff.epoch,3)
+    gates[0].resolve()
+    await until(()=>holding)
+    const role=lead?'coordinator':'worker:read'
+    const a=x.db.get('SELECT * FROM role_authority WHERE run_id=? AND role_id=?',id,role)
+    assert.equal(a.epoch,3)
+    assert.equal(a.phase,'active')
+    assert.equal(a.holder_dispatch,x.db.get('SELECT target FROM handoffs WHERE id=?',bc.id).target)
+    assert.throws(()=>settle(x.db,ab.source,'迟到'),/STALE_DISPATCH/)
+    assert.deepEqual(x.db.get('SELECT * FROM handoffs WHERE id=?',ab.id),ab)
+    gates[1].resolve()
+    await until(()=>x.inspect(id).state==='completed')
+    assert.deepEqual(calls.filter(c=>c[0]===taskId).map(c=>c[1]),chain)
+    assert.equal(calls.length,5)
+    assert.equal(x.db.get("SELECT count(*) n FROM handoffs WHERE state='confirmed'").n,2)
+    assert.equal(x.db.get('SELECT count(*) n FROM quota_lines WHERE ended IS NOT NULL').n,10)
+    assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+    assert.deepEqual(x.inspect(id).tasks.find(t=>t.id===taskId).handoffHistory.map(h=>h.epoch),[2,3])
+  } finally { for(const gate of gates) gate.resolve() }
+})
+
+for(const cut of ['draining','restoring','confirmed','second-freeze']) test('V2-05 重启 '+cut+' 后冻结未知，取消与人工核对均不篡改已确认记录',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-cut-'))
+  const x=await setup(t,dir)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
+  x.set('gamma');x.set('beta')
+  const gate=Promise.withResolvers(),calls=[]
+  let paused=false
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    calls.push(task.account)
+    memory.open(randomUUID(),'turn')
+    if (task.account==='alpha') {
+      if (cut!=='draining') throw exhausted()
+      x.data.alpha.used=99
+      await handoff.save({...checkpoint,mode:'request'})
+    } else {
+      const claim=handoff.claim()
+      if (cut!=='restoring') handoff.confirm(claim.ack)
+      if (cut==='second-freeze') {
+        x.data.gamma.used=99
+        await handoff.save({...checkpoint,mode:'request'})
+      }
+    }
+    paused=true
+    return gate.promise
+  }
+  const id=dynamicRun(x)
+  await until(()=>paused)
+  const confirmed=x.db.get("SELECT * FROM handoffs WHERE state='confirmed'")
+  const before=x.db.get("SELECT * FROM dispatches WHERE released_at IS NULL")
+  const started=calls.length
+  x.restart()
+  gate.resolve('stale')
+  await delay(30)
+  const after=x.inspect(id)
+  assert.equal(after.state,'paused')
+  assert.equal(after.tasks[0].status,'uncertain')
+  assert.deepEqual(x.db.get("SELECT * FROM handoffs WHERE state='confirmed'"),confirmed)
+  assert.equal(x.db.get("SELECT count(*) n FROM handoffs WHERE state='uncertain'").n,cut==='confirmed'?0:1)
+  assert.equal(x.db.get('SELECT uncertain FROM claims WHERE holder=?',before.dispatch_id).uncertain,1)
+  assert.equal(x.db.get('SELECT count(*) n FROM quota_lines WHERE ended IS NULL').n,2)
+  assert.equal(x.db.get("SELECT phase FROM role_authority WHERE role_id='coordinator'").phase,'uncertain')
+  x.cancel(id)
+  const pending=x.inspect(id)
+  const resolve={action:'resolve',runId:id,requestId:'release',taskId:before.task_id,dispatchId:before.dispatch_id,
+    planVersion:pending.planVersion,expectedControlSequence:pending.controlSequence,expectedState:pending.state,
+    expectedStatus:'uncertain',evidence:'fixture stopped'}
+  const result=x.send(resolve)
+  assert.deepEqual(x.send(resolve),result)
+  assert.throws(()=>x.send({...resolve,requestId:'other'}))
+  assert.equal(x.inspect(id).state,'cancelled')
+  assert.equal(calls.length,started)
+  assert.equal(x.db.get('SELECT count(*) n FROM claims').n,0)
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,0)
+  assert.equal(x.db.get('SELECT count(*) n FROM quota_lines WHERE ended IS NULL').n,0)
+  assert.deepEqual(x.db.get("SELECT * FROM handoffs WHERE state='confirmed'"),confirmed)
+})
+
+test('V2-05 A→B→C 跨任期修正、去重、取代与撤回，认领后新增修正使旧票失效',async t=>{
+  const x=await setup(t)
+  x.set('gamma');x.set('alpha')
+  const gates=[Promise.withResolvers(),Promise.withResolvers(),Promise.withResolvers()]
+  const channels=[]
+  x.adapter.execute=async(task,inputs,options)=>{
+    await delay(1)
+    const {memory,handoff,onReady}=options
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return task.round?accepted:initial
+    const n=channels.length
+    const claim=n?handoff.claim():null
+    if (n===1) handoff.confirm(claim.ack)
+    onReady(async()=>{})
+    channels.push({handoff,claim,memory})
+    await gates[n].promise
+    if (n===2) return 'done'
+    await handoff.save(checkpoint)
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  const worker=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks[1]
+  async function steer(text,correction) {
+    const {dispatchId,sessionId}=worker()
+    const command={action:'submit',kind:'steer',id,taskId:'read',dispatchId,sessionId,instance:x.db.ownerId,
+      expectedPolicyVersion:1,requestId:randomUUID(),text,correction}
+    const receipt=x.send(command)
+    assert.deepEqual(x.send(command),receipt)
+    await until(()=>x.db.get('SELECT 1 FROM role_corrections WHERE message_ref=?',receipt.turnId))
+    return receipt.turnId
+  }
+  try {
+    await until(()=>channels.length===1)
+    await steer('first')
+    await steer('replacement',{visibility:'shared',supersedes:1})
+    await steer('withdraw',{visibility:'withdrawn',supersedes:2})
+    const fourth=await steer('不要改数据库')
+    assert.equal(x.db.write(()=>recordCorrection(x.db,fourth,'shared')),4)
+    gates[0].resolve()
+    await until(()=>channels.length===2)
+    assert.deepEqual(JSON.parse(channels[1].claim.body).correctionSequences,[4])
+    await steer('只跑离线测试')
+    const sid=worker().sessionId
+    gates[1].resolve()
+    await until(()=>channels.length===3)
+    const {handoff,claim,memory}=channels[2]
+    assert.deepEqual(JSON.parse(claim.body).corrections,['不要改数据库','只跑离线测试'])
+    assert.equal(worker().canSteer,false)
+    await assert.rejects(handoff.save(checkpoint),/任期/)
+    assert.throws(()=>memory.rotate('old'),/任期/)
+    // Deliver an already-confirmed historical message after the third claimant has read its input.
+    x.db.write(()=>{
+      x.db.run("INSERT INTO turns(turn_id,session_id,state,input) VALUES('late',?,'steered','不联网')",sid)
+      recordCorrection(x.db,'late','shared')
+    })
+    assert.throws(()=>handoff.confirm(claim.ack),/过期/)
+    const retry=handoff.claim()
+    assert.deepEqual(JSON.parse(retry.body).correctionSequences,[4,5,6])
+    assert.notEqual(retry.ack.digest,claim.ack.digest)
+    assert.throws(()=>handoff.confirm(channels[1].claim.ack),/过期/)
+    handoff.confirm(retry.ack)
+    assert.equal(x.db.get("SELECT correction_sequence FROM handoffs WHERE epoch=3").correction_sequence,6)
+    assert.throws(()=>channels[1].handoff.confirm(channels[1].claim.ack),/失效/)
+    gates[2].resolve()
+    await until(()=>x.inspect(id).state==='completed')
+  } finally {for(const gate of gates) gate.resolve()}
+})
+
+test('V2-05 必要修正未获共享许可时停止派发，取消不泄露正文',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const gate=Promise.withResolvers(),calls=[]
+  x.adapter.execute=async(task,inputs,{memory,handoff,onReady})=>{
+    await delay(2)
+    memory.open(randomUUID(),'turn')
+    calls.push(task.account)
+    if (task.coordinator) return initial
+    await handoff.save(checkpoint)
+    onReady(async()=>{})
+    await gate.promise
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  const worker=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks[1]
+  await until(()=>worker()?.canSteer)
+  const {dispatchId,sessionId}=worker()
+  x.send({action:'submit',kind:'steer',id,taskId:'read',dispatchId,sessionId,instance:x.db.ownerId,
+    expectedPolicyVersion:1,requestId:'private',text:'私有约束',correction:{visibility:'local'}})
+  await until(()=>x.db.get('SELECT 1 FROM role_corrections'))
+  gate.resolve()
+  await until(()=>x.inspect(id).tasks[1]?.handoff?.state==='waiting')
+  x.h.pump()
+  assert.match(x.inspect(id).tasks[1].allocation,/共享许可/)
+  assert.deepEqual(calls,['alpha','beta'])
+  assert.ok(!JSON.stringify(x.send({action:'events',runId:id})).includes('私有约束'))
+  x.cancel(id)
+  assert.equal(x.inspect(id).state,'cancelled')
+})
+
+test('V2-05 v15 单跳确认及历史介入原样迁移，重开不重复授权',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nexcode-v15-'))
+  const x=await setup(t,dir)
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:4}))
+  x.set('gamma')
+  const gate=Promise.withResolvers()
+  x.adapter.execute=async(task,inputs,{memory,handoff,onReady})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return task.round?accepted:initial
+    if (task.account==='gamma') {handoff.confirm(handoff.claim().ack);return 'done'}
+    onReady(async()=>{})
+    await gate.promise
+    await handoff.save(checkpoint)
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  const worker=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks[1]
+  await until(()=>worker()?.canSteer)
+  const {dispatchId,sessionId}=worker()
+  x.send({action:'submit',kind:'steer',id,taskId:'read',dispatchId,sessionId,instance:x.db.ownerId,
+    expectedPolicyVersion:1,requestId:'old',text:'only offline'})
+  await until(()=>x.db.get('SELECT 1 FROM role_corrections'))
+  gate.resolve()
+  await until(()=>x.inspect(id).state==='completed' && !x.h.active.size)
+  const select='SELECT id,source,target,claim_digest,state FROM handoffs'
+  const before=x.db.get(select)
+  toV15(x.db.db)
+  for (let n=0;n<2;n++) {
+    x.restart()
+    assert.equal(x.db.get('PRAGMA user_version').user_version,16)
+    assert.equal(x.db.get('PRAGMA foreign_key_check'),undefined)
+    assert.deepEqual(x.db.get(select),before)
+    assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,1)
+    assert.equal(x.db.get('SELECT legacy_epoch FROM handoffs').legacy_epoch,1)
+    assert.equal(x.db.get('SELECT epoch FROM handoffs').epoch,2)
+    assert.equal(x.db.get('SELECT count(*) n FROM role_corrections').n,1)
+    assert.equal(x.db.get('SELECT visibility FROM role_corrections').visibility,'local')
+    assert.equal(x.db.get("SELECT count(*) n FROM role_dispatches WHERE role_id='coordinator'").n,2)
+    assert.equal(x.db.get("SELECT count(*) n FROM role_authority WHERE role_id='coordinator'").n,1)
+    assert.ok(x.db.get("SELECT 1 FROM sqlite_master WHERE type='index' AND name='one_active_handoff'"))
+  }
+})
+
+test('V2-05 替补预检撤权后重选，目标任期递增，旧持有者不得复用',async t=>{
+  const x=await setup(t)
+  x.set('gamma');x.set('beta')
+  const wait=Promise.withResolvers()
+  const original=x.adapter.readIdentity,started=[]
+  x.adapter.readIdentity=name=>name==='gamma'?wait.promise:original(name)
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    started.push(task.account)
+    memory.open(randomUUID(),'turn')
+    if (task.account==='alpha') throw exhausted()
+    if (handoff?.claim) {
+      const claim=handoff.claim()
+      assert.equal(claim.ack.epoch,3)
+      handoff.confirm(claim.ack)
+    }
+    return task.coordinator?(task.round?accepted:initial):'report'
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.db.get("SELECT 1 FROM handoffs WHERE state='restoring'"))
+  x.set('gamma',0)
+  wait.resolve(original('gamma'))
+  await until(()=>x.inspect(id).state!=='running')
+  assert.equal(x.inspect(id).state,'completed')
+  assert.deepEqual(started,['alpha','beta','beta','beta'])
+  assert.equal(x.db.get("SELECT count(*) n FROM role_dispatches WHERE role_id='coordinator' AND epoch=2").n,1)
+  assert.equal(x.db.get("SELECT count(*) n FROM role_dispatches WHERE role_id='coordinator' AND epoch=3").n,2)
+  assert.equal(x.db.get("SELECT count(*) n FROM quota_lines l JOIN dispatches d USING(dispatch_id) WHERE d.account='gamma' AND l.started IS NOT NULL").n,0)
+})
+
+test('V2-05 确认时已预留的窗口预算只计一次',async t=>{
+  const x=await setup(t)
+  x.data.gamma.used=95
+  await x.refresh('gamma')
+  x.set('gamma')
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return task.round?accepted:initial
+    if (task.account==='beta') {await handoff.save(checkpoint);throw exhausted()}
+    handoff.confirm(handoff.claim().ack)
+    return 'completed'
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).state!=='running')
+  assert.equal(x.inspect(id).state,'completed',JSON.stringify(x.inspect(id).tasks.map(t=>t.error)))
+})
+
+test('V2-05 第二次总 Agent 接替在两次决策之间完成，之前确认的任务不重做',async t=>{
+  const x=await setup(t)
+  x.set('gamma');x.set('beta')
+  const calls=[]
+  x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    calls.push(task.id+'@'+task.account)
+    if (task.account==='alpha') throw exhausted()
+    if (handoff?.claim) handoff.confirm(handoff.claim().ack)
+    if (task.coordinator) return task.round?accepted:initial
+    x.data.gamma.used=100
+    await x.refresh('gamma')
+    return 'report'
+  }
+  const id=dynamicRun(x)
+  await until(()=>x.inspect(id).state==='completed')
+  assert.deepEqual(calls,['coord-0@alpha','coord-0@gamma','read@beta','coord-1@beta'])
+  assert.deepEqual(x.db.all("SELECT epoch FROM handoffs WHERE role='coordinator' ORDER BY epoch").map(r=>r.epoch),[2,3])
+  assert.equal(x.db.get('SELECT source FROM handoffs WHERE epoch=3').source,null)
+  assert.equal(x.db.get('SELECT count(*) n FROM reports').n,3)
+})
+
+for (const reason of ['rate_limit_reached','workspace_owner_credits_depleted','workspace_owner_usage_limit_reached'])
+  test('V2-05 共享限制或一般限流不得换号 '+reason,async t=>{
+    const x=await setup(t)
+    x.set('gamma')
+    let called=0
+    x.adapter.execute=async(task,inputs,{memory,handoff})=>{
+      await delay(1)
+      called++
+      memory.open(randomUUID(),'turn')
+      x.data.alpha.reason=reason
+      x.data.alpha.used=100
+      await x.refresh('alpha')
+      assert.equal(handoff.observe(),false)
+      throw exhausted()
+    }
+    const run=dynamicRun(x)
+    await until(()=>x.inspect(run).state==='failed')
+    assert.equal(called,1)
+    assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,0)
+  })
+
+test('V2-05 未知介入与耗尽竞争时保留占用，不向下一任发送材料',async t=>{
+  const x=await setup(t)
+  x.set('gamma')
+  const gate=Promise.withResolvers()
+  x.adapter.execute=async(task,inputs,{memory,handoff,onReady})=>{
+    await delay(1)
+    memory.open(randomUUID(),'turn')
+    if (task.coordinator) return initial
+    await handoff.save(checkpoint)
+    onReady(async()=>{throw new Error('lost')})
+    await gate.promise
+    throw exhausted()
+  }
+  const id=dynamicRun(x)
+  const worker=()=>x.h.state(x.project,id,{tasks:[]}).session.tasks[1]
+  await until(()=>worker()?.canSteer)
+  const {dispatchId,sessionId}=worker()
+  x.send({action:'submit',kind:'steer',id,taskId:'read',dispatchId,sessionId,instance:x.db.ownerId,
+    expectedPolicyVersion:1,requestId:'unknown',text:'确认后执行'})
+  await until(()=>x.db.get("SELECT 1 FROM turns WHERE state='steer_unknown'"))
+  gate.resolve()
+  await until(()=>worker().status==='uncertain')
+  assert.equal(x.db.get('SELECT count(*) n FROM handoffs').n,0)
+  assert.equal(x.db.get('SELECT count(*) n FROM role_corrections').n,0)
+  assert.equal(x.db.get('SELECT uncertain FROM claims WHERE holder=?',dispatchId).uncertain,1)
 })

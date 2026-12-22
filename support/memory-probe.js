@@ -44,12 +44,12 @@ const mock=createServer(async(req,res)=>{
     }
   } else if (handoff) {
     if (receipt && !transferred) item=call('nexcode_accept_handoff',JSON.parse(receipt))
-    else if (generation===1 || generation===3)
+    else if ([1,2,4,5].includes(generation))
       item=call('nexcode_handoff_progress',{mode:'request',completed:'已核对入口',pending:'待核对退出',nextAction:'核对退出条件'})
     else {
-      const result=generation===2 ? JSON.stringify({action:'add',reason:'核查',tasks:[
+      const result=generation===3 ? JSON.stringify({action:'add',reason:'核查',tasks:[
         {id:'review',scope:'read-only',goal:'检查入口',acceptance:'路径',deliverable:'简短报告',dependsOn:[]}]}) :
-        generation===4?'已核对退出条件':JSON.stringify({action:'finish',answer:'完成',evidence:['review']})
+        generation===6?'已核对退出条件':JSON.stringify({action:'finish',answer:'完成',evidence:['review']})
       item={type:'message',id:'msg_'+total,status:'completed',role:'assistant',phase:'final_answer',
         content:[{type:'output_text',text:result,annotations:[]}]}
     }
@@ -129,10 +129,11 @@ try {
     if (handoff) {
       console.log('handoff',s.status,s.tasks.map(t=>[t.id,t.account,t.handoff?.state,t.error]))
       assert.equal(s.status,'completed')
-      assert.equal(s.account,'standby-lead')
-      assert.equal(s.tasks[1].account,'standby-worker')
-      assert.equal(host.db.get("SELECT count(*) n FROM handoffs WHERE state='confirmed'").n,2)
-      assert.equal(generation,5)
+      assert.equal(s.account,'standby-lead-3')
+      assert.equal(s.tasks[1].account,'standby-worker-3')
+      assert.equal(host.db.get("SELECT count(*) n FROM handoffs WHERE state='confirmed'").n,4)
+      assert.deepEqual(s.tasks.slice(0,2).map(t=>t.handoffHistory.map(h=>h.epoch)),[[2,3],[2,3]])
+      assert.equal(generation,7)
       break
     }
     console.log('result',s.status,s.tasks[0].error,s.tasks[0].context)

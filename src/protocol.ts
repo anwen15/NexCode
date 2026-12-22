@@ -16,6 +16,7 @@ export type HostCommand = Scoped & (
   | {action:'configure'; requestId:string; expectedPolicyVersion:number; settings:import('./projects.js').Settings}
   | {action:'inspect'|'inspectCluster'|'recover'; runId:string}
   | {action:'events'; runId:string; sessionId?:string; after?:number}
+  | {action:'submission.status'; scope:SubmitRequest['kind']; requestId:string}
   | {action:'receipt'; scope:string; requestId:string}
   | {action:'resolve-claim'; holder:string; evidence:string; requestId:string; expected?:Expected; account?:string}
   | (AccountAction & {action:'account.refresh'|'account.disable'|'account.remove'})
@@ -38,6 +39,7 @@ export type Response<C extends Request> =
   C extends ReadState ? (C extends {ownerId:string|null} ? State|null : State) :
   C extends {action:'desktop.submit'} ? Submitted & {state:State} :
   C extends {action:'submit'} ? Submitted :
+  C extends {action:'submission.status'} ? {state:'created';id:string}|{state:'checking'|'uncertain'|'rejected';reason:string|null}|null :
   C extends {action:'receipt'} ? Submitted|null :
   C extends {action:'account.acquire'} ? {holder:string} :
   C extends {action:'account.release'|'account.refresh'} ? {error?:string|null} :
