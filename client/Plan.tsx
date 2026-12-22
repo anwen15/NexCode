@@ -101,7 +101,11 @@ export function PlanForm({
     const previous = plan.choices[id]
     const budgets = { ...(previous?.budgets || {}) }
     if (previous?.key) budgets[previous.key] = previous.budget
-    const budget = choice.key ? budgets[choice.key] || choice.budget : choice.budget
+    const budget = previous?.key === choice.key
+      ? choice.budget
+      : choice.key
+        ? budgets[choice.key] || choice.budget
+        : choice.budget
     set({ choices: { ...plan.choices, [id]: { ...choice, budget, budgets } } })
   }
   function switchMode(dynamic: boolean) {
