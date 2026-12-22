@@ -300,36 +300,41 @@ export function PlanForm({
             )}
             {acp && <p className="muted">仅返回文本报告，不支持人工介入、自动换代、账号池或接替。</p>}
             {state.live && choice?.key && !stale && !acp && (
-              <div className="row wrap budgets">
-                {['primary', 'secondary', 'buffer'].map((key, j) => {
-                  const slots = windows.filter((w) => w.type === key)
-                  const minutes = slots[0]?.windowDurationMins
-                  const available =
-                    !automatic && !account?.quota?.expired && !account?.quota?.unavailable
-                      ? slots[0]?.balance?.available
-                      : undefined
-                  return (
-                    <label key={key}>
-                      {minutes && slots.every((w) => w.windowDurationMins === minutes)
-                        ? duration(minutes) + '上界'
-                        : ['主窗口上界', '次窗口上界', '每窗余量'][j]}
-                      {available != null ? '（可用 ' + available + '%）' : ''}
-                      <input
-                        type="number"
-                        min={j === 2 ? 0 : 1}
-                        max={100}
-                        value={choice.budget[key] ?? ''}
-                        onChange={(e) => {
-                          const budget = { ...choice.budget }
-                          if (e.target.value === '') delete budget[key]
-                          else budget[key] = Number(e.target.value)
-                          assign(task.id, { ...choice, budget })
-                        }}
-                      />
-                    </label>
-                  )
-                })}
-              </div>
+              <details className="budget-editor" open={Object.keys(choice.budget).length > 0 || undefined}>
+                <summary>
+                  {Object.keys(choice.budget).length ? '已设置额度上限' : '设置额度上限（可选）'}
+                </summary>
+                <div className="row wrap budgets">
+                  {['primary', 'secondary', 'buffer'].map((key, j) => {
+                    const slots = windows.filter((w) => w.type === key)
+                    const minutes = slots[0]?.windowDurationMins
+                    const available =
+                      !automatic && !account?.quota?.expired && !account?.quota?.unavailable
+                        ? slots[0]?.balance?.available
+                        : undefined
+                    return (
+                      <label key={key}>
+                        {minutes && slots.every((w) => w.windowDurationMins === minutes)
+                          ? duration(minutes) + '上界'
+                          : ['主窗口上界', '次窗口上界', '每窗余量'][j]}
+                        {available != null ? '（可用 ' + available + '%）' : ''}
+                        <input
+                          type="number"
+                          min={j === 2 ? 0 : 1}
+                          max={100}
+                          value={choice.budget[key] ?? ''}
+                          onChange={(e) => {
+                            const budget = { ...choice.budget }
+                            if (e.target.value === '') delete budget[key]
+                            else budget[key] = Number(e.target.value)
+                            assign(task.id, { ...choice, budget })
+                          }}
+                        />
+                      </label>
+                    )
+                  })}
+                </div>
+              </details>
             )}
           </section>
         )

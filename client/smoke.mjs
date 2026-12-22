@@ -329,7 +329,7 @@ async function checkAccountForm(live) {
   const choices = page.locator('.role select')
   assert.equal(await choices.count(), 3)
   assert.deepEqual(state.acp.bindings, [])
-  await page.getByText('Claude Code · ACP 暂不可用', { exact: false }).waitFor()
+  assert.equal(await page.getByText('Claude Code · ACP 暂不可用', { exact: false }).count(), 0)
   assert.equal(await choices.locator('option').filter({ hasText: 'ACP' }).count(), 0)
   state.acp.bindings = [{ account: 'work', accountId: 'isolated', bindingVersion: 1 }]
   delete state.acp.reason
@@ -340,6 +340,7 @@ async function checkAccountForm(live) {
   await shot('acp')
   for (const choice of await choices.all()) await choice.selectOption({ label: 'work' })
   await choices.nth(1).selectOption({ label: '自动分配 · 项目账号池' })
+  await page.locator('.role').first().locator('summary').click()
   const fields = page.locator('.role').first().locator('input[type=number]')
   await fields.nth(0).fill('100')
   await fields.nth(2).fill('3')
@@ -347,6 +348,12 @@ async function checkAccountForm(live) {
   await fields.nth(0).fill('12')
   await fields.nth(1).fill('4')
   assert.equal(await btn('发送').isEnabled(), true)
+  await choices.first().selectOption({ label: 'personal' })
+  await choices.first().selectOption({ label: 'work' })
+  assert.equal(await fields.nth(0).inputValue(), '12')
+  await click('总 Agent 自主协作')
+  await click('固定计划')
+  assert.equal(await choices.first().locator('input[type=number]').first().inputValue(), '12')
   await shot('budget')
   state.poolVersion = 'changed'
   await render()
