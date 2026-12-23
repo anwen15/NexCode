@@ -9,15 +9,15 @@ import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { client } from '../dist/backend/src/ipc.js'
-import { isolate } from '../support/isolated-host.js'
+import { isolate, seedHistory } from '../support/isolated-host.js'
 
 test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不发送请求，关闭窗口即退出等待', {timeout:10000}, async t => {
-  const dir = join(isolate(t), '.nexcode', 'demo')
+  const dir = join(isolate(t), '.nexcode', 'live')
   mkdirSync(dir, {recursive:true})
   const id = randomUUID()
   const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\nexcode-' + id : join(dir, 'host.sock')
   const descriptor = join(dir, 'host.json')
-  const hello = {hello:id, live:false, apiVersion:2}
+  const hello = {hello:id, live:true, apiVersion:2}
   let received = false
   const server = createServer(socket => {
     socket.on('error', () => socket.destroy())
@@ -28,10 +28,10 @@ test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不�
   await once(server,'listening')
   writeFileSync(descriptor, JSON.stringify({id, token:randomUUID()}))
   try {
-    const read = () => client()({action:'state'})
-    hello.live = true
-    await assert.rejects(read, /身份或运行模式/)
+    const read = () => client({live:true})({action:'state'})
     hello.live = false
+    await assert.rejects(read, /身份或运行模式/)
+    hello.live = true
     hello.hello = randomUUID()
     await assert.rejects(read, /身份或运行模式/)
     hello.hello = id
@@ -52,7 +52,7 @@ test('启动时仅对同一身份和模式的旧 Host 等待，握手失败不�
 })
 
 test('v17 退出后已打开的窗口自动连接新版，不向旧主机投递任何命令', {timeout:15000}, async t=>{
-  const dir = join(isolate(t), '.nexcode', 'demo')
+  const dir = join(isolate(t), '.nexcode', 'live')
   mkdirSync(dir, {recursive:true})
   const id = randomUUID()
   const endpoint = process.platform === 'win32' ? '\\\\.\\pipe\\nexcode-' + id : join(dir, 'host.sock')
@@ -60,7 +60,7 @@ test('v17 退出后已打开的窗口自动连接新版，不向旧主机投递�
   const server = createServer(socket => {
     socket.on('error', () => socket.destroy())
     socket.on('data', () => { received = true })
-    socket.write(JSON.stringify({hello:id, live:false, apiVersion:17}) + '\n')
+    socket.write(JSON.stringify({hello:id, live:true, apiVersion:17}) + '\n')
   })
   server.listen(endpoint)
   await once(server,'listening')
@@ -73,7 +73,7 @@ test('v17 退出后已打开的窗口自动连接新版，不向旧主机投递�
     await new Promise(resolve=>server.close(resolve))
     const {state}=JSON.parse((await lines.next()).value)
     assert.notEqual(state.instance,id)
-    assert.equal(state.live,false)
+    assert.equal(state.live,true)
     assert.equal(received,false)
   } finally {
     if (server.listening) server.close()
@@ -95,7 +95,7 @@ test('桌面控制使用当前控制版本，阻止过期指令并按请求 ID �
   assert.ok(run.tasks.some(task=>task.status==='approval'))
   await send({action:'pause',runId:id,expectedState:run.state,planVersion:run.planVersion,
     expectedControlSequence:run.controlSequence,requestId:randomUUID()})
-  const child=spawn(process.execPath,['dist/backend/src/desktop.js'],{windowsHide:true,timeout:9000})
+  const child=spawn(process.execPath,['support/fixture-desktop.mjs'],{windowsHide:true,timeout:9000})
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   const next=async()=>JSON.parse((await lines.next()).value)
   const post=msg=>child.stdin.write(JSON.stringify(msg)+'\n')
@@ -129,9 +129,10 @@ test('桌面控制使用当前控制版本，阻止过期指令并按请求 ID �
   }
 })
 
-test('客户端演示通过桌面管道收到完整 JSON，汇总包含两份审查报告', t => {
+test('桌面管道读取已有协作历史，汇总包含两份审查报告', async t => {
   isolate(t)
-  const { status, stdout, stderr } = spawnSync(process.execPath, ['dist/backend/src/desktop.js'], {
+  await seedHistory()
+  const { status, stdout, stderr } = spawnSync(process.execPath, ['support/fixture-desktop.mjs'], {
     encoding: 'utf8', input:''
   })
   assert.equal(status, 0, stderr)

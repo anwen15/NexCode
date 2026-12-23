@@ -1,8 +1,8 @@
 import childProcess from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { lstatSync, mkdirSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { failure as asError } from './domain.js'
 import type { AccountAction, BoundTask, ExecutionOptions, IdentityScope } from './agents.js'
 import type { MemoryChannel } from './mem.js'
@@ -46,6 +46,24 @@ type WorkerPacket = Packet & {
 }
 
 export const fileAuthMarker = '.nexcode-file-auth'
+
+// Explorer does not inherit the CLI directory added by the Codex terminal.
+// Resolve the current user's registered package, never a project-local executable.
+export async function prepareCodexPath() {
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return
+  const path = process.env.PATH ?? ''
+  if (path.split(delimiter).some(dir => isAbsolute(dir) && existsSync(join(dir,'codex.exe')))) return
+  const system = join(process.env.SystemRoot,'System32')
+  const shell = join(system,'WindowsPowerShell','v1.0','powershell.exe')
+  const query = '(Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName -eq OpenAI.Codex_2p2nqsd0c76g0).InstallLocation'
+  const root = await new Promise<string>(resolve => {
+    childProcess.execFile(shell,['-NoProfile','-NonInteractive','-Command',query],
+      {cwd:system,windowsHide:true,timeout:3000},(error,out)=>resolve(error ? '' : out.trim()))
+  })
+  if (!isAbsolute(root)) return
+  const dir = join(root,'app','resources')
+  if (existsSync(join(dir,'codex.exe'))) process.env.PATH = path ? path + delimiter + dir : dir
+}
 
 function authArgs(home:string) {
   const marker=lstatSync(join(home,fileAuthMarker),{throwIfNoEntry:false})
@@ -119,6 +137,7 @@ export function manageAccount(action:AccountAction, account:string, { signal }:{
       cwd, env, stdio:'ignore', windowsHide:true
     })
     let failed = false
+    let missing = false
     let escalation:NodeJS.Timeout|undefined
     const cancel = () => {
       failed=true
@@ -128,12 +147,13 @@ export function manageAccount(action:AccountAction, account:string, { signal }:{
     }
     const timer = setTimeout(cancel,action === 'login' ? 180000 : 15000)
     signal.addEventListener('abort',cancel,{once:true})
-    child.once('error',()=>{ failed = true })
+    child.once('error',(error:NodeJS.ErrnoException)=>{ failed = true; missing = error.code==='ENOENT' })
     child.once('close',code=>{
       clearTimeout(escalation)
       clearTimeout(timer)
       signal.removeEventListener('abort',cancel)
       if (signal.aborted) reject(new Error(action==='status'?'已取消账号预检':'已取消登录，请重新核对账号状态。'))
+      else if (missing) reject(new Error('找不到 Codex CLI，请安装 Codex 后重启 NexCode。'))
       else if (failed || code !== 0) reject(new Error('账号操作未完成，请检查 Codex 安装与授权状态。'))
       else resolve()
     })
@@ -161,12 +181,16 @@ export function readIdentity(account:string, scope:IdentityScope = 'identity'):P
       child.stdin.end()
     }
     // Identity and quota requests run in sequence. Leave time for the Host's 30s IPC deadline.
-    const timer = setTimeout(() => { stop(); child.kill() }, 25000)
-    child.once('error',stop)
+    let failureCode = 'CODEX_IDENTITY'
+    const timer = setTimeout(() => { failureCode='CODEX_TIMEOUT'; stop(); child.kill() }, 25000)
+    child.once('error',(error:NodeJS.ErrnoException)=>{
+      failureCode = error.code==='ENOENT' ? 'CODEX_NOT_FOUND' : 'CODEX_START'
+      stop()
+    })
     child.stdin.on('error',stop)
     child.once('close', () => {
       clearTimeout(timer)
-      if (!observation) return reject(new Error('无法通过 Codex CLI 核实账号'))
+      if (!observation) return reject(Object.assign(new Error('无法通过 Codex CLI 核实账号'),{code:failureCode}))
       for (const method of pending.values()) delete pages[method]
       if (scope==='full' && observation.loggedIn) {
         observation.inventory = inventory(pages['model/list'],pages['mcpServerStatus/list'])

@@ -1,5 +1,5 @@
 import { FolderOpen, GitBranch, Plus } from 'lucide-react'
-import { accountKey, duration, name, type State, type Send, type Binding } from './model'
+import { accountKey, availableAccounts, duration, name, type State, type Send, type Binding } from './model'
 
 type Choice = {
   key: string
@@ -35,8 +35,8 @@ function roles(state: State, plan: Plan) {
     : state.plan.map((t) => ({ id: t.id, label: name(t), prompt: t.prompt }))
 }
 export function planBindings(state: State, plan: Plan) {
-  if (!state.live) return []
-  if (plan.handoff && plan.handoff !== state.poolVersion) return null
+  const choices = availableAccounts(state)
+  if (plan.handoff && (plan.handoff !== state.poolVersion || !choices.some(a => a.poolWeight > 0 && a.identityVerified))) return null
   const bindings: Binding[] = []
   for (const task of roles(state, plan)) {
     const choice = plan.choices[task.id]
@@ -61,11 +61,11 @@ export function planBindings(state: State, plan: Plan) {
       task.id !== 'coord-0' &&
       state.poolVersion &&
       key === 'pool:' + state.poolVersion &&
-      state.managedAccounts?.some((a) => a.poolWeight > 0)
+      choices.some((a) => a.poolWeight > 0 && a.identityVerified)
     ) {
       bindings.push({ taskId: task.id, automatic: true, poolVersion: state.poolVersion, budget })
     } else {
-      const a = state.managedAccounts?.find((a) => accountKey(a) === key && state.accounts.includes(a.account))
+      const a = choices.find((a) => accountKey(a) === key)
       if (!a) return null
       bindings.push({
         taskId: task.id,
@@ -92,10 +92,8 @@ export function PlanForm({
   accounts: () => void
   send: Send
 }) {
-  const pool = state.managedAccounts?.filter((a) => a.poolWeight > 0) || []
-  const hasCodexAccount = state.managedAccounts?.some(
-    (a) => state.accounts.includes(a.account) && a.health === 'signed-in' && a.state === 'enabled'
-  )
+  const choices = availableAccounts(state)
+  const pool = choices.filter((a) => a.poolWeight > 0 && a.identityVerified)
   const set = (part: Partial<Plan>) => update({ ...plan, ...part })
   const assign = (id: string, choice: Choice) => {
     const previous = plan.choices[id]
@@ -176,23 +174,19 @@ export function PlanForm({
               每批追加任务先由我确认
             </label>
           )}
-          {(state.live || plan.files === undefined) && (
-            <label>
-              <input
-                type="checkbox"
-                disabled={state.live && !pool.length}
-                checked={!!plan.handoff}
-                onChange={(e) => set({ handoff: e.target.checked ? state.poolVersion || 'demo' : undefined })}
-              />
-              {state.live
-                ? '允许项目池连续接替，替补可读取任务、获准报告、共享进度和已确认的人工介入'
-                : '演示 Worker 交接和总 Agent 接替'}
-            </label>
+          <label>
+            <input
+              type="checkbox"
+              disabled={!pool.length && !plan.handoff}
+              checked={!!plan.handoff}
+              onChange={(e) => set({ handoff: e.target.checked ? state.poolVersion : undefined })}
+            />
+            允许项目池连续接替，替补可读取任务、获准报告、共享进度和已确认的人工介入
+          </label>
+          {plan.handoff && (!pool.length || plan.handoff !== state.poolVersion) && (
+            <p className="warn">{pool.length ? '项目池已变化，请重新勾选接替授权。' : '项目池中没有可用账号，请取消接替或更换账号。'}</p>
           )}
-          {plan.handoff && state.live && plan.handoff !== state.poolVersion && (
-            <p className="warn">项目池已变化，请重新勾选接替授权。</p>
-          )}
-          {state.live && plan.handoff && <small>自动接替需要为总 Agent 和 Worker 分别填写窗口预算。</small>}
+          {plan.handoff && <small>自动接替需要为总 Agent 和 Worker 分别填写窗口预算。</small>}
           <label>
             <input
               type="checkbox"
@@ -201,31 +195,23 @@ export function PlanForm({
                 set({
                   review: false,
                   handoff: undefined,
-                  files: e.target.checked
-                    ? state.live
-                      ? ''
-                      : 'main:src/example.txt\nmain:test/example.txt'
-                    : undefined
+                  files: e.target.checked ? '' : undefined
                 })
               }
             />
-            {state.live ? '隔离开发 · 仅允许写入指定文件' : '演示隔离开发 · 使用独立样例仓库'}
+            隔离开发 · 仅允许写入指定文件
           </label>
           {plan.files !== undefined && (
             <>
-              {state.live && (
-                <>
-                  {state.repositories.map((r) => (
-                    <small key={r.id}>
-                      {r.id} · {r.path}
-                    </small>
-                  ))}
-                  <button onClick={addRepo}>
-                    <Plus />
-                    登记协作仓库
-                  </button>
-                </>
-              )}
+              {state.repositories.map((r) => (
+                <small key={r.id}>
+                  {r.id} · {r.path}
+                </small>
+              ))}
+              <button onClick={addRepo}>
+                <Plus />
+                登记协作仓库
+              </button>
               <textarea
                 value={plan.files}
                 maxLength={1200}
@@ -239,22 +225,16 @@ export function PlanForm({
           )}
         </div>
       )}
-      {state.live && (
-        <>
-          <button className="soft" onClick={accounts}>
-            {pool.length ? '项目账号池 · ' + pool.length + ' 个账号' : '添加或管理账号'}
-          </button>
-          {!plan.dynamic && state.acp?.reason && !hasCodexAccount && (
-            <p className="muted">{state.acp.name} 暂不可用 · {state.acp.reason}</p>
-          )}
-          <p className="muted">请选择执行账号。预算是可选的，只有需要限制额度时才填写。</p>
-        </>
+      <button className="soft" onClick={accounts}>
+        {pool.length ? '项目账号池 · ' + pool.length + ' 个账号' : '添加或管理账号'}
+      </button>
+      {!plan.dynamic && state.acp?.reason && !choices.length && (
+        <p className="muted">{state.acp.name} 暂不可用 · {state.acp.reason}</p>
       )}
+      <p className="muted">请选择执行账号。预算是可选的，只有需要限制额度时才填写。</p>
       {roles(state, plan).map((task, i) => {
         const choice = plan.choices[task.id]
-        const account = state.managedAccounts?.find(
-          (a) => accountKey(a) === choice?.key && state.accounts.includes(a.account)
-        )
+        const account = choices.find((a) => accountKey(a) === choice?.key)
         const automatic = !!pool.length && choice?.key === 'pool:' + state.poolVersion
         const acp = !plan.dynamic && state.acp?.bindings.find(b=>acpKey(b)===choice?.key)
         const stale = !!choice?.key && !account && !automatic && !acp
@@ -268,30 +248,24 @@ export function PlanForm({
                 <GitBranch />
                 {task.label}
               </b>
-              {state.live ? (
-                <select
-                  aria-label={task.label + ' 执行账号'}
-                  value={stale ? '' : choice?.key || ''}
-                  onChange={(e) => assign(task.id, { key: e.target.value, budget: {} })}
-                >
-                  <option value="">选择执行账号</option>
-                  {state.managedAccounts
-                    ?.filter((a) => state.accounts.includes(a.account))
-                    .map((a) => (
-                      <option value={accountKey(a)} key={a.account}>
-                        {a.account}
-                      </option>
-                    ))}
-                  {!plan.dynamic && state.acp?.bindings.map(b=>(
-                    <option key={acpKey(b)} value={acpKey(b)}>{state.acp?.name} · {b.account} · 只读</option>
-                  ))}
-                  {pool.length > 0 && task.id !== 'coord-0' && (
-                    <option value={'pool:' + state.poolVersion}>自动分配 · 项目账号池</option>
-                  )}
-                </select>
-              ) : (
-                <small>{plan.dynamic ? (i ? 'beta' : 'alpha') : state.plan[i].account}</small>
-              )}
+              <select
+                aria-label={task.label + ' 执行账号'}
+                value={stale ? '' : choice?.key || ''}
+                onChange={(e) => assign(task.id, { key: e.target.value, budget: {} })}
+              >
+                <option value="">选择执行账号</option>
+                {choices.map((a) => (
+                  <option value={accountKey(a)} key={a.account}>
+                    {a.account}
+                  </option>
+                ))}
+                {!plan.dynamic && state.acp?.bindings.map(b=>(
+                  <option key={acpKey(b)} value={acpKey(b)}>{state.acp?.name} · {b.account} · 只读</option>
+                ))}
+                {pool.length > 0 && task.id !== 'coord-0' && (
+                  <option value={'pool:' + state.poolVersion}>自动分配 · 项目账号池</option>
+                )}
+              </select>
             </div>
             <p>{task.prompt}</p>
             {!plan.dynamic && state.plan[i].dependsOn?.length ? (
@@ -303,7 +277,7 @@ export function PlanForm({
               <p className="warn">窗口数据待刷新，已填写的预算保留。请在账号管理中核对额度。</p>
             )}
             {acp && <p className="muted">仅返回文本报告，不支持人工介入、自动换代、账号池或接替。</p>}
-            {state.live && choice?.key && !stale && !acp && (
+            {choice?.key && !stale && !acp && (
               <details className="budget-editor" open={Object.keys(choice.budget).length > 0 || undefined}>
                 <summary>
                   {Object.keys(choice.budget).length ? '已设置额度上限' : '设置额度上限（可选）'}

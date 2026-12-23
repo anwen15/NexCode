@@ -61,6 +61,10 @@ export function managedAccounts(db:Store) {
   return db.all<AccountRow>("SELECT * FROM managed_accounts WHERE state!='removed' ORDER BY account_key")
 }
 
+export function canRecheck(a:AccountRow) {
+  return a.health==='unknown' && a.state==='enabled' && !a.operation && !!a.identity_hash
+}
+
 // One snapshot only. Dispatch and account changes still use occupied() inside their transaction.
 export function accountClaims(db:Store,rows:AccountRow[]) {
   return new Map(db.all<NonNullable<ReturnType<typeof occupied>>>(`SELECT * FROM claims
@@ -78,6 +82,7 @@ export function listAccounts(db: Store,rows=managedAccounts(db),claims=accountCl
       interruptedOperation:claim?.uncertain && claim.kind==='account' && claim.account_key===a.account_key
         ? claim.holder : null,
       state:a.state, health:a.health, identityVerified:!!a.identity_hash && a.health==='signed-in',
+      ...(!claim && canRecheck(a) && {canRecheck:true}),
       sharedWith,
       occupancy:claim?.uncertain ? 'uncertain' : claim?.kind ?? 'idle' }
   })
@@ -204,12 +209,16 @@ export function pinAccount(db: Store,key: string,target: AccountTarget) {
   else throw new Error('缺少账号绑定目标')
 }
 
-export function checkBinding(db: Store,key: string,target: AccountTarget) {
+export function bindingMatches(db: Store,key: string,target: AccountTarget,a: Pin) {
   const {runId,sessionId}=target
   const pin = runId ? db.get<Pin>('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key)
     : sessionId && db.get<Pin>('SELECT * FROM session_accounts WHERE session_id=?',sessionId)
+  return !!pin && pin.account_id === a.account_id && pin.version === a.version
+}
+
+export function checkBinding(db: Store,key: string,target: AccountTarget) {
   const a = checkEnabled(db,key)
-  if (!a || !pin || pin.account_id !== a.account_id || pin.version !== a.version) {
+  if (!a || !bindingMatches(db,key,target,a)) {
     throw Object.assign(new Error('账号绑定已过期或缺少历史绑定，请确认后重新提交'),{code:'STALE_ACCOUNT'})
   }
   return a
@@ -232,16 +241,19 @@ export function verifyIdentity(db: Store,key: string,target: AccountTarget,obser
   }
 }
 
-export function updateObservation(db: Store,prior: AccountRow,observation: Observation | null | undefined) {
+export function updateObservation(db: Store,prior: AccountRow,observation: Observation | null | undefined,readError?:string) {
   const a = current(db,prior.account_key)
   if (!a || a.account_id!==prior.account_id || a.version!==prior.version || a.operation ||
       a.state!=='enabled' || a.identity_hash!==prior.identity_hash) return '账号绑定已变化，已忽略旧观测'
-  if (a.observation_json!==prior.observation_json) return '已有更新的观测，已忽略旧结果'
+  if (a.health!==prior.health || a.observation_json!==prior.observation_json) return '已有更新的观测，已忽略旧结果'
   if (!observation) {
     saveObservation(db,a,null)
-    return '暂时无法读取额度，请稍后重试'
+    return readError ?? '暂时无法读取额度，请稍后重试'
   }
   const identity = identityHash(a.account_key,observation)
+  // A background retry must never replace the original binding or revoke old sessions.
+  if (prior.health==='unknown' && (!canRecheck(a) || occupied(db,a.account_key) ||
+      !observation.loggedIn || identity!==a.identity_hash)) return '无法恢复原账号，请重新检查登录。'
   if (!observation.loggedIn || (a.identity_hash && a.identity_hash!==identity)) {
     db.run("UPDATE managed_accounts SET state='disabled',health=?,version=version+1 WHERE account_id=?",
       observation.loggedIn ? 'changed' : 'signed-out',a.account_id)

@@ -176,8 +176,12 @@ test('重登让排队任务和旧对话失效，重新使用别名不会继承�
   await until(()=>h.inspect(prior).state==='completed')
   const direct=h.chat('alpha','hello')
   await until(()=>h.calls.length===2 && h.accounts()[0].occupancy==='idle')
+  const session=id=>h.send({action:'state',id,plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]}}).session
+  assert.ok(!session(direct.id).bindingExpired && !session(prior).bindingExpired)
   const pending=h.run('queued','alpha')
   await h.manage('alpha','login')
+  assert.equal(session(direct.id).bindingExpired,true)
+  assert.equal(session(prior).bindingExpired,true)
   await until(()=>h.inspect(pending).state==='failed')
   assert.equal(h.inspect(pending).dispatches.length,0)
   assert.equal(h.accounts()[0].accountId,original.accountId)
@@ -353,6 +357,27 @@ function refresh(h,account='alpha') {
   return h.send({action:'account.refresh',account,expected:{instance:h.db.ownerId,accountId,bindingVersion}})
 }
 
+test('登录检查中断后仅允许复查原身份，不自动换绑或重新启用已停用账号',async t=>{
+  const h=setup(t)
+  await h.manage('alpha','login')
+  const [prior]=h.accounts()
+  h.db.run("UPDATE managed_accounts SET health='unknown' WHERE account_id=?",prior.accountId)
+  assert.equal(h.accounts()[0].canRecheck,true)
+  const identity=h.adapter.readIdentity
+  h.adapter.readIdentity=()=>({loggedIn:true,userId:'another-user'})
+  assert.match((await refresh(h)).error,/无法恢复原账号/)
+  assert.equal(h.accounts()[0].health,'unknown')
+  assert.equal(h.accounts()[0].bindingVersion,prior.bindingVersion)
+  h.adapter.readIdentity=name=>({...identity(name),limits:rateResponse(true)})
+  assert.equal((await refresh(h)).error,undefined)
+  assert.equal(h.accounts()[0].health,'signed-in')
+  assert.equal(h.accounts()[0].quota.status,'observed')
+  assert.equal(h.accounts()[0].bindingVersion,prior.bindingVersion)
+  h.send({action:'account.disable',account:'alpha'})
+  assert.ok(!h.accounts()[0].canRecheck)
+  assert.throws(()=>refresh(h),/已停用/)
+})
+
 test('额度快照跨重启恢复，服务异常保留上次观测且不取消登录，重登销毁旧版本资格',async t=>{
   const h=setup(t)
   const identity=h.adapter.readIdentity
@@ -372,6 +397,11 @@ test('额度快照跨重启恢复，服务异常保留上次观测且不取消�
   const previous=structuredClone(a.quota.buckets)
   delete previous[0].windows[0].balance
   assert.deepEqual(old.quota.buckets,previous)
+  h.adapter.readIdentity=()=>{throw Object.assign(Error('private-path'),{code:'CODEX_NOT_FOUND'})}
+  const missing=await refresh(h)
+  assert.match(missing.error,/找不到 Codex CLI/)
+  assert.doesNotMatch(missing.error,/private-path/)
+  assert.equal(h.accounts()[0].health,'signed-in')
   h.adapter.readIdentity=identity
   await h.manage('alpha','login')
   assert.equal(h.accounts()[0].quota,null)

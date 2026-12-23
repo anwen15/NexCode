@@ -113,6 +113,7 @@ export type RecoveryTarget = {
   unresolved: string[]
 }
 export type Session = Entry & {
+  bindingExpired?: boolean
   requestedModel?: string
   recovery?: RecoveryTarget[]
   delegations?: Delegation[]
@@ -175,6 +176,7 @@ export type Account = {
   health: string
   occupancy: string
   identityVerified: boolean
+  canRecheck?: boolean
   sharedWith: string[]
   interruptedOperation?: string | null
   poolWeight: number

@@ -569,7 +569,7 @@ test('真实进程中断后两个桌面桥接进程同时核对，启动未知�
   const {status,stdout,stderr} = spawnSync(process.execPath,['--input-type=module','-e',fixture],{encoding:'utf8'})
   assert.equal(status,37,stderr)
   const reconnect = async () => {
-    const child=promisify(execFile)(process.execPath,['dist/backend/src/desktop.js'])
+    const child=promisify(execFile)(process.execPath,['support/fixture-desktop.mjs'])
     child.child.stdin.end()
     return JSON.parse((await child).stdout).state.session
   }

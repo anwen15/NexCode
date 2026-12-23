@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
+import { prepareCodexPath } from './codex.js'
 import { registerProject, projectCommand } from './projects.js'
 
 const apiVersion = 18
@@ -99,9 +100,8 @@ export function client({ live = false, root = process.cwd() } = {}):Connection {
   }
 }
 
-function serve(live: boolean) {
+export function serve(live: boolean, host: RuntimeHost) {
   const dir = registry(live)
-  const host = new RuntimeHost({ dir, live, onFatal: error => { console.error(error); process.exit(1) } })
   const id = host.db.ownerId
   const token = randomUUID()
   const endpoint = pipe(dir, id)
@@ -168,9 +168,12 @@ function serve(live: boolean) {
     clearInterval(timer)
     server.close(() => host.close())
   }, sweepMs)
+  return server
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (!['live','demo'].includes(process.argv[2])) throw new Error('无效主机模式')
-  serve(process.argv[2] === 'live')
+  const live = process.argv[2] === 'live'
+  if (live) await prepareCodexPath()
+  serve(live, new RuntimeHost({ dir: registry(live), live, onFatal: error => { console.error(error); process.exit(1) } }))
 }

@@ -4,7 +4,7 @@ import { createWorkspace } from '../dist/backend/src/workspace.js'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
-import { isolate } from '../support/isolated-host.js'
+import { isolate, seedHistory } from '../support/isolated-host.js'
 
 const plan = { tasks: [
   { id: 'a', account: 'alpha', prompt: 'review' },
@@ -100,7 +100,8 @@ test('预检失败、未知账号和旧页面请求不会启动额外执行', as
 
 test('桌面管道支持启动、选择和追问，关闭输入后窗口桥接进程退出', async t => {
   isolate(t)
-  const child = spawn(process.execPath, ['dist/backend/src/desktop.js'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  await seedHistory()
+  const child = spawn(process.execPath, ['support/fixture-desktop.mjs'], { stdio: ['pipe', 'pipe', 'inherit'] })
   t.after(() => { if (child.exitCode === null) child.kill() })
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   async function read() {
@@ -134,9 +135,9 @@ test('桌面管道支持启动、选择和追问，关闭输入后窗口桥接�
   assert.equal((await exit)[0], 0)
 })
 
-test('真实模式启动不自动提交计划或访问账号', t => {
+test('桌面默认进入正式工作区，不自动提交计划或访问账号', t => {
   isolate(t)
-  const result = spawnSync(process.execPath, ['dist/backend/src/desktop.js', '--live'], { input: '', encoding: 'utf8' })
+  const result = spawnSync(process.execPath, ['dist/backend/src/desktop.js'], { input: '', encoding: 'utf8' })
   assert.equal(result.status, 0)
   const { state } = JSON.parse(result.stdout)
   assert.equal(state.live, true)

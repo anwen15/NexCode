@@ -1,4 +1,4 @@
-import type { Account, Command, DesktopCommand, Packet, PlanTask, Session, Task, Usage } from '../shared/contracts'
+import type { Account, Command, DesktopCommand, Packet, PlanTask, Session, State, Task, Usage } from '../shared/contracts'
 export type * from '../shared/contracts'
 export type Send = (msg: Command) => void
 export type Appearance = {
@@ -13,7 +13,7 @@ declare global {
       setAppearance: (value: Appearance) => Promise<string>
       choose: {
         (kind: 'authFiles' | 'cockpitLocal' | 'cockpitExport'): Promise<import('../shared/contracts').ImportFile[] | undefined>
-        (kind: 'project' | 'mode' | 'accounts' | 'plan' | 'repository'): Promise<string | undefined>
+        (kind: 'project' | 'plan' | 'repository'): Promise<string | undefined>
       }
       command: (msg: DesktopCommand) => void
       subscribe: (handle: (packet: Packet) => void) => () => void
@@ -128,5 +128,27 @@ export const runCommand = (s: Session) => {
   }
 }
 export const accountKey = (a: Account) => JSON.stringify([a.account, a.accountId, a.bindingVersion])
+
+// The Host admits fixed accounts separately from quota reads. A failed read alone
+// does not block a chat, but a confirmed usage restriction does.
+export function accountIssue(state: State, a: Account): {
+  reason: string
+  action?: 'login' | 'enable' | 'status' | 'refresh'
+} | undefined {
+  if (a.occupancy === 'uncertain')
+    return { reason: a.interruptedOperation ? '上次账号操作中断，请确认原进程已停止。' : '上次任务中断，请在原会话中确认任务已停止。' }
+  if (a.occupancy === 'account') return { reason: '正在更改账号设置，请稍后再试。' }
+  if (a.health === 'changed') return { reason: '登录身份已变化，原授权已失效。', action: 'login' }
+  if (a.health === 'signed-out') return { reason: '授权已失效', action: 'login' }
+  if (a.state !== 'enabled') return { reason: '账号已停用。', action: 'enable' }
+  if (a.canRecheck) return { reason: '上次登录检查未完成。', action: 'status' }
+  if (a.health !== 'signed-in') return { reason: '授权已失效', action: 'status' }
+  if (a.quota?.blocked) return { reason: 'Codex 已限制使用，请在额度恢复后刷新。', action: 'refresh' }
+  if (!state.accounts.includes(a.account)) return { reason: '当前无法使用此账号，请选择其他账号。' }
+}
+
+export const availableAccounts = (state: State) =>
+  state.managedAccounts?.filter(a => !accountIssue(state, a)) ?? []
+
 export const duration = (m: number) =>
   m % 1440 === 0 ? m / 1440 + ' 天' : m % 60 === 0 ? m / 60 + ' 小时' : m + ' 分钟'

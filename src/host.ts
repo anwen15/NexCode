@@ -22,7 +22,7 @@ import { authorizeHandoff, handoffChannel, prepareStandby } from './handoff.js'
 import { memoryChannel } from './mem.js'
 import { attachRules, changeRule, projectRules, verifyRules } from './memory-store.js'
 import { type AccountTarget, bindAcpAccount, accountLease, acquireAccount, changeAccount, checkBinding, checkEnabled, listAccounts, managedAccounts,
-  accountClaims, checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
+  accountClaims, bindingMatches, canRecheck, checkSelection, occupied, releaseAccount, updateObservation, verifyIdentity } from './accounts.js'
 import { baselines, repositories, configure, policy, pinExecutionDirectory } from './projects.js'
 import { snapshotOf, readObservation, type QuotaSnapshot } from './quota.js'
 import { quote, startBudget, matchProfile, confirmBudget, waitingForQuota } from './ledger.js'
@@ -143,6 +143,14 @@ export class RuntimeHost {
         ...a,poolWeight:weights.get(a.accountId) ?? 0
       }))
       view.managedAccounts = managed
+      // Logging in again can restore the alias without restoring an old conversation.
+      const session = view.session
+      if (session?.account && session.sessionId) {
+        const key = defaultAccountKey(session.account)
+        const row = rows.find(a=>a.account_key===key)
+        if (row && !bindingMatches(this.db,key,{runId:session.runId,sessionId:session.sessionId},row))
+          session.bindingExpired = true
+      }
       const now = Date.now()
       for (const a of managed) {
         if (!a.quota) continue
@@ -514,7 +522,8 @@ export class RuntimeHost {
         if (!this.live || !message.expected) throw new Error('请在 Codex 模式选择账号')
         checkSelection(db,message.account,message.expected)
         const a = checkEnabled(db,defaultAccountKey(message.account))
-        if (!a || a.health!=='signed-in') throw new Error('请先核实登录状态')
+        if (!a || (a.health!=='signed-in' && (!canRecheck(a) || occupied(db,a.account_key))))
+          throw new Error('请先检查登录。')
         return this.refreshAccount(a)
       }
       case 'accounts':
@@ -629,10 +638,20 @@ export class RuntimeHost {
     const existing = this.refreshes.get(key)
     if (existing) return existing
     const [agent,alias] = a.account_key.split(':')
+    let readError: string|undefined
     const request = Promise.resolve().then(()=>this.resolve(agent).readIdentity?.(alias,'full'))
-      .catch(()=>null).then(observation=>{
+      .catch(cause=>{
+        // Only expose known failure categories. CLI errors may contain private data.
+        switch (failure(cause).code) {
+          case 'CODEX_NOT_FOUND': readError='找不到 Codex CLI，请安装 Codex 后重启 NexCode。'; break
+          case 'CODEX_START': readError='无法启动 Codex，请检查安装和运行权限。'; break
+          case 'CODEX_TIMEOUT': readError='Codex 响应超时，请重新刷新额度。'; break
+          case 'CODEX_IDENTITY': readError='Codex 未返回账号信息，请检查登录。'; break
+        }
+        return null
+      }).then(observation=>{
         if (this.closed) return {error:'主机已关闭'}
-        const error = this.db.write(()=>updateObservation(this.db,a,readObservation(observation)))
+        const error = this.db.write(()=>updateObservation(this.db,a,readObservation(observation),readError))
         if (!error) {
           const observer=this.handoffObservers.get(key)
           if (observer) observer()

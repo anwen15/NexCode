@@ -1,8 +1,19 @@
-import { mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { client } from '../dist/backend/src/ipc.js'
+
+export async function seedHistory(send = client()) {
+  const plan = JSON.parse(readFileSync(new URL('../examples/review.json', import.meta.url), 'utf8'))
+  const {id} = await send({ action:'submit', kind:'run', plan, requestId:'smoke-history',
+    text:'并行审查架构和测试，汇总改进建议' })
+  for (let i = 0; i < 200; i++) {
+    if ((await send({ action:'inspect', runId:id })).state === 'completed') return
+    await delay(25)
+  }
+  throw new Error('未能准备测试会话')
+}
 
 // The shutdown receipt precedes SQLite close and release of the Windows working directory.
 export async function stopTestHost(send) {

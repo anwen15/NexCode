@@ -1,13 +1,14 @@
 import { _electron as electron } from 'playwright-core'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, fork } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { client } from '../dist/backend/src/ipc.js'
 import { RuntimeHost } from '../dist/backend/src/host.js'
 import { registerProject } from '../dist/backend/src/projects.js'
-import { stopTestHost } from '../support/isolated-host.js'
+import { seedHistory, stopTestHost } from '../support/isolated-host.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'nexcode-electron-'))
 process.env.USERPROFILE = process.env.HOME = dir
@@ -18,16 +19,15 @@ assert.equal(homedir(), dir)
 const portable = process.argv.includes('--zip')
 const exe = resolve(portable ? dir : 'dist','NexCode-Electron/NexCode.exe')
 const errors = []
-const send = client()
+const send = client({ live: true })
 let app, page
-async function launch(live = false, flags = []) {
+async function launch(flags = []) {
   app = await electron.launch({
     executablePath: exe,
     args: [
       '--user-data-dir=' + join(dir, 'profile'),
       '--project',
       process.cwd(),
-      ...(live ? ['--live'] : []),
       ...flags
     ],
     env: { ...process.env, APPDATA: dir, LOCALAPPDATA: dir },
@@ -40,7 +40,26 @@ async function launch(live = false, flags = []) {
     if (m.type() === 'error') console.error(m.text())
   })
   await page.locator('.navigation').waitFor()
-  assert.ok(existsSync(join(dir, '.nexcode', live ? 'live' : 'demo', 'host.json')), 'isolated host')
+  assert.ok(existsSync(join(dir, '.nexcode', 'live', 'host.json')), 'isolated host')
+  assert.equal(await page.getByText('离线演示', { exact:true }).count(), 0)
+  assert.equal(await page.getByRole('button',{name:/打开离线演示|打开 Codex 模式/}).count(), 0)
+}
+async function startFixtureHost() {
+  const fixture = fork(resolve('support/smoke-host.mjs'), [], { windowsHide:true })
+  await Promise.race([
+    once(fixture, 'message'),
+    once(fixture, 'exit').then(() => { throw new Error('隔离测试主机启动失败') })
+  ])
+  assert.equal((await send({ action:'hello' })).pid, fixture.pid)
+}
+async function chooseRoles(handoff = false) {
+  for (const [i, role] of (await page.locator('.role').all()).entries()) {
+    await role.locator('select').selectOption({ label: i === 1 ? 'beta' : 'alpha' })
+    if (handoff) {
+      await role.locator('summary').click()
+      await role.locator('input[type=number]').first().fill('10')
+    }
+  }
 }
 const btn = (name) => page.getByRole('button', { name, exact: true })
 const click = (name) => btn(name).click()
@@ -56,7 +75,7 @@ async function railPositions() {
       return { label: button.getAttribute('aria-label'), center: x + width / 2, y, bottom: y + height }
     })
   )
-  assert.equal(buttons.length, 10)
+  assert.equal(buttons.length, 9)
   assert.ok(buttons.every((item, i) => item.center === buttons[0].center && (!i || item.y >= buttons[i - 1].bottom)))
   assert.ok(buttons.at(-1).bottom <= await page.evaluate(() => innerHeight))
   return buttons
@@ -262,19 +281,90 @@ async function checkAccountForm(live) {
       ]
     }
   }))
-  const render = () =>
+  const render = (snapshot = state) =>
     app.evaluate(
       ({ BrowserWindow }, snapshot) =>
         BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { state: snapshot }),
-      state
+      snapshot
     )
+  const cards = page.locator('.account-card')
+  const first = cards.first()
   await render()
-  await page.getByText('可分配 55% · 预留 9 · 待核对 4', { exact: false }).first().waitFor()
+  await first.getByText('可用', { exact: true }).waitFor()
+  assert.equal(await cards.locator('details').count(), 0)
+  assert.doesNotMatch(await first.innerText(), /账号详情|模型与 MCP|检查登录|停用|退出登录|绑定版本/)
+  const weight = first.getByRole('spinbutton', { name: '权重' })
+  const saveWeight = first.getByRole('button', { name: '保存' })
+  assert.equal(await weight.inputValue(), '1')
+  assert.equal(await saveWeight.count(), 0)
+  for (const value of ['', '0', '1.5', '101']) {
+    await weight.fill(value)
+    assert.equal(await saveWeight.isEnabled(), false)
+  }
+  await weight.fill('100')
+  assert.equal(await saveWeight.isEnabled(), true)
+  assert.equal(await cards.last().getByRole('spinbutton', { name: '权重' }).inputValue(), '2')
+  await weight.fill('1')
+  const outsidePool = structuredClone(state)
+  outsidePool.managedAccounts[0].poolWeight = 0
+  await render(outsidePool)
+  await first.getByRole('button', { name:'加入项目池' }).waitFor()
+  assert.equal(await first.getByRole('button', { name:'移出项目池' }).count(), 0)
+  await render()
+  await first.getByRole('button', { name:'移出项目池' }).waitFor()
   assert.deepEqual(
     await page.locator('.quota progress').evaluateAll((els) => els.map((el) => el.value)),
     [68, 47, 68, 47]
   )
   await shot('accounts')
+  const failed = structuredClone(state)
+  failed.accounts = ['personal']
+  const [work, personal] = failed.managedAccounts
+  work.health = 'unknown'
+  work.identityVerified = false
+  personal.quota.unavailable = true
+  personal.quota.observedAt = Date.now() - 86400_000
+  await render(failed)
+  await first.getByText('授权已失效', { exact: true }).waitFor()
+  await first.getByRole('button', { name: '重新检查登录' }).waitFor()
+  assert.deepEqual(await cards.locator('.account-state').allTextContents(), ['不可用', '可用'])
+  assert.doesNotMatch(await page.getByRole('dialog').innerText(), /待核实|待验证|已启用|上次剩余|已核实身份/)
+  assert.equal(await cards.locator('progress').count(), 0)
+  await cards.last().getByText(/暂时无法读取额度/).waitFor()
+  await shot('account-status')
+  await click('关闭')
+  await click('设置')
+  await click('深色')
+  await click('关闭')
+  await click('账号管理')
+  await first.getByText('不可用', { exact: true }).waitFor()
+  assert.equal(await weight.isEnabled(), false)
+  assert.doesNotMatch(await cards.last().innerText(), /账号详情|绑定版本|共享执行位置|上次获取额度|上次剩余/)
+  await shot('account-status-dark')
+  await click('添加账号')
+  await btn('登录 Codex').waitFor()
+  await click('收起')
+  for (const [patch, reason, action] of [
+    [{ health: 'signed-out', state: 'disabled' }, '授权已失效', '重新登录'],
+    [{ health: 'changed', state: 'disabled' }, '登录身份已变化', '重新登录'],
+    [{ state: 'disabled' }, '账号已停用', '启用账号'],
+    [{ occupancy: 'uncertain' }, '上次任务中断'],
+    [{ occupancy: 'account' }, '正在更改账号设置'],
+    [{ quota: { ...work.quota, blocked: true } }, 'Codex 已限制使用', '刷新额度']
+  ]) {
+    const fixture = structuredClone(state)
+    Object.assign(fixture.managedAccounts[0], patch)
+    await render(fixture)
+    await first.getByText(reason, { exact: false }).waitFor()
+    assert.equal(await first.locator('.account-state').innerText(), '不可用')
+    if (action) await first.getByRole('button', { name: action }).waitFor()
+  }
+  await click('关闭')
+  await click('设置')
+  await click('恢复默认')
+  await click('关闭')
+  await render()
+  await click('账号管理')
   // Intercept only quota reads for the two synthetic cards. No real CLI or account is involved.
   await app.evaluate(({ ipcMain }) => {
     const handlers = ipcMain.listeners('command')
@@ -294,21 +384,21 @@ async function checkAccountForm(live) {
     const { requestId } = globalThis.quotaReads.at(-1)
     BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { quotaResult: { requestId, error } })
   }, error)
-  const first = page.locator('.card').first()
   const q = state.managedAccounts[0].quota
   q.checkedAt = Date.now() - 6 * 60_000
   q.buckets[0].windows[0].resetsAt = Date.now() / 1000 - 5
   q.expired = true
   await render()
   await first.getByText('刷新中…').waitFor()
-  assert.equal(await btn('取消登录').count(), 0)
+  assert.equal(await btn('取消操作').count(), 0)
   assert.equal(await btn('刷新额度').isEnabled(), true)
   await render()
   assert.deepEqual((await reads()).map(m => m.account), ['work'])
   await finish('服务暂不可用，请稍后重试。')
   await first.getByText('服务暂不可用，请稍后重试。').waitFor()
-  await first.getByText('上次剩余 68%').waitFor()
+  assert.equal(await first.locator('progress').count(), 0)
   await shot('quota-retry')
+  assert.doesNotMatch(await first.innerText(), /上次剩余|68%/)
   await first.getByRole('button', { name: '刷新额度' }).click()
   await first.getByText('刷新中…').waitFor()
   const requests = await reads()
@@ -321,6 +411,16 @@ async function checkAccountForm(live) {
   await finish()
   await first.getByText(/额度已更新/).waitFor()
   await first.getByText('剩余 85%').waitFor()
+  const recheck = structuredClone(state)
+  recheck.accounts = ['personal']
+  Object.assign(recheck.managedAccounts[0], { health:'unknown', canRecheck:true, identityVerified:false })
+  await render(recheck)
+  await first.getByText('正在检查登录…').waitFor()
+  assert.equal((await reads()).at(-1).account, 'work')
+  assert.doesNotMatch(await first.innerText(), /授权已失效/)
+  await render()
+  await finish()
+  await first.getByText('可用', { exact:true }).waitFor()
   await app.evaluate(() => globalThis.restoreCommands())
   await click('关闭')
   await checkComposerPickers(state, render)
@@ -389,6 +489,18 @@ async function checkComposerPickers(state, render) {
   await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
   assert.equal(await btn('对话模型').innerText(), 'GPT-6.3 Astra')
+  const restricted = structuredClone(state)
+  restricted.managedAccounts[0].quota.blocked = true
+  await render(restricted)
+  await page.getByText('账号 work 不可用', { exact: false }).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  assert.equal(await inputForPage().inputValue(), draft)
+  await click('对话账号')
+  assert.equal(await option(/^work/).count(), 0)
+  await page.keyboard.press('Escape')
+  await render()
+  await btn('对话模型').waitFor()
+  assert.equal(await btn('发送').isEnabled(), true)
   await click('对话账号')
   await option(/^personal/).click()
   assert.equal(await btn('对话模型').innerText(), '默认模型')
@@ -438,6 +550,7 @@ async function checkExecutionRecovery() {
     for (let i = 0; i < 200 && (host.active.size || host.scheduled); i++) await new Promise(r => setTimeout(r, 10))
     assert.equal(host.db.get('SELECT count(*) n FROM claims WHERE uncertain=1').n, 2)
   } finally { host.close() }
+  await startFixtureHost()
   await launch()
   for (const [id, title, kind] of [[run, '核对中断的测试任务', 'dispatch'], [chat, '核对中断的对话', 'turn']]) {
     await page.locator('.navigation').getByText(title, { exact: true }).first().click()
@@ -457,25 +570,33 @@ async function checkExecutionRecovery() {
     assert.equal(kind === 'turn' ? session.turnStatus : session.tasks[0].status, 'failed')
   }
   assert.equal((await send({ action: 'claims' })).length, 0)
-  await stopTestHost(send)
   await app.close()
+  await stopTestHost(send)
 }
 
 try {
   if (portable) {
     execFileSync('tar.exe',['-xf',resolve('dist/NexCode-Electron-win-x64.zip'),'-C',dir],{windowsHide:true})
     assert.ok(existsSync(exe))
-    assert.ok(!existsSync(join(dir,'.nexcode/demo/host.json')))
-    await launch()
-    await page.getByText('已交付', { exact: true }).first().waitFor()
-    await click('专家模式')
-    await click('Worker 2')
-    assert.deepEqual(await paneOrder(), ['root','testing'])
-    assert.equal(await inputForPage().isEditable(),false)
-    console.log('Portable ZIP cold start OK')
-    await stopTestHost(send)
-    await app.close()
   }
+  // Test the unmodified desktop entry and production bridge before starting any fixture.
+  await launch()
+  assert.equal((await send({action:'hello'})).live,true)
+  assert.equal((await send({action:'history'})).length,0)
+  assert.equal((await send({action:'runs'})).length,0)
+  assert.ok(!existsSync(join(dir,'.nexcode/demo')))
+  await page.getByText('暂无会话').waitFor()
+  await inputForPage().fill('没有可用账号时不能发送')
+  assert.equal(await btn('发送').isEnabled(),false)
+  await inputForPage().fill('')
+  await shot('first-launch')
+  await click('对话账号')
+  await btn('登录 Codex').waitFor()
+  await stopTestHost(send)
+  await app.close()
+  console.log('Live cold start OK: no automatic task or demo workspace')
+  await startFixtureHost()
+  await seedHistory(send)
   const { ownerId } = await send({ action: 'hello' })
   await launch()
   await page.getByText('已交付', { exact: true }).first().waitFor()
@@ -578,11 +699,37 @@ try {
   await resize(1440, 900)
   await page.locator('.commands .solid').click()
   await shot('new-chat')
+  await click('对话账号')
+  await page.getByRole('menuitemradio', { name: /^alpha/ }).click()
   await input.fill('中文离线测试')
   await click('发送')
   await page.locator('.thread .author').waitFor()
+  await page.getByText(/离线演示收到/).last().waitFor()
+  const chatPlan = JSON.parse(readFileSync('examples/review.json', 'utf8'))
+  const chatHistory = await send({ action: 'state', plan: chatPlan })
+  const chatId = chatHistory.sessions.find(s => s.title === '中文离线测试').id
+  const chat = await send({ action: 'state', plan: chatPlan, id: chatId })
+  assert.equal(chat.session.account, 'alpha')
+  const renderChat = () => app.evaluate(({ BrowserWindow }, state) =>
+    BrowserWindow.getAllWindows()[0].webContents.send('snapshot', { state }), chat)
+  await input.fill('账号恢复后继续')
+  chat.accounts = chat.accounts.filter(a => a !== 'alpha')
+  await renderChat()
+  await page.getByText('账号 alpha 不可用', { exact: false }).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  chat.accounts.push('alpha')
+  chat.session.bindingExpired = true
+  await renderChat()
+  await page.getByText(/此会话的授权已失效/).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  delete chat.session.bindingExpired
+  await renderChat()
+  await page.locator('.composer .account-issue').waitFor({ state:'hidden' })
+  assert.equal(await input.inputValue(), '账号恢复后继续')
+  assert.equal(await btn('发送').isEnabled(), true)
   await click('新建协作')
   await shot('new-plan')
+  await chooseRoles()
   await input.fill('核对结算流程与重复支付的处理')
   await click('发送')
   await click('专家模式')
@@ -617,7 +764,8 @@ try {
   await click('新建协作')
   await click('总 Agent 自主协作')
   await page.getByLabel('每批追加任务先由我确认').check()
-  await page.getByLabel('演示 Worker 交接和总 Agent 接替').check()
+  await page.getByLabel(/允许项目池连续接替/).check()
+  await chooseRoles(true)
   await inputForPage().fill('检查实现和测试覆盖情况')
   await click('发送')
   await btn('待处理 1').click({ timeout: 45000 })
@@ -698,10 +846,12 @@ try {
   await click('关闭')
   await click('新建协作')
   await click('总 Agent 自主协作')
-  await page.getByLabel('演示隔离开发 · 使用独立样例仓库').check()
+  await page.getByLabel('隔离开发 · 仅允许写入指定文件').check()
+  await page.getByPlaceholder('main:src/index.js').fill('main:src/example.txt\nmain:test/example.txt')
+  await chooseRoles()
   await inputForPage().fill('生成独立样例改动并复核')
   await click('发送')
-  await page.getByText('样例仓库 · 复核通过 2 / 2', { exact: true }).waitFor({ timeout: 35000 })
+  await page.getByText('隔离开发 · 复核通过 2 / 2', { exact: true }).waitFor({ timeout: 35000 })
   await page.locator('.file-list button').first().waitFor()
   const lanes = page.locator('.branches-scroll')
   assert.equal(await lanes.locator('.branch').count(), 4)
@@ -734,7 +884,7 @@ try {
   await shot('changes')
   await click('确认合入当前仓库…')
   await click('取消')
-  await page.getByText('离线样例 · 待核对', { exact: false }).waitFor()
+  await page.getByRole('dialog').getByText('待核对 · 复核通过', { exact: false }).waitFor()
   await click('确认合入当前仓库…')
   await click('合入此版本')
   await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 20000 })
@@ -744,18 +894,20 @@ try {
   await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 20000 })
   await page.locator('.card .row').filter({ hasText: '已清理' }).first().waitFor()
   await app.close()
-  await launch(false, ['--plan', resolve('examples/review.json'), '--review-plan'])
+  await launch(['--plan', resolve('examples/review.json'), '--review-plan'])
   await page.getByText('核对协作计划', { exact: true }).waitFor()
   await app.close()
   await checkExecutionRecovery()
   const live = client({ live: true })
   await live({ action: 'hello' })
-  await launch(true, ['--accounts'])
+  await launch(['--accounts'])
   assert.equal(await btn('发送').isEnabled(), false)
   await page.getByLabel('对话账号').waitFor()
   await btn('登录 Codex').waitFor()
   assert.equal((await live({ action: 'runs' })).length, 0)
   await checkImports(live)
+  await app.close()
+  await launch(['--accounts'])
   await checkAccountForm(live)
   assert.deepEqual(errors, [])
   console.log(

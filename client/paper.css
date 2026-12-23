@@ -1683,6 +1683,55 @@ fieldset > .row,
 .quota progress {
   margin: 6px 0;
 }
+.account-card {
+  padding: 14px 16px;
+  margin: 12px 0;
+}
+.account-state {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--positive);
+  background: var(--positive-bg);
+}
+.account-state svg {
+  width: 13px;
+  height: 13px;
+}
+.account-state.blocked,
+.account-issue {
+  color: var(--negative);
+  background: var(--negative-bg);
+}
+.account-issue {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  margin: 10px 0;
+  font-size: 13px;
+  border-radius: 9px;
+}
+.account-issue button {
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: inherit;
+  padding: 4px 10px;
+}
+.account-card > .row button {
+  font-size: 13px;
+}
+.quota-note small {
+  display: block;
+  margin: 6px 0;
+}
 .account-import {
   margin: 16px 0;
   padding: 12px 16px;
@@ -1756,6 +1805,15 @@ fieldset > .row,
 }
 .budgets input[type='number'] {
   width: 66px;
+}
+.account-card .account-weight {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.account-weight button:not(.soft) {
+  margin-left: auto;
+  color: var(--muted);
 }
 .switch {
   display: flex;

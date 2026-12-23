@@ -97,20 +97,20 @@ function Picker({ title, label, value, choices, onPick, action, onAction, disabl
 function accountOption(a: Account): Option {
   const q = a.quota
   const window = q?.buckets.find(b => b.limitId === 'codex')?.windows.find(w => w.type === 'primary')
-  const detail = q?.blocked ? '额度受限' : window && !q?.unavailable && window.resetsAt * 1000 > Date.now()
+  const detail = window && !q?.unavailable && window.resetsAt * 1000 > Date.now()
     ? duration(window.windowDurationMins) + ' · 剩余 ' + +(100 - window.usedPercent).toFixed(1) + '%'
     : undefined
   return { value: accountKey(a), label: a.account, detail }
 }
 
-export function AccountPicker({ accounts, demo, value, onPick, manage, disabled }: {
-  accounts: Account[]; demo?: string[]; value: string; onPick: (key: string) => void
+export function AccountPicker({ accounts, registered, value, onPick, manage, disabled }: {
+  accounts: Account[]; registered: boolean; value: string; onPick: (key: string) => void
   manage: () => void; disabled: boolean
 }) {
-  const choices = demo?.map(label => ({ value: label, label })) ?? accounts.map(accountOption)
+  const choices = accounts.map(accountOption)
   if (!choices.length) return (
     <button className="picker-trigger" aria-label="对话账号" disabled={disabled} onClick={manage}>
-      <CircleUserRound />添加账号
+      <CircleUserRound />{registered ? '管理账号' : '添加账号'}
     </button>
   )
   return <Picker title="对话账号" icon={<CircleUserRound />} disabled={disabled}

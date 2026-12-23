@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowRight, Bot, CircleUserRound, RefreshCw, X } from 'lucide-react'
+import { ArrowDown, ArrowRight, Bot, CircleAlert, CircleCheck, CircleUserRound, RefreshCw, X } from 'lucide-react'
 import { canRefresh, type useQuotaRefresh } from './useQuotaRefresh'
 import { AccountImportForm } from './AccountImport'
 import { budgetText, Pending } from './Thread'
 import {
+  accountIssue,
   accountKey,
   context,
   duration,
@@ -59,23 +60,14 @@ export function Accounts({
   notice: string
 }) {
   const [alias, setAlias] = useState('')
-  const [weights, setWeights] = useState<Record<string, number>>({})
+  const [adding, setAdding] = useState(false)
+  const hasAccounts = !!state.managedAccounts?.length
+  const [weights, setWeights] = useState<Record<string, string>>({})
   const [evidence, setEvidence] = useState<Record<string, string>>({})
-  if (!state.live)
-    return (
-      <>
-        <p>离线演示使用模拟账号，历史与真实项目隔离。</p>
-        <button className="solid" onClick={() => window.nex.choose('accounts')}>
-          选择项目并进入 Codex 模式
-        </button>
-      </>
-    )
   function act(operation: AccountOperation, a?: Account, weight?: number) {
     const warning: Record<string, string> = {
+      status: '如果登录检查失败，账号将停用，原会话和排队任务将失效。',
       login: '重新登录会使原会话和排队任务失效。',
-      disable: '停用后排队任务及原会话将失效。',
-      logout: '退出登录后排队任务及原会话将失效。',
-      remove: '将移除登记，保留账号目录与历史。',
       resolve: '确认原进程已停止，解除占用并停用该账号。',
       pool: weight
         ? '授权此账号参与项目自动分配，可读取项目文件、任务和上游报告。'
@@ -99,213 +91,142 @@ export function Accounts({
     !state.managedAccounts?.some((a) => a.account === alias.trim())
   return (
     <>
-      <small>账号池仅用于 {state.project}。停用和退出登录会影响所有项目。</small>
+      {hasAccounts && <div className="row between wrap account-heading">
+        <strong>我的账号</strong>
+        <button className="soft" aria-expanded={adding} disabled={busy || state.archived}
+          onClick={() => setAdding(!adding)}>{adding ? '收起' : '添加账号'}</button>
+      </div>}
       {notice && <p role="status">{notice}</p>}
       {imported && <ul className="import-results">
         {imported.map(row => <li key={row.account} data-status={row.status}>
           <strong>{row.account}</strong> · {row.message}
         </li>)}
       </ul>}
-      {authorizing && <button onClick={() => send({ action: 'cancelLogin' })}>取消登录</button>}
+      {authorizing && <button onClick={() => send({ action: 'cancelLogin' })}>取消操作</button>}
       <fieldset disabled={busy || state.archived}>
-        <div className="row wrap">
-          <input
-            placeholder="本机别名，如 work"
-            maxLength={48}
-            value={alias}
-            onChange={(e) => setAlias(e.target.value)}
-          />
-          <button className="soft" disabled={!valid} onClick={() => act('status')}>
-            检查已有登录
-          </button>
-          <button className="solid" disabled={!valid} onClick={() => act('login')}>
-            登录 Codex
-          </button>
-        </div>
-        <small>以小写字母开头，可含数字、下划线和短横线。新账号授权在浏览器中完成。</small>
+        {(!hasAccounts || adding) && <>
+          <div className="row wrap">
+            <input
+              placeholder="本机别名，如 work"
+              maxLength={48}
+              value={alias}
+              onChange={(e) => setAlias(e.target.value)}
+            />
+            <button className="soft" disabled={!valid} onClick={() => act('status')}>
+              检查已有登录
+            </button>
+            <button className="solid" disabled={!valid} onClick={() => act('login')}>
+              登录 Codex
+            </button>
+          </div>
+          <small>以小写字母开头，可含数字、下划线和短横线。新账号授权在浏览器中完成。</small>
+          <AccountImportForm state={state} send={send} localLogin={localLogin} imported={imported} />
+        </>}
         {state.managedAccounts?.map((a) => {
-          const idle = a.occupancy === 'idle',
-            enabled = a.state === 'enabled',
-            signed = a.health === 'signed-in'
-          const w = weights[a.account] ?? (a.poolWeight || 1)
-          const attempt = quota.attempts[accountKey(a)]
+          const idle = a.occupancy === 'idle'
+          const key = accountKey(a)
+          const weight = weights[key] ?? String(a.poolWeight || 1)
+          const w = Number(weight)
+          const attempt = quota.attempts[key]
           const refreshing = attempt && !attempt.finishedAt
           const recent = attempt?.finishedAt && attempt.finishedAt >= (a.quota?.checkedAt ?? 0)
-          const unavailable = !canRefresh(a)
+          const issue = accountIssue(state, a)
+          const action = issue?.action
+          const refreshError = recent && attempt.error
+          const q = a.quota
+          const refreshButton = canRefresh(a) && (
+            <button className="soft" disabled={!!refreshing} aria-busy={!!refreshing}
+              onClick={() => quota.refresh(a)}>
+              <RefreshCw className={refreshing ? 'spin' : ''} />
+              {refreshing ? '刷新中…' : '刷新额度'}
+            </button>
+          )
           return (
-            <section className="card" key={a.accountId}>
+            <section aria-label={a.account} className="card account-card" key={a.accountId}>
               <div className="row between wrap">
-                <b>
-                  <CircleUserRound />
-                  {a.account}
-                </b>
-                <div className="row">
-                  <small>{a.occupancy === 'uncertain' ? '待核对' : !idle ? '占用中' : enabled ? '已启用' : '已停用'}</small>
-                  {enabled && signed && (
-                    <button className="soft" disabled={unavailable || refreshing} aria-busy={!!refreshing}
-                      title={unavailable ? '账号操作中或待核对，暂不能刷新' : '向 Codex 查询最新额度'}
-                      onClick={() => quota.refresh(a)}>
-                      <RefreshCw className={refreshing ? 'spin' : ''} />
-                      {refreshing ? '刷新中…' : '刷新额度'}
+                <div className="row wrap">
+                  <b><CircleUserRound />{a.account}</b>
+                  <span className={'account-state' + (issue ? ' blocked' : '')}>
+                    {issue ? <CircleAlert /> : <CircleCheck />}
+                    {issue ? '不可用' : '可用'}
+                  </span>
+                </div>
+                {!issue && refreshButton}
+              </div>
+              {issue && (
+                <div className="account-issue" role="status">
+                  <span>{a.canRecheck ? refreshing ? '正在检查登录…' : refreshError || issue.reason : issue.reason}</span>
+                  {a.canRecheck ? (
+                    <button disabled={!!refreshing} onClick={() => quota.refresh(a)}>重新检查登录</button>
+                  ) : action === 'refresh' ? refreshButton : action && idle && (
+                    <button onClick={() => act(action, a)}>
+                      {action === 'login' ? '重新登录' : action === 'enable' ? '启用账号' : '重新检查登录'}
                     </button>
                   )}
                 </div>
-              </div>
-              <small>
-                {signed
-                  ? a.identityVerified
-                    ? '已核实身份'
-                    : '身份未核实'
-                  : a.health === 'signed-out'
-                    ? '已退出'
-                    : a.health === 'changed' ? '账号身份已变化，请重新登录' : '待核实'}
-              </small>
-              {(a.sharedWith?.length || a.bindingVersion) && (
-                <details className="account-diagnostics">
-                  <summary>账号详情</summary>
-                  <small>
-                    绑定版本 {a.bindingVersion}
-                    {a.sharedWith?.length ? ' · 共享执行位置 ' + a.sharedWith.join('、') : ''}
-                  </small>
-                </details>
               )}
-              <div role="status">
-                {refreshing ? <small>正在向 Codex 查询额度…</small>
-                  : recent && attempt.error ? <small className="warn">{attempt.error}</small>
-                  : enabled && signed && !a.quota ? <small>尚无额度快照</small> : null}
-              </div>
-              {enabled && signed && a.quota && (
-                <>
-                  <p className={a.quota.status === 'observed' ? '' : 'warn'}>
-                    {a.quota.blocked
-                      ? '使用受限，等待服务确认恢复'
-                      : a.quota.unavailable
-                        ? '读取失败，额度未知'
-                        : a.quota.expired
-                          ? '已过重置时间，等待新额度'
-                          : a.quota.partial
-                            ? '部分窗口数据缺失'
-                            : a.quota.status === 'unknown'
-                              ? '未提供窗口数据'
-                              : recent && !attempt.error ? '额度已更新' : '额度快照'}{' '}
-                    · {new Date(a.quota.checkedAt).toLocaleString()}
-                  </p>
-                  {a.quota.unavailable && a.quota.observedAt && (
-                    <small>上次有效观测 · {new Date(a.quota.observedAt).toLocaleString()}</small>
-                  )}
-                  {a.quota.buckets
-                    .filter((b) => b.reason)
-                    .map((b) => (
-                      <p key={b.limitId} className="warn">
-                        {b.limitId} ·{' '}
-                        {b.reason?.startsWith('workspace_')
-                          ? '工作区限制'
-                          : b.reason === 'spend_control'
-                            ? '支出限制'
-                            : '使用量受限'}
-                      </p>
-                    ))}
-                  {a.quota.buckets.map((b) =>
-                    b.windows.map((v) => (
-                      <div key={b.limitId + v.type} className="quota">
-                        <div className="row between">
-                          {b.limitId} · {duration(v.windowDurationMins)}
-                          <b>
-                            {a.quota?.unavailable || v.resetsAt * 1000 <= Date.now() ? '上次剩余' : '剩余'}{' '}
-                            {+(100 - v.usedPercent).toFixed(1)}%
-                          </b>
-                        </div>
-                        <progress value={100 - v.usedPercent} max="100" />
-                        <small>
-                          {v.balance && !a.quota?.unavailable && v.resetsAt * 1000 > Date.now() &&
-                            '可分配 ' +
-                              v.balance.available +
-                              '% · 预留 ' +
-                              v.balance.reserved +
-                              ' · 待核对 ' +
-                              v.balance.pending +
-                              ' · '}
-                          {new Date(v.resetsAt * 1000).toLocaleString()} 重置
-                        </small>
+              {(!issue || action === 'refresh') && (
+                <div role="status" className="quota-note">
+                  {!refreshing && (refreshError || (!issue && q?.unavailable)) ?
+                    <small className="warn">{refreshError || '暂时无法读取额度，可稍后刷新。'}</small>
+                    : !issue && !refreshing && recent && q ? <small>额度已更新</small> : null}
+                  {!issue && !idle && <small>任务执行中，新消息将排队。</small>}
+                </div>
+              )}
+              {!issue && q && !q.unavailable && !refreshError && q.buckets.map((b) =>
+                b.windows.map((v) => {
+                  const expired = v.resetsAt * 1000 <= Date.now()
+                  return (
+                    <div key={b.limitId + v.type} className="quota">
+                      <div className="row between">
+                        {b.limitId === 'codex' ? '' : b.limitId + ' · '}{duration(v.windowDurationMins)}
+                        {expired ? <small>已重置，请刷新额度</small> :
+                          <b>剩余 {+(100 - v.usedPercent).toFixed(1)}%</b>}
                       </div>
-                    ))
-                  )}
-                  {a.quota.inventory && (
-                    <details>
-                      <summary>模型与 MCP 工具</summary>
-                      <p>{a.quota.inventory.models?.join('、') || '未获取模型清单'}</p>
-                      {a.quota.inventory.servers?.map((s) => (
-                        <div key={s.name}>
-                          {s.name} · {s.connected ? '已连接' : '未连接'} · {s.tools} 项工具
-                        </div>
-                      ))}
-                    </details>
-                  )}
-                </>
+                      {!expired && <>
+                        <progress value={100 - v.usedPercent} max="100" />
+                        <small>{new Date(v.resetsAt * 1000).toLocaleString()} 重置</small>
+                      </>}
+                    </div>
+                  )
+                })
               )}
-              {(a.poolWeight > 0 || (enabled && a.identityVerified)) && (
-                <div className="row wrap budgets">
-                  项目池权重
-                  <input
-                    type="number"
-                    min="1"
-                    max="100"
-                    value={w}
-                    onChange={(e) => setWeights({ ...weights, [a.account]: +e.target.value })}
-                  />
-                  <button
+              {a.interruptedOperation && (
+                <div className="row wrap">
+                  <input maxLength={300} placeholder="原进程已停止的依据"
+                    value={evidence[a.interruptedOperation] || ''}
+                    onChange={(e) => setEvidence({ ...evidence, [a.interruptedOperation!]: e.target.value })} />
+                  <button disabled={!evidence[a.interruptedOperation]?.trim()} onClick={() => act('resolve', a)}>
+                    确认已停止
+                  </button>
+                </div>
+              )}
+              {(a.poolWeight > 0 || (!issue && a.identityVerified)) && (
+                <div className="row wrap budgets account-weight">
+                  <label>
+                    权重
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={weight}
+                      disabled={!!issue}
+                      onChange={(e) => setWeights({ ...weights, [key]: e.target.value })}
+                    />
+                  </label>
+                  {!issue && (!a.poolWeight || w !== a.poolWeight) && <button
                     className="soft"
                     disabled={!Number.isInteger(w) || w < 1 || w > 100}
                     onClick={() => act('pool', a, w)}
                   >
-                    {a.poolWeight ? '更新权重' : '加入项目池'}
-                  </button>
+                    {a.poolWeight ? '保存' : '加入项目池'}
+                  </button>}
                   {!!a.poolWeight && <button onClick={() => act('pool', a, 0)}>移出项目池</button>}
                 </div>
               )}
-              <div className="row wrap">
-                {a.interruptedOperation ? (
-                  <>
-                    <input
-                      maxLength={300}
-                      placeholder="原进程已停止的依据"
-                      value={evidence[a.interruptedOperation] || ''}
-                      onChange={(e) => setEvidence({ ...evidence, [a.interruptedOperation!]: e.target.value })}
-                    />
-                    <button
-                      disabled={!evidence[a.interruptedOperation]?.trim()}
-                      onClick={() => act('resolve', a)}
-                    >
-                      确认已停止
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button disabled={!idle} onClick={() => act('status', a)}>
-                      检查状态
-                    </button>
-                    <button
-                      disabled={enabled ? a.occupancy === 'account' : !idle}
-                      onClick={() => act(enabled ? 'disable' : 'enable', a)}
-                    >
-                      {enabled ? '停用' : '启用'}
-                    </button>
-                    <button disabled={!idle} onClick={() => act('login', a)}>
-                      {signed ? '重新登录' : '登录'}
-                    </button>
-                    <button
-                      disabled={!idle}
-                      onClick={() => act(a.health === 'signed-out' ? 'remove' : 'logout', a)}
-                    >
-                      {a.health === 'signed-out' ? '移除登记' : '退出登录'}
-                    </button>
-                  </>
-                )}
-              </div>
             </section>
           )
         })}
-        <AccountImportForm state={state} send={send} localLogin={localLogin} imported={imported} />
       </fieldset>
     </>
   )
@@ -486,7 +407,6 @@ export function Changes({
         <code>{target.commit?.slice(0, 12)}</code>
       </div>
       <p>
-        {changes.demo ? '离线样例 · ' : ''}
         {status(target.state)} · 复核通过 {changes.reviews.filter((r) => r.pass).length} / 2 ·{' '}
         {version ? 'git diff --check 通过' : '等待完整候选'}
       </p>

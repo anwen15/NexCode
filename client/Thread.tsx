@@ -451,7 +451,7 @@ function MainThread(p: Props) {
             <section className="card">
               <b>
                 <GitPullRequest />
-                {r.changes.demo ? '样例仓库' : '隔离开发'} · 复核通过{' '}
+                隔离开发 · 复核通过{' '}
                 {r.changes.reviews.filter((v) => v.pass).length} / 2
               </b>
               {r.changes.problem && <p className="error">{r.changes.problem}</p>}

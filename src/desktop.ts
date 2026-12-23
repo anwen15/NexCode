@@ -9,8 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { client, WaitingForHost } from './ipc.js'
 import { submission } from './workspace.js'
 import { parsePlan } from './workflow.js'
-import { digest } from './store.js'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { getAgent } from './agents.js'
+import { prepareCodexPath } from './codex.js'
 import type { CockpitSelection } from './login-files.js'
 import { detectLogin, importAccounts } from './account-import.js'
 import type { ImportResult } from '../shared/contracts.js'
@@ -43,12 +45,11 @@ async function accountCommand(request:Connection, {operation,account,accountId,b
 const send = (value:Packet) => process.stdout.write(JSON.stringify(value) + '\n')
 process.stdout.on('error', () => process.exit(1))
 
-async function main() {
+export async function runDesktop(connect: Connection) {
   const { values } = parseArgs({ options: { live: { type: 'boolean' }, plan: { type: 'string' } } })
   const raw = JSON.parse(await readFile(values.plan ?? new URL('../examples/review.json', import.meta.url), 'utf8'))
   const plan = { tasks: parsePlan(raw) }
   for (const task of plan.tasks) getAgent(task.agent)
-  const connect = client({ live: values.live })
   let initial:State|undefined
   let waitingForHost: string | undefined
   while (!initial) {
@@ -79,16 +80,6 @@ async function main() {
     send({ state })
   }
   selected = initial.sessions[0]?.id
-  if (!values.live && !initial.archived && !selected) {
-    const seed = await request({ action:'submit', kind:'run', plan,
-      requestId:'sample-' + digest(JSON.stringify(plan)), text:values.plan ? '按本地计划执行协作' : '并行审查架构和测试，汇总改进建议' })
-    selected = seed.id
-    for (let i = 0; i < 40; i++) {
-      const current = await request({ action:'state', plan, id:selected })
-      if (!current.busy) break
-      await delay(25)
-    }
-  }
   await refresh(true)
   const input = createInterface({ input:process.stdin, crlfDelay:Infinity })
   let authorization:AbortController|null=null
@@ -121,7 +112,7 @@ async function main() {
     } catch { send({error:'无效桌面请求'}); continue }
     if (message.action === 'cancelLogin') { authorization?.abort(); continue }
     if (message.action === 'account.detect') {
-      if (values.live && !state.archived && message.instance===state.instance)
+      if (state.live && !state.archived && message.instance===state.instance)
         void detectLogin().then(localLogin=>send({localLogin}))
       continue
     }
@@ -129,7 +120,7 @@ async function main() {
       // Read independently of browser authorization. Only the final snapshot joins the selection queue.
       const { requestId, account, accountId, bindingVersion, instance } = message
       const target = state.managedAccounts?.find(a => a.accountId === accountId && a.bindingVersion === bindingVersion)
-      if (!values.live || disconnected || state.archived || instance !== state.instance ||
+      if (!state.live || disconnected || state.archived || instance !== state.instance ||
           !target || target.account !== account || ['account','uncertain'].includes(target.occupancy)) {
         send({quotaResult:{requestId,error:'账号暂不可用，请检查连接和账号状态。'}})
         continue
@@ -152,7 +143,7 @@ async function main() {
       continue
     }
     if (message.action === 'account' || message.action==='account.import') {
-      if (!values.live || disconnected || state.archived || authorization || message.instance !== state.instance) {
+      if (!state.live || disconnected || state.archived || authorization || message.instance !== state.instance) {
         send({accountResult:'请在已连接的 Codex 窗口操作账号。',accountFailed:true})
         continue
       }
@@ -195,7 +186,7 @@ async function main() {
           await request(message)
           await refresh(true)
         } else if (message.action==='repository.add') {
-          if (!values.live || disconnected || message.instance!==state.instance || message.projectId!==state.projectId ||
+          if (!state.live || disconnected || message.instance!==state.instance || message.projectId!==state.projectId ||
               message.expectedPolicyVersion!==state.policyVersion) throw new Error('请重新核对项目与仓库')
           await request(message)
           await refresh(true)
@@ -209,7 +200,7 @@ async function main() {
           selected = message.id
           try { await refresh(true) } catch (error) { selected = before; throw error }
         } else if (message.action === 'quota.confirm') {
-          if (!values.live || message.instance !== state.instance || selected !== message.runId ||
+          if (!state.live || message.instance !== state.instance || selected !== message.runId ||
               !state.session?.tasks?.some(t=>t.dispatchId===message.dispatchId)) throw new Error('请先选择要核对的任务')
           await request({action:'quota.confirm',runId:selected,instance:message.instance,dispatchId:message.dispatchId,
             slot:message.slot,delta:message.delta,requestId:message.requestId})
@@ -224,7 +215,7 @@ async function main() {
               !Number.isSafeInteger(message.generation) || message.generation<1)) throw new Error('缺少介入目标或上下文代次')
           const requestId = message.requestId || randomUUID()
           let assigned = plan
-          if (values.live && !message.id) {
+          if (state.live && !message.id) {
             const bindings='bindings' in message ? message.bindings : undefined
             if (!Array.isArray(bindings)) throw new Error('请先选择账号')
             if (message.kind === 'run') assigned = {tasks:plan.tasks.map(t=>{
@@ -240,7 +231,6 @@ async function main() {
             else if (message.kind !== 'chat') throw new Error('请重新选择可用账号')
           }
           const body = submission(assigned, { ...message, requestId,
-            demoInteractive: !values.live && message.kind === 'run',
             expectedEventSequence:message.kind==="chat" && message.id ? message.eventSequence : undefined,
             expectedPolicyVersion:message.policyVersion ?? state.policyVersion },state.accounts)
           let result
@@ -278,7 +268,10 @@ async function main() {
   closed = true
 }
 
-main().catch(error => {
-  send({ fatal:error.message })
-  process.exitCode = 1
-})
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await prepareCodexPath()
+  runDesktop(client({ live:true })).catch(error => {
+    send({ fatal:error.message })
+    process.exitCode = 1
+  })
+}

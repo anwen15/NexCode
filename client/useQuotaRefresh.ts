@@ -5,10 +5,12 @@ type Attempt = { requestId: string; finishedAt?: number; error?: string }
 const minute = 60_000
 
 export function canRefresh(a: Account) {
-  return a.state === 'enabled' && a.health === 'signed-in' && !['account', 'uncertain'].includes(a.occupancy)
+  return a.state === 'enabled' && (a.health === 'signed-in' || !!a.canRecheck) &&
+    !['account', 'uncertain'].includes(a.occupancy)
 }
 
 function nextCheck(a: Account, watching: boolean, last?: Attempt) {
+  if (a.canRecheck) return watching ? (last?.error && last.finishedAt ? last.finishedAt + minute : 0) : Infinity
   const q = a.quota
   // A reset is a reason to ask the provider, never evidence of a replenished balance.
   const resets = q?.buckets.flatMap(b => b.windows.map(w => w.resetsAt * 1000)) ?? []

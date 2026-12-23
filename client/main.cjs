@@ -92,7 +92,7 @@ ipcMain.handle('appearance:set', (event, value) => {
   return ''
 })
 
-function open(project, live, plan, initialView) {
+function open(project, plan, initialView) {
   const window = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -112,7 +112,7 @@ function open(project, live, plan, initialView) {
     }
   })
   const web = window.webContents
-  const client = { window, project, live, plan, initialView }
+  const client = { window, project, plan, initialView }
   clients.set(web, client)
   web.setWindowOpenHandler(() => ({ action: 'deny' }))
   web.on('will-navigate', (e) => e.preventDefault())
@@ -131,9 +131,8 @@ ipcMain.on('ready', (event) => {
   client.authFiles = null
   client.cockpit = null
   client.child?.stdin.end()
-  const { project, live, plan } = client
-  const args = [join(runtime, 'src/desktop.js')]
-  if (live) args.push('--live')
+  const { project, plan } = client
+  const args = [join(runtime, 'src/desktop.js'), '--live']
   if (plan) args.push('--plan', plan)
   const env = { ...process.env }
   for (const key of ['NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE']) delete env[key]
@@ -170,12 +169,11 @@ ipcMain.on('command', async (event, msg) => {
   const client = source(event)
   if (!client) return
   if (msg?.action === 'account.detect') {
-    if (!client.live) return
     msg = { action: msg.action, instance: msg.instance }
   } else if (msg?.action === 'account.import') {
     const { accounts, source: kind, instance, ids } = msg
     const reject = (accountResult) => event.sender.send('snapshot', { accountResult, accountFailed: true })
-    if (!client.live || client.confirming || !['local', 'files', 'browser', 'cockpit'].includes(kind) ||
+    if (client.confirming || !['local', 'files', 'browser', 'cockpit'].includes(kind) ||
         !Array.isArray(accounts) || !accounts.length || accounts.length > 20 ||
         accounts.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9_-]{0,47}$/.test(a)) ||
         new Set(accounts).size !== accounts.length || (kind === 'local' && accounts.length !== 1))
@@ -210,7 +208,7 @@ ipcMain.on('command', async (event, msg) => {
     } finally { client.confirming = false }
     msg = { action: 'account.import', source: kind, instance, accounts, filePaths, ids, cockpit }
   } else if (msg?.action === 'repository.add') {
-    if (!client.live || !client.repository || client.repository !== msg.path)
+    if (!client.repository || client.repository !== msg.path)
       return event.sender.send('snapshot', { error: '请重新选择协作仓库。' })
     client.repository = null
   } else if (!allowed.has(msg?.action)) return
@@ -220,7 +218,7 @@ ipcMain.on('command', async (event, msg) => {
 
 ipcMain.handle('choose', async (event, kind) => {
   const client = source(event)
-  if (client?.live && !client.confirming && (kind === 'cockpitLocal' || kind === 'cockpitExport')) {
+  if (client && !client.confirming && (kind === 'cockpitLocal' || kind === 'cockpitExport')) {
     const child = client.child
     const local = kind === 'cockpitLocal'
     let path
@@ -249,7 +247,7 @@ ipcMain.handle('choose', async (event, kind) => {
       return []
     }
   }
-  if (client?.live && kind === 'authFiles' && !client.confirming) {
+  if (client && kind === 'authFiles' && !client.confirming) {
     const child = client.child
     const result = await dialog.showOpenDialog(client.window, {
       title: '选择 Codex 登录文件（可多选）', properties: ['openFile', 'multiSelections'],
@@ -260,16 +258,11 @@ ipcMain.handle('choose', async (event, kind) => {
     client.authFiles = new Map(result.filePaths.map(path => [randomUUID(), path]))
     return [...client.authFiles].map(([id, path]) => ({ id, name: basename(path) }))
   }
-  if (!client || !['project', 'mode', 'accounts', 'plan', 'repository'].includes(kind)) return
-  const { window, live, project, plan } = client
-  if (kind === 'mode' && live) return open(project, false, plan)
+  if (!client || !['project', 'plan', 'repository'].includes(kind)) return
+  const { window, project, plan } = client
   const file = kind === 'plan'
   const result = await dialog.showOpenDialog(window, {
-    title: file
-      ? '选择受信任的协作计划'
-      : kind === 'mode' || kind === 'accounts'
-        ? '选择受信任的项目并进入 Codex 模式'
-        : '选择受信任的项目目录',
+    title: file ? '选择受信任的协作计划' : '选择受信任的项目目录',
     defaultPath: project,
     properties: [file ? 'openFile' : 'openDirectory'],
     filters: file ? [{ name: '协作计划', extensions: ['json'] }] : []
@@ -280,12 +273,7 @@ ipcMain.handle('choose', async (event, kind) => {
     client.repository = path
     return path
   }
-  open(
-    file ? project : path,
-    kind === 'mode' || kind === 'accounts' || live,
-    file ? path : plan,
-    file ? 'plan' : kind === 'accounts' ? 'accounts' : undefined
-  )
+  open(file ? project : path, file ? path : plan, file ? 'plan' : undefined)
 })
 
 app.whenReady().then(() => {
@@ -315,6 +303,6 @@ app.whenReady().then(() => {
     : argv.includes('--review-plan')
       ? 'plan'
       : undefined
-  open(project, argv.includes('--live'), param('--plan') ? resolve(param('--plan')) : undefined, initialView)
+  open(project, param('--plan') ? resolve(param('--plan')) : undefined, initialView)
 })
 app.on('window-all-closed', () => app.quit())
