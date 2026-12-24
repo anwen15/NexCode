@@ -42,7 +42,7 @@ test('集群按实际派发建立上下文，追问只发送最终报告和同�
   assert.deepEqual(calls[2].inputs, { a: 'result-a', b: 'result-b' })
   assert.ok(calls.every(({ task }) => task.prompt.includes('本次目标')))
   const follow = { id: first.id, kind: 'chat', text: '为什么？', account: 'alpha' }
-  assert.throws(() => submit(workspace, { ...follow, account: 'beta' }), /不匹配/)
+  assert.throws(() => submit(workspace, { ...follow, account: 'beta' }), /重新选择账号/)
   await submit(workspace, follow).done
   assert.match(calls[3].task.prompt, /result-c/)
   assert.doesNotMatch(calls[3].task.prompt, /result-b/)

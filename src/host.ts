@@ -62,6 +62,10 @@ export class RuntimeHost {
   private readonly handoffObservers = new Map<string,()=>void>()
   readonly resets = new Map<string,NodeJS.Timeout & {at:number;version:number}>()
   private inboxTimer?:NodeJS.Timeout
+  get hasBackgroundWork() {
+    return !!(this.scheduled || this.active.size || this.preflight.busy || this.delegations.busy ||
+      this.refreshes.size || this.resets.size || this.inboxTimer)
+  }
   // Only queue order and timing survive a pump. Never reuse an earlier authorization.
   private readonly rotation=new Map<string,Set<string>>()
   private readonly readyOrder=new Map<string,Map<string,QueueWait>>()
@@ -265,6 +269,7 @@ export class RuntimeHost {
     if (tasks && id) throw new Error('不允许指定新运行 ID')
     const payload:unknown[] = [id, kind === 'chat' ? account : null, text, tasks, expectedPolicyVersion, expectedEventSequence]
     if (command.bindings) payload.push(command.bindings)
+    if (command.shareHistory===true) payload.push({shareHistory:true})
     if (model) payload.push({model})
     if (dynamic) payload.push('dynamic')
     if (dynamic && command.review===true) payload.push('review')
@@ -273,42 +278,46 @@ export class RuntimeHost {
       payload.push({development:command.development})
     }
     if (command.handoff) payload.push(command.handoff)
-    const validate=()=>{
+    const validateBindings=()=>{
       if (policy(db,project).version!==config.version) throw new Error('STALE_POLICY')
       if (expectedPolicyVersion != null && config.version !== expectedPolicyVersion) throw new Error('STALE_POLICY')
       if (tasks?.some(t=>t.agent===ACP_AGENT) && (!this.acp || !command.bindings || dynamic || command.handoff || command.development!=null))
         throw new Error('ACP 仅允许显式选择已验证的固定计划 Worker')
+      const accounts=new Map<string,AccountRow>()
       if (command.bindings) {
         const requested:(Pick<TaskSpec,"agent"|"account"> & {id?:string;budget?:TaskSpec['budget']})[] = tasks ?? [{agent:DEFAULT_AGENT,account:account??''}]
         if (!Array.isArray(command.bindings) || command.bindings.length!==requested.length ||
             command.bindings.some(b=>!b || typeof b!=='object')) throw new Error('请逐项核对账号')
         for (const task of requested) {
           const selected = command.bindings.find(b=>tasks ? b.taskId===task.id : b.account===task.account)
-          if (selected?.automatic===true) {
+          if (!selected) throw new Error('账号已变化，请重新选择后再发送')
+          if (selected.automatic===true) {
             if (!tasks || !this.live || selected.account!=null || 'agent' in selected) throw new Error('只有真实协作任务可使用自动分配')
             authorizePool(db,project,task,selected)
-            const budget=budgetOf(selected.budget)
-            if (budget) task.budget=budget
-            continue
+          } else {
+            if (selected.agent!==undefined && selected.agent!==task.agent) throw new Error('执行器与账号绑定不匹配')
+            if (task.agent===ACP_AGENT && (selected.agent!==ACP_AGENT || !task.account || !this.acp?.available(task.account)))
+              throw new Error('ACP 执行器或账号绑定不匹配')
+            const key=accountKey(task)
+            const a=accounts.get(key) ?? checkEnabled(db,key)
+            if (!a || a.health!=='signed-in' || selected.account!==task.account || selected.accountId!==a.account_id || selected.bindingVersion!==a.version)
+              throw new Error('账号已变化，请重新选择后再发送')
+            accounts.set(key,a)
           }
-          if (selected?.agent!==undefined && selected.agent!==task.agent) throw new Error('执行器与账号绑定不匹配')
-          if (task.agent===ACP_AGENT && (selected?.agent!==ACP_AGENT || !task.account || !this.acp?.available(task.account)))
-            throw new Error('ACP 执行器或账号绑定不匹配')
-          const a = checkEnabled(db,accountKey(task))
-          if (!a || a.health!=='signed-in' || !selected || selected.account!==task.account || selected.accountId!==a.account_id || selected.bindingVersion!==a.version) {
-            throw new Error('账号已变化，请重新选择后再发送')
-          }
-          const budget=budgetOf(selected.budget)
-          if (tasks && budget) task.budget=budget
+          const budget=tasks && budgetOf(selected.budget)
+          if (budget) task.budget=budget
         }
       }
+      return accounts
     }
     if (!tasks) {
       const result=db.receipt(project,kind,requestId,payload,()=>{
-        validate()
-        if (model && (!account || !snapshotOf(checkEnabled(db,defaultAccountKey(account)))?.inventory?.models?.includes(model)))
+        const accounts=validateBindings()
+        const key=defaultAccountKey(account??'')
+        const selected=accounts.get(key)
+        if (model && !snapshotOf(selected ?? checkEnabled(db,key))?.inventory?.models?.includes(model))
           throw new Error('当前账号不支持所选模型，请刷新模型列表或重新选择。')
-        return createTurn(db,project,{id,account,text,model,expectedEventSequence})
+        return createTurn(db,project,command,config,selected)
       })
       this.wake()
       return result
@@ -333,7 +342,7 @@ export class RuntimeHost {
       throw new Error(previous.reason??'请核对原请求')
     }
     const inspect=()=>{
-      validate()
+      const accounts=validateBindings()
       if (command.handoff && !dynamic) throw new Error('自动接替只在自主协作中开放')
       const adapters=new Map<string,AgentAdapter>()
       for (const t of tasks) {
@@ -344,7 +353,7 @@ export class RuntimeHost {
       const bindings:string[]=[]
       for (const [name,t] of new Map(tasks.filter(t=>!t.automatic).map(t=>[accountKey(t),t]))) {
         if (!t.account) throw new Error('缺少固定账号')
-        const a=checkEnabled(db,name)
+        const a=accounts.get(name) ?? checkEnabled(db,name)
         const adapter=adapters.get(t.agent)!
         const binding=digest(JSON.stringify([name,a?.account_id,a?.version,a?.identity_hash,adapter.transport,adapter.capabilities]))
         bindings.push(binding)
@@ -870,6 +879,7 @@ export class RuntimeHost {
       queues.set(key,take)
     }
     clearTimeout(this.inboxTimer)
+    this.inboxTimer=undefined
     const watches=new Map<string,{a:AccountRow;q:Quota;pool:boolean}>()
     const schedule:Schedule=(a,q,pool=true)=>{
       if (this.live && !a.operation && a.health==='signed-in' && (pool || !watches.has(a.account_id)))

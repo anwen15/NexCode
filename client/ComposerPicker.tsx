@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, CircleUserRound, Cpu, RefreshCw, Settings2 } from 'lucide-react'
-import { accountKey, duration, type Account } from './model'
+import { accountKey, currentWindows, quotaLabel, remainingText, type Account } from './model'
 
 type Option = { value: string; label: string; detail?: string }
 type Props = {
@@ -95,17 +95,16 @@ function Picker({ title, label, value, choices, onPick, action, onAction, disabl
 }
 
 function accountOption(a: Account): Option {
-  const q = a.quota
-  const window = q?.buckets.find(b => b.limitId === 'codex')?.windows.find(w => w.type === 'primary')
-  const detail = window && !q?.unavailable && window.resetsAt * 1000 > Date.now()
-    ? duration(window.windowDurationMins) + ' · 剩余 ' + +(100 - window.usedPercent).toFixed(1) + '%'
-    : undefined
+  const windows = currentWindows(a)
+  const values = windows.map(w => quotaLabel(w.windowDurationMins) + ' ' + remainingText(w.usedPercent))
+  if (a.quota?.blocked && !windows.some(w => w.usedPercent === 100)) values.push('暂不可发送')
+  const detail = values.join(' · ')
   return { value: accountKey(a), label: a.account, detail }
 }
 
-export function AccountPicker({ accounts, registered, value, onPick, manage, disabled }: {
+export function AccountPicker({ accounts, registered, value, onPick, manage, disabled, switching }: {
   accounts: Account[]; registered: boolean; value: string; onPick: (key: string) => void
-  manage: () => void; disabled: boolean
+  manage: () => void; disabled: boolean; switching: boolean
 }) {
   const choices = accounts.map(accountOption)
   if (!choices.length) return (
@@ -114,7 +113,7 @@ export function AccountPicker({ accounts, registered, value, onPick, manage, dis
     </button>
   )
   return <Picker title="对话账号" icon={<CircleUserRound />} disabled={disabled}
-    label={choices.find(c => c.value === value)?.label ?? '选择账号'} value={value} choices={choices}
+    label={choices.find(c => c.value === value)?.label ?? (switching ? '切换账号' : '选择账号')} value={value} choices={choices}
     onPick={onPick} action="管理账号" onAction={manage} />
 }
 

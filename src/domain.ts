@@ -94,6 +94,7 @@ export type ChatTurn = TurnRow & {
 export type RepoRow = {repo_id:string; checkout_path:string; binding_version:number; dirty:number; base_ref:string|null}
 export type Baseline = Omit<RepoRow,'base_ref'> & {ref:string|null}
 export type SubmitRequest = {
+  shareHistory?:boolean
   model?:string
   kind:'chat'|'run'|'steer'; text:string; requestId:string; plan?:Plan; instance?:string; id?:string
   bindings?:Binding[]; account?:string; taskId?:string; dispatchId?:string; generation?:number; sessionId?:string

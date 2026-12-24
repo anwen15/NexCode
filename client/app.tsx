@@ -31,7 +31,7 @@ import { PlanForm, initialPlan, planBindings } from './Plan'
 import { Accounts, Changes, Dialog, Memory, TaskPanel } from './Panels'
 import { Thread } from './Thread'
 import { useQuotaRefresh } from './useQuotaRefresh'
-import { accountKey, availableAccounts, name, tone, workersOf, type Command, type Packet, type State } from './model'
+import { accountKey, selectableAccounts, quotaNotice, name, tone, workersOf, type Command, type Packet, type State } from './model'
 import './paper.css'
 
 type Mode = 'session' | 'chat' | 'plan'
@@ -56,7 +56,7 @@ function App() {
   const [modal, dialog] = useState<Modal>()
   const [repo, setRepo] = useState('')
   const [plan, setPlan] = useState(initialPlan)
-  const [account, pick] = useState('')
+  const [accountChoices, setAccounts] = useState<Record<string,string>>({})
   const [modelChoices, setModels] = useState<Record<string, string>>({})
   const [drafts, write] = useState<Record<string, string>>({})
   const [filter, search] = useState<string | null>(null)
@@ -123,24 +123,37 @@ function App() {
     (run?.delegations?.filter((d) => d.pending).length || 0)
   const mainReady = active ? !!active.account && !data?.busy : true
   const enabled = selected !== null && !locked && (worker ? writable : !selected && mainReady)
-  const accounts = data ? availableAccounts(data) : []
-  const selectedAccount = accounts.find((a) => accountKey(a) === account)
-  const chatAccount = active ? accounts.find(a => a.account === active.account) : selectedAccount
+  const accounts = data ? selectableAccounts(data) : []
+  const canPick = !worker && selected === '' && (mode === 'chat' ||
+    (!!active?.account && !active.bindingExpired && !!active.allowAccountSwitch))
+  const account = canPick ? accountChoices[key] : undefined
+  const chatAccount = account ? accounts.find(a => accountKey(a) === account)
+    : accounts.find(a => a.account === active?.account)
+  const switching = !!active?.account && !!chatAccount && active.account !== chatAccount.account
   const unavailableAccount = !worker && data?.live && !chatAccount &&
-    (active?.account || (mode === 'chat' && account && data.managedAccounts?.find(a => accountKey(a) === account)?.account))
+    (account ? data.managedAccounts?.find(a => accountKey(a) === account)?.account || '已选账号' : active?.account)
+  const sharingRevoked = !worker && active?.sharedHistory && !active.allowAccountSwitch
   const expiredBinding = !worker && active?.bindingExpired && !unavailableAccount
+  const quotaWarning = !worker && !expiredBinding && !sharingRevoked && chatAccount ? quotaNotice(chatAccount) : ''
   const chatKey = chatAccount ? accountKey(chatAccount) : ''
   const modelKey = JSON.stringify([data?.projectId, active?.id, chatKey, active?.eventSequence])
-  const model = modelChoices[modelKey] ?? active?.requestedModel ?? ''
+  const model = modelChoices[modelKey] ?? (switching ? '' : active?.requestedModel ?? '')
   const modelMissing = !expiredBinding && !!model && !worker && !!chatAccount && !chatAccount.quota?.inventory?.models?.includes(model)
   const lookup = quota.attempts[chatKey]
   const bindings = data && mode === 'plan' ? planBindings(data, plan) : []
   const valid =
     mode === 'plan'
       ? bindings != null && (plan.files === undefined || !!plan.files.trim())
-      : !unavailableAccount && !expiredBinding && !modelMissing && (mode !== 'chat' || !!selectedAccount)
+      : !unavailableAccount && !expiredBinding && !sharingRevoked && (worker || !chatAccount?.quota?.blocked) &&
+        !modelMissing && (mode !== 'chat' || !!chatAccount)
   const reviewId = review[reviewAt]
 
+  function chooseAccount(value: string) {
+    setAccounts(old => ({ ...old, [key]: value }))
+    report('')
+    dialog(undefined)
+    requestAnimationFrame(() => input.current?.focus())
+  }
   function reset(next: Mode) {
     show(next)
     select('')
@@ -156,6 +169,7 @@ function App() {
   function receive(packet: Packet) {
     if (packet.invalidated) {
       update(undefined)
+      setAccounts({})
       setModels({})
       write({})
       offsets.current.clear()
@@ -199,6 +213,11 @@ function App() {
     if (packet.accepted && req && req.requestId === packet.requestId) {
       req.id = packet.accepted
       if (req.key) write((old) => ({ ...old, [req.key!]: '' }))
+      if (req.action === 'follow' && req.key) setAccounts(old => {
+        const next = { ...old }
+        delete next[req.key!]
+        return next
+      })
       steer('')
       if (req.action === 'plan') setPlan(initialPlan)
       return
@@ -410,13 +429,16 @@ function App() {
           bindings
         })
       } else {
-        const a = selectedAccount
-        if (!active && !a) return
+        const a = chatAccount
+        if (!a) return
+        const shareHistory = (switching || active?.sharedHistory) &&
+          !active?.historyGrants?.some(g => g.accountId === a.accountId && g.bindingVersion === a.bindingVersion)
+        if (shareHistory && !confirm(`允许 ${a.account} 使用这条会话的历史吗？\n将共享已完成的问答${run ? '和最终报告' : ''}。之后切回该账号时会继续共享。\n确认并发送？`)) return
         send({
-          ...base, kind: 'chat', id: active?.id, account: active?.account || a?.account || account,
+          ...base, kind: 'chat', id: active?.id, account: a.account, shareHistory: shareHistory || undefined,
           model: model || undefined,
           eventSequence: active?.eventSequence || 0,
-          bindings: !active && a
+          bindings: !active || switching || shareHistory
             ? [{ account: a.account, accountId: a.accountId, bindingVersion: a.bindingVersion }]
             : undefined
         })
@@ -459,7 +481,7 @@ function App() {
         {upgrading ? (
           <div className="startup-wait" role="status">
             <b>正在等待旧版服务退出</b>
-            <p>若仍有旧版窗口，请保存草稿并关闭旧版。<br />服务空闲约一分钟后会自动切换，请保持此窗口打开。</p>
+            <p>旧版后台任务完成后会自动切换。<br />如果旧版窗口已关闭，请保持此窗口打开，旧服务可能需要约一分钟退出。</p>
             <details><summary>连接详情</summary><small>{paused}</small></details>
           </div>
         ) : paused || error || '正在连接本地服务…'}
@@ -781,7 +803,7 @@ function App() {
                       <p>
                         {!accounts.length ? data.managedAccounts?.length
                           ? '没有可用账号，请在账号管理中处理。' : '添加一个可用账号，就能开始只读对话。'
-                          : selectedAccount ? '输入你的问题，或选择下方示例。' : '在输入框下方选择账号，开始只读对话。'}
+                          : chatAccount ? '输入你的问题，或选择下方示例。' : '在输入框下方选择账号，开始只读对话。'}
                       </p>
                       <div className="row wrap suggestions">
                         {['梳理项目结构', '解释核心流程', '查找测试盲区'].map((s) => (
@@ -885,18 +907,25 @@ function App() {
                     账号 {unavailableAccount} 不可用
                     <button onClick={() => dialog('accounts')}>管理账号</button>
                   </div>}
-                  {expiredBinding && <div className="account-issue" role="alert">
-                    此会话的授权已失效，请新建对话。
+                  {(expiredBinding || sharingRevoked) && <div className="account-issue" role="alert">
+                    {sharingRevoked ? '项目已关闭跨账号共享，请新建对话。' : '此会话的授权已失效，请新建对话。'}
                     <button disabled={locked} onClick={() => begin('chat')}>新建对话</button>
                   </div>}
-                  {modelMissing && <small className="warn" role="alert">当前账号已无法使用所选模型，请重新选择。</small>}
+                  {quotaWarning && chatAccount && (
+                    <div className="row between wrap composer-quota" role="status">
+                      <small className="warn">{quotaWarning}</small>
+                      <button disabled={locked || auth || !!(lookup && !lookup.finishedAt)}
+                        onClick={() => quota.refresh(chatAccount)}>
+                        {lookup && !lookup.finishedAt ? '刷新中…' : '刷新额度'}
+                      </button>
+                    </div>
+                  )}
+                  {modelMissing && !quotaWarning && <small className="warn" role="alert">当前账号已无法使用所选模型，请重新选择。</small>}
                   <div className="row composer-actions">
-                    {mode === 'chat' && (
-                      <AccountPicker value={account} accounts={accounts} registered={!!data.managedAccounts?.length}
-                        disabled={locked || auth} manage={() => dialog('accounts')} onPick={key => {
-                          pick(key)
-                          input.current?.focus()
-                        }} />
+                    {canPick && (
+                      <AccountPicker value={chatKey} accounts={accounts} registered={!!data.managedAccounts?.length}
+                        switching={!!unavailableAccount} disabled={locked || auth}
+                        manage={() => dialog('accounts')} onPick={chooseAccount} />
                     )}
                     {worker ? (
                       <>
@@ -915,7 +944,7 @@ function App() {
                           {writable ? '你 → ' : '总 Agent ↔ '}Worker {workers.indexOf(worker) + 1}
                         </span>
                       </>
-                    ) : mode !== 'chat' && (
+                    ) : !canPick && (
                       <span>
                         <GitFork />
                         {mode === 'plan' ? '多 Agent 协作' : run ? '总 Agent' : 'Codex'}
@@ -923,7 +952,7 @@ function App() {
                       </span>
                     )}
                     <div className="spacer" />
-                    <small className="warn">{data.archived ? '已归档' : unavailableAccount || expiredBinding ? '' : '将消耗额度'}</small>
+                    <small className="warn">{data.archived ? '已归档' : unavailableAccount || expiredBinding || quotaWarning ? '' : '将消耗额度'}</small>
                     {!worker && !expiredBinding && mode !== 'plan' && (chatAccount ? (
                       <ModelPicker key={modelKey} account={chatAccount} value={model}
                         disabled={locked || auth || !mainReady} busy={lookup && !lookup.finishedAt}
@@ -936,7 +965,7 @@ function App() {
                     <button
                       className="solid send"
                       aria-label="发送"
-                      title="Enter 发送，Shift+Enter 换行"
+                      title={quotaWarning || 'Enter 发送，Shift+Enter 换行'}
                       disabled={!enabled || !valid || !draft.trim()}
                       onClick={submit}
                     >
@@ -957,8 +986,9 @@ function App() {
                 ? '仅发送给当前 Worker · 报告可能交给下游账号 · Esc 退出介入'
                 : expiredBinding ? '此会话无法继续发送'
                 : unavailableAccount ? '账号不可用'
-                : mode === 'chat' && !selectedAccount
+                : mode === 'chat' && !chatAccount
                   ? accounts.length ? '请选择发送账号' : data.managedAccounts?.length ? '没有可用账号' : '请添加账号'
+                : quotaWarning ? '可继续编辑草稿'
                 : modelMissing ? '请重新选择模型'
                 : !valid
                   ? '请核对账号、授权和预算后发送'
@@ -991,6 +1021,7 @@ function App() {
             <AppearanceSettings {...appearance} />
           ) : modal === 'accounts' ? (
             <Accounts state={data} busy={auth || !!paused || pending} authorizing={auth} notice={notice} send={send}
+              current={chatKey} choose={canPick ? chooseAccount : undefined}
               quota={quota} localLogin={localLogin} imported={imported} />
           ) : modal === 'changes' ? (
             run?.changes && (

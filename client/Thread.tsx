@@ -195,7 +195,7 @@ function Messages({
           <span className="bot">
             <Bot />
           </span>
-          {author}
+          {m.account ? 'Codex · ' + m.account : author}
         </b>
         <p>{m.text}</p>
       </section>

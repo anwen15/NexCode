@@ -1,9 +1,9 @@
-import childProcess, { execFileSync } from 'node:child_process'
+import { externalCli } from './external-cli.js'
 import { lstatSync, mkdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { AccountImport, ImportResult, Packet } from '../shared/contracts.js'
-import { accountEnv, codexEnvironment, fileAuthMarker, manageAccount } from './codex.js'
+import { accountEnv, localLoginStatus, fileAuthMarker, manageAccount } from './codex-cli.js'
 import type { Connection } from './protocol.js'
 import { readAuth, readCockpit, ProtectedCockpitAccount, type CockpitSelection } from './login-files.js'
 import { checkName } from './workflow.js'
@@ -23,13 +23,7 @@ export async function detectLogin():Promise<NonNullable<Packet['localLogin']>> {
     if (!folder.isDirectory() || folder.isSymbolicLink()) return 'unavailable'
     const file=lstatSync(join(home,'auth.json'),{throwIfNoEntry:false})
     if (file) return file.isFile() && file.nlink===1 ? 'file' : 'unavailable'
-    return await new Promise<NonNullable<Packet['localLogin']>>(resolve=>{
-      const child=childProcess.spawn('codex',['login','status'],{
-        env:{...codexEnvironment(),CODEX_HOME:home},cwd:home,stdio:'ignore',windowsHide:true,timeout:10000
-      })
-      child.once('error',()=>resolve('unavailable'))
-      child.once('close',code=>resolve(code===0?'system':code===1?'none':'unavailable'))
-    })
+    return await localLoginStatus(home)
   } catch { return 'unavailable' }
 }
 
@@ -37,11 +31,12 @@ function restrictDirectory(home:string) {
   if (process.platform!=='win32') return
   // Unix mode bits alone do not restrict access on Windows. Only touch the new directory.
   const system=join(process.env.SystemRoot || 'C:\\Windows','System32')
-  const sid=execFileSync(join(system,'whoami.exe'),['/user','/fo','csv','/nh'],
-    {encoding:'utf8',windowsHide:true}).match(/S-1-\d+(?:-\d+)+/)?.[0]
+  const options={cwd:system,env:process.env,timeoutMs:10000}
+  const user=externalCli(join(system,'whoami.exe')).runSync(['/user','/fo','csv','/nh'],options)
+  const sid=user.status===0 && user.stdout.match(/S-1-\d+(?:-\d+)+/)?.[0]
   if (!sid) throw new Error('无法核对本机用户')
-  execFileSync(join(system,'icacls.exe'),[home,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F'],
-    {stdio:'ignore',windowsHide:true})
+  const acl=externalCli(join(system,'icacls.exe')).runSync([home,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F'],options)
+  if (acl.error || acl.status!==0) throw new Error('无法设置账号目录的访问权限')
 }
 
 // The source stays untouched. Only remove files created for this attempt, never an existing account.

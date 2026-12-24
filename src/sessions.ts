@@ -1,5 +1,5 @@
 import { corrections, roleOf } from './authority.js'
-import type { SubmitRequest, Plan, RunPlan, RunRow, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
+import type { AccountRow, SubmitRequest, Plan, RunPlan, RunRow, TurnRow, ChatTurn, TaskRow, DispatchRow, RepoRow } from './domain.js'
 import type { Task, Session, Entry, State, RecoveryTarget } from '../shared/contracts.js'
 import type { Store } from './store.js'
 import { failure } from './domain.js'
@@ -7,7 +7,8 @@ import { changesView } from './worktrees.js'
 import { randomUUID } from 'node:crypto'
 import { checkName,accountKey,defaultAccountKey,DEFAULT_AGENT } from './workflow.js'
 import { finishEffects } from './execution.js'
-import { pinAccount, checkBinding } from './accounts.js'
+import { pinAccount, checkBinding, occupied } from './accounts.js'
+import { snapshotOf } from './quota.js'
 import { getRun } from './runs.js'
 import { clusterView } from './cluster.js'
 import { contentOf, type Artifact } from './artifacts.js'
@@ -19,32 +20,70 @@ import { contextView, contextViews } from './mem.js'
 import { inboxView } from './inbox.js'
 import { verifyRules, pendingRecovery } from './memory-store.js'
 
-type Direct = {session_id:string; agent:string; account?:string; state?:string; source_dispatch?:string; source_run_id?:string}
+type Direct = {session_id:string; agent:string; account:string; state?:string; source_dispatch?:string; source_run_id?:string}
 
 export function turnEvent(db: Store, session: string, turn: string, kind: string) {
   db.run(`INSERT INTO session_events SELECT ?,coalesce(max(sequence),0)+1,?,?
     FROM session_events WHERE session_id=?`, session, kind, turn, session)
 }
 
-export function createTurn(db: Store, project: string, { id, account, text, model, expectedEventSequence }: Pick<SubmitRequest,"id"|"account"|"text"|"model"|"expectedEventSequence">) {
+function historyGrants(db:Store,sid:string,version:number) {
+  return db.all<{accountId:string;bindingVersion:number}>(`SELECT DISTINCT a.account_id accountId,a.version bindingVersion
+    FROM turns t JOIN turn_accounts a USING(turn_id) WHERE t.session_id=? AND a.shared_policy=?`,sid,version)
+}
+
+function canShare(db:Store,config:ReturnType<typeof policy>,runId?:string) {
+  return config.allowCrossAccount && (!runId || !!db.get(
+    "SELECT 1 FROM runs WHERE run_id=? AND json_extract(policy_json,'$.allowCrossAccount')=1",runId))
+}
+
+export function createTurn(db: Store, project: string, command:SubmitRequest,
+  config:ReturnType<typeof policy>, selected?:AccountRow) {
+  const {id,account,text,model,expectedEventSequence}=command
   checkName(account)
   let session: Direct | undefined = id ? db.get<Direct>(`SELECT * FROM sessions WHERE project_id=? AND kind='direct'
     AND (source_run_id=? OR (source_run_id IS NULL AND session_id=?))`, project, id, id) : undefined
-  if (id && (!session || session.account !== account || session.state !== 'idle')) throw new Error('会话或账号不匹配，或轮次未结束')
+  if (id && (!session || session.state !== 'idle')) throw new Error('会话或账号不匹配，或轮次未结束')
   if (session && expectedEventSequence != null && eventSequence(db, session.session_id) !== expectedEventSequence) {
     throw new Error('会话有新进展，请核对后重新发送')
   }
+  let owner:AccountRow
+  let sharedPolicy:number|null=null
   if (session) {
     if (session.source_dispatch && !hasAccess(db,session.source_dispatch)) throw new Error('原账号池授权已撤销，不能继续追问')
-    checkBinding(db,accountKey({agent:session.agent,account}),{runId:session.source_run_id,sessionId:session.session_id})
+    const sid=session.session_id
+    owner=checkBinding(db,accountKey(session),{runId:session.source_run_id,sessionId:sid})
+    const switching=session.account!==account
+    if (switching) {
+      if (!selected || session.agent!==DEFAULT_AGENT || expectedEventSequence==null ||
+          command.expectedPolicyVersion!==config.version) throw new Error('请在当前会话中重新选择账号')
+      const claim=occupied(db,selected.account_key)
+      if (claim?.uncertain || claim?.kind==='account' || snapshotOf(selected)?.blocked)
+        throw new Error('所选账号不可用，请更换账号。')
+      owner=selected
+    }
+    if (switching || db.get(`SELECT 1 FROM turns JOIN turn_accounts USING(turn_id)
+          WHERE session_id=? AND shared_policy IS NOT NULL LIMIT 1`,sid)) {
+      if (!canShare(db,config,session.source_run_id)) throw new Error('项目禁止跨账号共享会话。')
+      const granted=historyGrants(db,sid,config.version).some(g=>g.accountId===owner.account_id && g.bindingVersion===owner.version)
+      if (!granted && !(command.shareHistory===true && selected && expectedEventSequence!=null &&
+          command.expectedPolicyVersion===config.version)) throw new Error('请先确认向所选账号共享会话历史。')
+      sharedPolicy=config.version
+    }
+    if (switching) {
+      db.run(`INSERT INTO session_accounts VALUES(?,?,?) ON CONFLICT(session_id)
+        DO UPDATE SET account_id=excluded.account_id,version=excluded.version`,sid,owner.account_id,owner.version)
+      db.run('UPDATE sessions SET account=? WHERE session_id=?',account,sid)
+    }
   } else {
-    session = { session_id: randomUUID(),agent:DEFAULT_AGENT }
+    session = { session_id: randomUUID(),agent:DEFAULT_AGENT,account }
     db.run(`INSERT INTO sessions(session_id,project_id,kind,agent,account,title,state,created_at)
       VALUES(?,?,'direct',?,?,?,'idle',?)`, session.session_id, project, session.agent,account, text.slice(0, 34), Date.now())
-    pinAccount(db,defaultAccountKey(account),{sessionId:session.session_id})
+    owner=pinAccount(db,defaultAccountKey(account),{sessionId:session.session_id})
   }
   const turnId = randomUUID()
   db.run("INSERT INTO turns(turn_id,session_id,state,input,requested_model) VALUES(?,?,'queued',?,?)", turnId, session.session_id, text, model ?? null)
+  db.run('INSERT INTO turn_accounts VALUES(?,?,?,?,?)',turnId,account,owner.account_id,owner.version,sharedPolicy)
   db.run("UPDATE sessions SET state='running' WHERE session_id=?", session.session_id)
   turnEvent(db, session.session_id, turnId, 'turn.queued')
   return { id: id || session.session_id, sessionId: session.session_id, turnId }
@@ -105,12 +144,21 @@ export function resolveTurn(db:Store,project:string,holder:string) {
 
 export function prepareTurn(db: Store, turn: ChatTurn) {
   const history = []
-  const prior=db.get<{first:number;body_json:string;payload_digest:string;policy_version:number}>(`SELECT t.rowid AS first,m.body_json,m.payload_digest,c.policy_version
+  const project = policy(db, turn.project_id)
+  const grant=db.get<{shared_policy:number|null}>('SELECT shared_policy FROM turn_accounts WHERE turn_id=?',turn.turn_id)?.shared_policy
+  if (grant!=null && (grant!==project.version || !project.allowCrossAccount))
+    throw new Error('跨账号共享权限已变化，本轮未发送。')
+  if (grant!=null && db.get(`SELECT 1 FROM turns t
+      LEFT JOIN turn_accounts a USING(turn_id)
+      LEFT JOIN managed_accounts m ON m.account_id=a.account_id AND m.version=a.version AND m.state='enabled'
+      WHERE t.session_id=? AND t.state='completed' AND m.account_id IS NULL LIMIT 1`,turn.session_id))
+    throw new Error('历史消息的账号授权已失效，请新建对话。')
+  // Never replay private snapshot bodies into a conversation shared across accounts.
+  const prior=grant!=null ? undefined : db.get<{first:number;body_json:string;payload_digest:string;policy_version:number}>(`SELECT t.rowid AS first,m.body_json,m.payload_digest,c.policy_version
     FROM mem_rotations r JOIN mem_snapshots m ON m.session_id=r.session_id AND m.version=r.source_version
     JOIN mem_contexts c ON c.session_id=m.session_id AND c.generation=m.generation
     JOIN turns t ON t.turn_id=c.turn_id WHERE r.session_id=? AND r.phase='confirmed' AND t.state='completed'
     ORDER BY r.generation DESC LIMIT 1`,turn.session_id)
-  const project = policy(db, turn.project_id)
   if (prior && (prior.policy_version!==project.version || digest(prior.body_json)!==prior.payload_digest))
     throw new Error('已恢复的会话资料失效，未发送')
   for (const row of db.all<TurnRow>("SELECT * FROM turns WHERE session_id=? AND state='completed' AND rowid>=? ORDER BY rowid",
@@ -123,12 +171,14 @@ export function prepareTurn(db: Store, turn: ChatTurn) {
     if (!turn.source_dispatch || !turn.source_version) throw new Error('缺少上游派发')
     verifyRules(db,turn.project_id,turn.source_dispatch)
     if (!hasAccess(db,turn.source_dispatch)) throw new Error('原账号池授权已撤销，未发送')
-    const row=db.get<Artifact>(`SELECT a.* FROM artifacts a JOIN acceptance c USING(artifact_id,version)
+    const row=db.get<Artifact & {sourceAccount:string}>(`SELECT a.*,d.account sourceAccount FROM artifacts a JOIN acceptance c USING(artifact_id,version)
       JOIN dispatches d ON d.dispatch_id=a.dispatch_id JOIN runs u ON u.run_id=d.run_id
-      WHERE a.dispatch_id=? AND a.version=? AND a.slot='report' AND d.account=? AND d.agent=?
+      WHERE a.dispatch_id=? AND a.version=? AND a.slot='report' AND d.agent=?
       AND u.run_id=? AND u.project_id=? AND u.state='completed' AND d.phase='reported'`,
-      turn.source_dispatch,turn.source_version,turn.account,turn.agent,turn.source_run_id,turn.project_id)
+      turn.source_dispatch,turn.source_version,turn.agent,turn.source_run_id,turn.project_id)
     if (!row) throw new Error('源报告不可用')
+    if (grant!=null) checkBinding(db,accountKey({agent:turn.agent,account:row.sourceAccount}),{runId:turn.source_run_id})
+    else if (row.sourceAccount!==turn.account) throw new Error('源报告不可用')
     report=contentOf(row)
   }
   const context = JSON.stringify({ report, snapshot:prior ? JSON.parse(prior.body_json) : undefined, history })
@@ -310,12 +360,16 @@ export function snapshot(db: Store, project: string, id: string | null | undefin
       session.sessionId = direct.session_id
       session.context = contextView(db,direct.session_id)
       session.eventSequence = eventSequence(db, direct.session_id)
+      session.allowAccountSwitch=canShare(db,config,direct.source_run_id)
+      session.historyGrants=historyGrants(db,direct.session_id,config.version)
       if (direct.source_run_id) session.finalId = session.tasks?.find(t => t.dispatchId === direct.source_dispatch)?.id
-      for (const t of db.all<TurnRow>('SELECT * FROM turns WHERE session_id=? ORDER BY rowid', direct.session_id)) {
+      for (const t of db.all<TurnRow & {account:string|null;shared_policy:number|null}>(`SELECT t.*,a.account,a.shared_policy
+          FROM turns t LEFT JOIN turn_accounts a USING(turn_id) WHERE t.session_id=? ORDER BY t.rowid`, direct.session_id)) {
+        if (t.shared_policy!=null) session.sharedHistory=true
         session.turnStatus = t.state
         session.requestedModel = t.requested_model ?? undefined
         session.messages.push({ role: 'user', text: t.input, delivery: t.state })
-        if (t.output) session.messages.push({ role: 'assistant', text: t.output })
+        if (t.output) session.messages.push({ role: 'assistant', text: t.output, account:t.account ?? direct.account })
         if (t.error) session.messages.push({ role: 'error', text: t.error })
       }
       if (direct.state !== 'idle') busy = id

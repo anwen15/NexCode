@@ -129,11 +129,10 @@ export const runCommand = (s: Session) => {
 }
 export const accountKey = (a: Account) => JSON.stringify([a.account, a.accountId, a.bindingVersion])
 
-// The Host admits fixed accounts separately from quota reads. A failed read alone
-// does not block a chat, but a confirmed usage restriction does.
+// Selection depends on the login and binding. Quota is checked separately at send time.
 export function accountIssue(state: State, a: Account): {
   reason: string
-  action?: 'login' | 'enable' | 'status' | 'refresh'
+  action?: 'login' | 'enable' | 'status'
 } | undefined {
   if (a.occupancy === 'uncertain')
     return { reason: a.interruptedOperation ? '上次账号操作中断，请确认原进程已停止。' : '上次任务中断，请在原会话中确认任务已停止。' }
@@ -143,12 +142,43 @@ export function accountIssue(state: State, a: Account): {
   if (a.state !== 'enabled') return { reason: '账号已停用。', action: 'enable' }
   if (a.canRecheck) return { reason: '上次登录检查未完成。', action: 'status' }
   if (a.health !== 'signed-in') return { reason: '授权已失效', action: 'status' }
-  if (a.quota?.blocked) return { reason: 'Codex 已限制使用，请在额度恢复后刷新。', action: 'refresh' }
   if (!state.accounts.includes(a.account)) return { reason: '当前无法使用此账号，请选择其他账号。' }
 }
 
-export const availableAccounts = (state: State) =>
+export const selectableAccounts = (state: State) =>
   state.managedAccounts?.filter(a => !accountIssue(state, a)) ?? []
+
+export const availableAccounts = (state: State) =>
+  selectableAccounts(state).filter(a => !a.quota?.blocked)
 
 export const duration = (m: number) =>
   m % 1440 === 0 ? m / 1440 + ' 天' : m % 60 === 0 ? m / 60 + ' 小时' : m + ' 分钟'
+
+export const quotaLabel = (minutes: number) => minutes === 10080 ? '周额度' : duration(minutes)
+export const remainingText = (used: number) =>
+  used > 99.9 && used < 100 ? '<0.1%' : +(100 - used).toFixed(1) + '%'
+
+export function currentWindows(a: Account) {
+  const q = a.quota
+  return !q || q.unavailable ? [] :
+    q.buckets.find(b => b.limitId === 'codex')?.windows.filter(w => w.resetsAt * 1000 > Date.now()) ?? []
+}
+
+export function quotaNotice(a: Account) {
+  const q = a.quota
+  if (!q?.blocked) return ''
+  const exhausted = currentWindows(a).filter(w => w.usedPercent === 100)
+  if (exhausted.length) return exhausted.map(w => {
+    const reset = new Date(w.resetsAt * 1000).toLocaleString('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+    })
+    const label = quotaLabel(w.windowDurationMins)
+    return label + (label.endsWith('额度') ? '' : '额度') + '已用尽，' + reset + ' 重置'
+  }).join(' · ')
+  if (q.unavailable || q.expired) return '请刷新额度后再发送'
+  const reason = q.buckets.find(b => b.limitId === 'codex')?.reason
+  if (reason === 'spend_control') return '已达到支出上限'
+  if (reason?.startsWith('workspace_')) return '工作区额度已用尽'
+  if (reason === 'rate_limit_reached') return '已达到用量上限，请切换账号或刷新额度'
+  return '当前账号暂时无法发送，请切换账号或刷新额度'
+}

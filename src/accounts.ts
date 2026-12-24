@@ -207,12 +207,15 @@ export function pinAccount(db: Store,key: string,target: AccountTarget) {
   if (runId) db.run('INSERT INTO run_accounts VALUES(?,?,?,?)',runId,key,a.account_id,a.version)
   else if (sessionId) db.run('INSERT INTO session_accounts VALUES(?,?,?)',sessionId,a.account_id,a.version)
   else throw new Error('缺少账号绑定目标')
+  return a
 }
 
 export function bindingMatches(db: Store,key: string,target: AccountTarget,a: Pin) {
   const {runId,sessionId}=target
-  const pin = runId ? db.get<Pin>('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key)
-    : sessionId && db.get<Pin>('SELECT * FROM session_accounts WHERE session_id=?',sessionId)
+  // A report follow-up starts on the dispatch pin. A manual switch binds only
+  // the direct conversation, leaving its source run and workers untouched.
+  const pin = (sessionId && db.get<Pin>('SELECT * FROM session_accounts WHERE session_id=?',sessionId)) ||
+    (runId && db.get<Pin>('SELECT * FROM run_accounts WHERE run_id=? AND account_key=?',runId,key))
   return !!pin && pin.account_id === a.account_id && pin.version === a.version
 }
 

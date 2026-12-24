@@ -12,7 +12,7 @@ import { parsePlan } from './workflow.js'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getAgent } from './agents.js'
-import { prepareCodexPath } from './codex.js'
+import { prepareCodexPath } from './codex-cli.js'
 import type { CockpitSelection } from './login-files.js'
 import { detectLogin, importAccounts } from './account-import.js'
 import type { ImportResult } from '../shared/contracts.js'
@@ -270,7 +270,7 @@ export async function runDesktop(connect: Connection) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   await prepareCodexPath()
-  runDesktop(client({ live:true })).catch(error => {
+  runDesktop(client({ live:true, desktop:true })).catch(error => {
     send({ fatal:error.message })
     process.exitCode = 1
   })

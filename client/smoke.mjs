@@ -317,6 +317,20 @@ async function checkAccountForm(live) {
     [68, 47, 68, 47]
   )
   await shot('accounts')
+  const limits = structuredClone(state)
+  const [short, weekly] = limits.managedAccounts.map(a => a.quota)
+  short.blocked = weekly.blocked = true
+  short.buckets[0].windows[0].usedPercent = 100
+  short.buckets[0].windows[1].usedPercent = 91
+  weekly.buckets[0].windows[0].usedPercent = 64
+  weekly.buckets[0].windows[1].usedPercent = 100
+  await render(limits)
+  await first.getByText('剩余 0%', { exact: true }).waitFor()
+  assert.deepEqual(await cards.locator('progress').evaluateAll(els => els.map(el => el.value)), [0, 9, 36, 0])
+  assert.equal(await cards.getByText(/重置$/).count(), 4)
+  assert.equal(await cards.locator('.account-issue').count(), 0)
+  assert.equal(await first.getByRole('button', { name: '刷新额度' }).isEnabled(), true)
+  await shot('quota-limits')
   const failed = structuredClone(state)
   failed.accounts = ['personal']
   const [work, personal] = failed.managedAccounts
@@ -329,7 +343,8 @@ async function checkAccountForm(live) {
   await first.getByRole('button', { name: '重新检查登录' }).waitFor()
   assert.deepEqual(await cards.locator('.account-state').allTextContents(), ['不可用', '可用'])
   assert.doesNotMatch(await page.getByRole('dialog').innerText(), /待核实|待验证|已启用|上次剩余|已核实身份/)
-  assert.equal(await cards.locator('progress').count(), 0)
+  assert.equal(await first.locator('progress').count(), 2)
+  assert.equal(await cards.last().locator('progress').count(), 0)
   await cards.last().getByText(/暂时无法读取额度/).waitFor()
   await shot('account-status')
   await click('关闭')
@@ -341,6 +356,12 @@ async function checkAccountForm(live) {
   assert.equal(await weight.isEnabled(), false)
   assert.doesNotMatch(await cards.last().innerText(), /账号详情|绑定版本|共享执行位置|上次获取额度|上次剩余/)
   await shot('account-status-dark')
+  await render(limits)
+  await first.getByText('剩余 9%', { exact: true }).waitFor()
+  await shot('quota-limits-dark')
+  short.buckets[0].windows[1].usedPercent = 100
+  await render(limits)
+  await first.getByText('剩余 0%', { exact: true }).nth(1).waitFor()
   await click('添加账号')
   await btn('登录 Codex').waitFor()
   await click('收起')
@@ -349,8 +370,7 @@ async function checkAccountForm(live) {
     [{ health: 'changed', state: 'disabled' }, '登录身份已变化', '重新登录'],
     [{ state: 'disabled' }, '账号已停用', '启用账号'],
     [{ occupancy: 'uncertain' }, '上次任务中断'],
-    [{ occupancy: 'account' }, '正在更改账号设置'],
-    [{ quota: { ...work.quota, blocked: true } }, 'Codex 已限制使用', '刷新额度']
+    [{ occupancy: 'account' }, '正在更改账号设置']
   ]) {
     const fixture = structuredClone(state)
     Object.assign(fixture.managedAccounts[0], patch)
@@ -396,7 +416,8 @@ async function checkAccountForm(live) {
   assert.deepEqual((await reads()).map(m => m.account), ['work'])
   await finish('服务暂不可用，请稍后重试。')
   await first.getByText('服务暂不可用，请稍后重试。').waitFor()
-  assert.equal(await first.locator('progress').count(), 0)
+  assert.equal(await first.locator('progress').count(), 1)
+  await first.getByText('剩余 47%').waitFor()
   await shot('quota-retry')
   assert.doesNotMatch(await first.innerText(), /上次剩余|68%/)
   await first.getByRole('button', { name: '刷新额度' }).click()
@@ -404,7 +425,8 @@ async function checkAccountForm(live) {
   const requests = await reads()
   assert.deepEqual(requests.map(m => [m.accountId, m.bindingVersion]), [['fixture-0', 1], ['fixture-0', 1]])
   assert.notEqual(requests[0].requestId, requests[1].requestId)
-  q.checkedAt = Date.now()
+  // The simulated observation precedes the renderer's completion timestamp.
+  q.checkedAt = Date.now() - 1000
   q.expired = false
   Object.assign(q.buckets[0].windows[0], { usedPercent: 15, resetsAt: Date.now() / 1000 + 3600 })
   await render()
@@ -490,14 +512,27 @@ async function checkComposerPickers(state, render) {
   await page.keyboard.press('Enter')
   assert.equal(await btn('对话模型').innerText(), 'GPT-6.3 Astra')
   const restricted = structuredClone(state)
+  const windows = restricted.managedAccounts[0].quota.buckets[0].windows
+  windows[0].usedPercent = 100
+  windows[1].usedPercent = 91
+  await render(restricted)
+  await click('对话账号')
+  await option(/^work.*5 小时 0%.*周额度 9%/).waitFor()
+  assert.equal(await btn('发送').isEnabled(), true)
+  await option(/^personal/).click()
   restricted.managedAccounts[0].quota.blocked = true
   await render(restricted)
-  await page.getByText('账号 work 不可用', { exact: false }).waitFor()
-  assert.equal(await btn('发送').isEnabled(), false)
-  assert.equal(await inputForPage().inputValue(), draft)
   await click('对话账号')
-  assert.equal(await option(/^work/).count(), 0)
-  await page.keyboard.press('Escape')
+  await option(/^work/).click()
+  await page.locator('.composer-quota').getByText(/5 小时额度已用尽.*重置/).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  assert.equal(await inputForPage().isEditable(), true)
+  await inputForPage().press('Enter')
+  assert.equal(await inputForPage().inputValue(), draft)
+  await shot('composer-quota')
+  windows[1].usedPercent = 100
+  await render(restricted)
+  await page.locator('.composer-quota').getByText(/5 小时额度已用尽.*周额度已用尽/).waitFor()
   await render()
   await btn('对话模型').waitFor()
   assert.equal(await btn('发送').isEnabled(), true)
@@ -727,6 +762,43 @@ try {
   await page.locator('.composer .account-issue').waitFor({ state:'hidden' })
   assert.equal(await input.inputValue(), '账号恢复后继续')
   assert.equal(await btn('发送').isEnabled(), true)
+  Object.assign(chat.managedAccounts.find(a => a.account === 'alpha').quota, {
+    blocked: true, buckets: [{ limitId: 'codex', windows: [
+      { type: 'primary', windowDurationMins: 300, usedPercent: 64, resetsAt: Date.now() / 1000 + 3600 },
+      { type: 'secondary', windowDurationMins: 10080, usedPercent: 100, resetsAt: Date.now() / 1000 + 86400 }
+    ] }]
+  })
+  await renderChat()
+  await page.locator('.composer-quota').getByText(/周额度已用尽.*重置/).waitFor()
+  assert.equal(await btn('发送').isEnabled(), false)
+  await click('对话账号')
+  await page.getByRole('menuitemradio', { name:/^beta/ }).waitFor()
+  assert.equal(await page.getByRole('menuitemradio', { name:/^alpha.*36%.*0%/ }).getAttribute('aria-checked'), 'true')
+  await shot('chat-account-switch')
+  await page.getByRole('menuitem', { name: '管理账号' }).click()
+  await page.getByRole('region',{name:'alpha'}).getByText('当前账号').waitFor()
+  await shot('chat-account-manager')
+  await page.getByRole('region',{name:'beta'}).getByRole('button',{name:'切换至此账号'}).click()
+  assert.equal(await btn('对话账号').innerText(), 'beta')
+  assert.equal(await input.inputValue(), '账号恢复后继续')
+  assert.equal(await btn('发送').isEnabled(), true)
+  await page.evaluate(() => {
+    window.confirm = text => { window.sharePrompt = text; return false }
+  })
+  await click('发送')
+  assert.match(await page.evaluate(()=>window.sharePrompt),/beta.*历史/)
+  assert.equal(await input.inputValue(), '账号恢复后继续')
+  assert.equal((await send({action:'state',plan:chatPlan,id:chatId})).session.account,'alpha')
+  await page.evaluate(() => { window.confirm = () => true })
+  await click('发送')
+  await page.locator('.thread .author').filter({hasText:'Codex · beta'}).waitFor()
+  await page.evaluate(() => { delete window.confirm; delete window.sharePrompt })
+  const switched = await send({action:'state',plan:chatPlan,id:chatId})
+  assert.equal(switched.session.sessionId, chat.session.sessionId)
+  assert.equal(switched.sessions.length, chat.sessions.length)
+  assert.equal(switched.session.account, 'beta')
+  assert.equal(await input.inputValue(), '')
+  await shot('chat-account-switched')
   await click('新建协作')
   await shot('new-plan')
   await chooseRoles()

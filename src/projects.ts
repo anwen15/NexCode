@@ -5,7 +5,7 @@ import { failure } from './domain.js'
 import { realpathSync, statSync, readFileSync, lstatSync } from 'node:fs'
 import { basename, isAbsolute, join, normalize, relative, toNamespacedPath } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { externalCli } from './external-cli.js'
 import { checkName } from './workflow.js'
 
 type ProjectRow = {
@@ -138,10 +138,12 @@ export function baselines(db: Store, project: string) {
   return probeRepositories(repositories(db,project))
 }
 
+const gitCli=externalCli('git')
+
 export function probeRepositories(repos:Repository[]) {
   return repos.map(repo => {
-    const git = (args:string[]) => spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
-      { cwd: repo.checkout_path, env:{...process.env,LC_ALL:'C'}, encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    const git = (args:string[]) => gitCli.runSync(['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
+      { cwd: repo.checkout_path, env:{...process.env,LC_ALL:'C'}, timeoutMs:5000 })
     const head = git(['rev-parse', '--verify', 'HEAD'])
     const status = git(['status', '--porcelain'])
     if (head.error || status.error || head.status===null || status.status===null ||
@@ -161,8 +163,8 @@ function directoryId(path: string) {
 function previewProject(root: string) {
   const path = directory(root)
   const git = (args:string[]) => {
-    const result = spawnSync('git', ['--no-optional-locks','rev-parse',...args],
-      { cwd:path,encoding:'utf8',windowsHide:true,timeout:5000 })
+    const result = gitCli.runSync(['--no-optional-locks','rev-parse',...args],
+      { cwd:path,env:process.env,timeoutMs:5000 })
     return result.status === 0 ? result.stdout.trim() : null
   }
   return { root:path, gitRoot:git(['--show-toplevel']), head:git(['--verify','HEAD']), directoryId:directoryId(path) }

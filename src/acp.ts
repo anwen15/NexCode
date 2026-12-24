@@ -1,6 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto'
-import type { ChildProcessByStdio } from 'node:child_process'
-import type { Readable, Writable } from 'node:stream'
+import type { CliProcess as Process } from './external-cli.js'
 import { isAbsolute, join, relative } from 'node:path'
 import type { AgentAdapter, DirectoryPort, ExecutionOptions } from './agents.js'
 import type { ExecutionEvent } from './execution.js'
@@ -11,7 +10,6 @@ export const ACP_AGENT='claude-acp'
 export const acpVersion={name:'@agentclientprotocol/claude-agent-acp',version:'0.119.0',schema:'2.15.0',cli:'2.1.126'}
 const capabilities=['read-only','text-report'] as const
 const maxFrame=1024*1024
-type Process=ChildProcessByStdio<Writable,Readable,null>
 type Binding={account:string;subject:string;revision:number;home:string}
 type Launch={binding:Readonly<Binding>;cwd:string;env:NodeJS.ProcessEnv;connection:string}
 

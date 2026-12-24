@@ -9,12 +9,13 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { RuntimeHost } from './host.js'
-import { prepareCodexPath } from './codex.js'
+import { prepareCodexPath } from './codex-cli.js'
 import { registerProject, projectCommand } from './projects.js'
 
-const apiVersion = 18
+const apiVersion = 19
 const idleMs = 60000
-const sweepMs = 5000
+const desktopIdleMs = 5000
+const sweepMs = 1000
 export class WaitingForHost extends Error {
   readonly code = 'OLD_HOST'
   readonly retryMs: number
@@ -22,13 +23,13 @@ export class WaitingForHost extends Error {
     super(`Host 协议 v${version}，当前客户端 v${apiVersion}。`)
     // v17 resets its idle timer only on authenticated commands. Earlier versions
     // may reset on connect, so leave them a full idle interval between probes.
-    this.retryMs = version >= 17 ? 1500 : idleMs + sweepMs + 1000
+    this.retryMs = version >= 17 ? 1500 : 66000
   }
 }
 const registry = (live:boolean) => join(homedir(), '.nexcode', live ? 'live' : 'demo')
 const pipe = (dir:string, id:string) => process.platform === 'win32' ? `\\\\.\\pipe\\nexcode-${id}` : join(dir, 'host.sock')
 
-function exchange<T>(endpoint: {id:string;token:string}, payload: {command:Request;root:string}, live: boolean) {
+function exchange<T>(endpoint: {id:string;token:string}, payload: {command:Request;root:string;desktop:boolean}, live: boolean) {
   return new Promise<T>((resolve, reject) => {
     const socket = connect(pipe(registry(live), endpoint.id))
     let text = '', connected = false, submitted = false
@@ -71,7 +72,7 @@ function exchange<T>(endpoint: {id:string;token:string}, payload: {command:Reque
   })
 }
 
-export function client({ live = false, root = process.cwd() } = {}):Connection {
+export function client({ live = false, root = process.cwd(), desktop = false } = {}):Connection {
   const dir = registry(live)
   return async <C extends Request>(command:C) => {
     let started = false
@@ -84,7 +85,7 @@ export function client({ live = false, root = process.cwd() } = {}):Connection {
         if (error.code !== 'ENOENT') throw error
       }
       if (descriptor) {
-        try { return await exchange<Response<C>>(descriptor, { root, command }, live) }
+        try { return await exchange<Response<C>>(descriptor, { root, command, desktop }, live) }
         catch (cause) { if (!failure(cause).unavailable) throw cause }
       }
       if (!started) {
@@ -106,8 +107,11 @@ export function serve(live: boolean, host: RuntimeHost) {
   const token = randomUUID()
   const endpoint = pipe(dir, id)
   if (process.platform !== 'win32') rmSync(endpoint, { force:true })
-  let last = Date.now()
+  let idleAfter = Date.now() + idleMs
+  let connections = 0
   const server = createServer(socket => {
+    connections++
+    socket.once('close', () => { connections-- })
     socket.setTimeout(30000, () => socket.destroy())
     socket.on('error', () => socket.destroy())
     socket.setEncoding('utf8')
@@ -121,9 +125,11 @@ export function serve(live: boolean, host: RuntimeHost) {
       try {
         const msg = JSON.parse(data)
         if (msg.apiVersion !== apiVersion || msg.live !== live || msg.token !== token) throw new Error('主机连接校验失败')
-        last = Date.now()
         const cmd: Request = msg.command
         if (!cmd || typeof cmd.action !== 'string') throw new Error('无效主机命令')
+        // Each open desktop bridge polls at least once a second. CLI commands
+        // keep their longer reuse window. Version probes never extend either one.
+        idleAfter = Date.now() + (msg.desktop === true ? desktopIdleMs : idleMs)
         switch (cmd.action) {
           case 'projects':
           case 'preview':
@@ -164,9 +170,14 @@ export function serve(live: boolean, host: RuntimeHost) {
   // Keep executing after the last client disconnects. Idle hosts can be rediscovered on demand.
   const timer = setInterval(() => {
     host.checkAccountClients()
-    if (host.active.size || host.delegations.busy || host.preflight.busy || host.refreshes.size || host.resets.size || Date.now()-last < idleMs || host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
+    if (Date.now() < idleAfter || connections || host.hasBackgroundWork ||
+        host.db.get("SELECT 1 FROM claims WHERE kind='account' AND uncertain=0")) return
     clearInterval(timer)
-    server.close(() => host.close())
+    server.close(() => {
+      // The database lock still belongs to this host until close() returns.
+      try { rmSync(join(dir,'host.json'),{force:true}) }
+      finally { host.close() }
+    })
   }, sweepMs)
   return server
 }

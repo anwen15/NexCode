@@ -1,14 +1,11 @@
-import childProcess from 'node:child_process'
+import { openCodexServer } from './codex-cli.js'
+export { accountEnv, codexEnvironment, fileAuthMarker, manageAccount, prepareCodexPath } from './codex-cli.js'
 import { createInterface } from 'node:readline'
-import { existsSync, lstatSync, mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
 import { failure as asError } from './domain.js'
-import type { AccountAction, BoundTask, ExecutionOptions, IdentityScope } from './agents.js'
+import type { BoundTask, ExecutionOptions, IdentityScope } from './agents.js'
 import type { MemoryChannel } from './mem.js'
 import type { ExecutionEvent } from './execution.js'
 import { inventory, type Observation } from './quota.js'
-import { checkName } from './workflow.js'
 import { snapshotTool, confirmTool } from './mem.js'
 import { editTool } from './worktrees.js'
 import { progressTool, acceptTool } from './handoff.js'
@@ -45,127 +42,9 @@ type WorkerPacket = Packet & {
   }
 }
 
-export const fileAuthMarker = '.nexcode-file-auth'
-
-// Explorer does not inherit the CLI directory added by the Codex terminal.
-// Resolve the current user's registered package, never a project-local executable.
-export async function prepareCodexPath() {
-  if (process.platform !== 'win32' || !process.env.SystemRoot) return
-  const path = process.env.PATH ?? ''
-  if (path.split(delimiter).some(dir => isAbsolute(dir) && existsSync(join(dir,'codex.exe')))) return
-  const system = join(process.env.SystemRoot,'System32')
-  const shell = join(system,'WindowsPowerShell','v1.0','powershell.exe')
-  const query = '(Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName -eq OpenAI.Codex_2p2nqsd0c76g0).InstallLocation'
-  const root = await new Promise<string>(resolve => {
-    childProcess.execFile(shell,['-NoProfile','-NonInteractive','-Command',query],
-      {cwd:system,windowsHide:true,timeout:3000},(error,out)=>resolve(error ? '' : out.trim()))
-  })
-  if (!isAbsolute(root)) return
-  const dir = join(root,'app','resources')
-  if (existsSync(join(dir,'codex.exe'))) process.env.PATH = path ? path + delimiter + dir : dir
-}
-
-function authArgs(home:string) {
-  const marker=lstatSync(join(home,fileAuthMarker),{throwIfNoEntry:false})
-  if (marker) {
-    const auth=lstatSync(join(home,'auth.json'),{throwIfNoEntry:false})
-    if (!marker.isFile() || (auth && (!auth.isFile() || auth.nlink!==1)))
-      throw new Error('受管登录文件不能是链接或目录')
-  }
-  return ['-c', marker ? 'cli_auth_credentials_store="file"' : 'cli_auth_credentials_store="keyring"']
-}
-const authCommands = new Map([
-  ['login', ['login']],
-  ['status', ['login', 'status']],
-  ['logout', ['logout']]
-])
-
-// Do not forward ambient API credentials, remote endpoints or parent session IDs.
-const allowedEnv = new Set([
-  'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TMP', 'TEMP',
-  'USERPROFILE', 'USERNAME', 'SYSTEMROOT', 'WINDIR', 'APPDATA', 'LOCALAPPDATA',
-  'PROGRAMFILES', 'PROGRAMDATA', 'COMSPEC', 'PATHEXT', 'SYSTEMDRIVE',
-  'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'CODEX_CA_CERTIFICATE'
-])
-
-export function codexEnvironment() {
-  return Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => allowedEnv.has(key.toUpperCase()))
-  )
-}
-
-export function accountEnv(account:string) {
-  checkName(account)
-  const env = codexEnvironment()
-  const accountPath = (root:string) => {
-    let dir = homedir()
-    for (const part of [root, 'accounts', 'codex-' + account]) {
-      dir = join(dir,part)
-      const entry = lstatSync(dir, { throwIfNoEntry:false })
-      if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) throw new Error('受管账号目录不能是链接或普通文件')
-    }
-    return dir
-  }
-  const current = accountPath('.nexcode')
-  // Preserve the original credential-store identity for existing aliases.
-  let home = current
-  if (!lstatSync(current, { throwIfNoEntry:false })) {
-    const legacy = accountPath('.coopagent')
-    if (lstatSync(legacy, { throwIfNoEntry:false })) home = legacy
-  }
-  return {...env,CODEX_HOME:home}
-}
-
-export function manageAccount(action:'status',account:string):Promise<void>
-export function manageAccount(action:AccountAction,account:string,options:{signal:AbortSignal}):Promise<void>
-export function manageAccount(action:AccountAction, account:string, { signal }:{signal?:AbortSignal} = {}) {
-  const args = authCommands.get(action)
-  if (!args) throw new Error('未知账号操作')
-  if (!signal && action!=='status') throw new Error('授权操作缺少取消信号')
-  const env = accountEnv(account)
-  const cwd = env.CODEX_HOME
-  if (action === 'login') mkdirSync(cwd, { recursive: true, mode: 0o700 })
-  if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new Error(`账号 ${account} 无有效目录，请先 login ${account}`)
-  }
-  signal ??= new AbortController().signal
-  signal.throwIfAborted()
-  // Browser authorization belongs to Codex. Keep the desktop JSON pipe private.
-  return new Promise<void>((resolve,reject) => {
-    const child = childProcess.spawn('codex', [...authArgs(cwd),...args], {
-      cwd, env, stdio:'ignore', windowsHide:true
-    })
-    let failed = false
-    let missing = false
-    let escalation:NodeJS.Timeout|undefined
-    const cancel = () => {
-      failed=true
-      if (escalation) return
-      escalation=setTimeout(()=>child.kill('SIGKILL'),1500)
-      child.kill()
-    }
-    const timer = setTimeout(cancel,action === 'login' ? 180000 : 15000)
-    signal.addEventListener('abort',cancel,{once:true})
-    child.once('error',(error:NodeJS.ErrnoException)=>{ failed = true; missing = error.code==='ENOENT' })
-    child.once('close',code=>{
-      clearTimeout(escalation)
-      clearTimeout(timer)
-      signal.removeEventListener('abort',cancel)
-      if (signal.aborted) reject(new Error(action==='status'?'已取消账号预检':'已取消登录，请重新核对账号状态。'))
-      else if (missing) reject(new Error('找不到 Codex CLI，请安装 Codex 后重启 NexCode。'))
-      else if (failed || code !== 0) reject(new Error('账号操作未完成，请检查 Codex 安装与授权状态。'))
-      else resolve()
-    })
-  })
-}
-
 // Query the selected account on an isolated connection without starting a thread.
 export function readIdentity(account:string, scope:IdentityScope = 'identity'):Promise<Observation> {
-  const env = accountEnv(account)
-  const child = childProcess.spawn('codex', [...authArgs(env.CODEX_HOME),'app-server','--listen','stdio://'], {
-    cwd:env.CODEX_HOME, env, stdio:['pipe','pipe','ignore'], windowsHide:true
-  })
+  const child = openCodexServer(account)
   return new Promise((resolve,reject) => {
     const lines = createInterface({input:child.stdout})
     const send = (packet:object) => child.stdin.write(JSON.stringify(packet)+'\n')
@@ -296,10 +175,7 @@ function runWorker(account:string,prompt:string,
   const source=handoff && 'save' in handoff ? handoff : undefined
   const target=handoff && 'claim' in handoff ? handoff : undefined
   signal?.throwIfAborted()
-  const env=accountEnv(account)
-  const child = childProcess.spawn('codex', [...authArgs(env.CODEX_HOME), 'app-server', '--listen', 'stdio://'], {
-    cwd, env, stdio:['pipe','pipe','ignore'], windowsHide:true
-  })
+  const child = openCodexServer(account,cwd)
   return new Promise((resolve, reject) => {
     let revoked=false
     let threadId:string|undefined, turnId:string|undefined

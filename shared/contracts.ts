@@ -1,4 +1,4 @@
-export type Message = { role: string; text: string; delivery?: string }
+export type Message = { role: string; text: string; delivery?: string; account?: string }
 export type Usage = {
   used?: number | null
   capacity?: number | null
@@ -113,6 +113,9 @@ export type RecoveryTarget = {
   unresolved: string[]
 }
 export type Session = Entry & {
+  allowAccountSwitch?: boolean
+  sharedHistory?: boolean
+  historyGrants?: { accountId:string; bindingVersion:number }[]
   bindingExpired?: boolean
   requestedModel?: string
   recovery?: RecoveryTarget[]
@@ -266,7 +269,7 @@ type RunControl = { runId: string; expectedState: string; planVersion: number; e
 type ProjectEdit = { projectId: string; expectedPolicyVersion: number }
 type Submit = { action: 'submit'; text: string; policyVersion: number; revision: number } & (
   | { kind: 'steer'; id: string; taskId: string; sessionId: string; dispatchId: string; generation: number }
-  | { kind: 'chat'; account: string; model?: string; id?: string; bindings?: Binding[]; eventSequence: number }
+  | { kind: 'chat'; account: string; model?: string; id?: string; bindings?: Binding[]; eventSequence: number; shareHistory?: boolean }
   | { kind: 'run'; dynamic: boolean; review: boolean; bindings?: Binding[]; development?: string; handoff?: { poolVersion?: string }; id?: never }
 )
 export type Command =

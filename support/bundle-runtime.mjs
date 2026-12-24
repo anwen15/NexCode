@@ -15,6 +15,8 @@ const modules = [
   'acp',
   'a2a',
   'delegations',
+  'external-cli',
+  'codex-cli',
   'codex',
   'workflow',
   'coordinator',

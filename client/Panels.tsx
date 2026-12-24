@@ -7,7 +7,10 @@ import {
   accountIssue,
   accountKey,
   context,
+  currentWindows,
   duration,
+  quotaLabel,
+  remainingText,
   handoffLabel,
   taskStatus,
   name,
@@ -42,6 +45,8 @@ export function Dialog({ title, close, children }: { title: string; close: () =>
 
 export function Accounts({
   state,
+  current,
+  choose,
   send,
   quota,
   busy,
@@ -51,6 +56,8 @@ export function Accounts({
   notice
 }: {
   state: State
+  current: string
+  choose?: (key:string) => void
   send: Send
   quota: ReturnType<typeof useQuotaRefresh>
   busy: boolean
@@ -134,6 +141,8 @@ export function Accounts({
           const action = issue?.action
           const refreshError = recent && attempt.error
           const q = a.quota
+          const exhausted = q?.blocked && currentWindows(a).some(v => v.usedPercent === 100)
+          const blocked = issue || q?.blocked
           const refreshButton = canRefresh(a) && (
             <button className="soft" disabled={!!refreshing} aria-busy={!!refreshing}
               onClick={() => quota.refresh(a)}>
@@ -146,45 +155,52 @@ export function Accounts({
               <div className="row between wrap">
                 <div className="row wrap">
                   <b><CircleUserRound />{a.account}</b>
-                  <span className={'account-state' + (issue ? ' blocked' : '')}>
-                    {issue ? <CircleAlert /> : <CircleCheck />}
-                    {issue ? '不可用' : '可用'}
+                  <span className={'account-state' + (blocked ? ' blocked' : '')}>
+                    {blocked ? <CircleAlert /> : <CircleCheck />}
+                    {issue ? '不可用' : exhausted ? '额度用尽' : blocked ? '暂不可发送' : '可用'}
                   </span>
                 </div>
-                {!issue && refreshButton}
+                {!issue && <div className="row wrap">
+                  {choose && (current === key ? <small>当前账号</small> :
+                    <button className="soft" onClick={() => choose(key)}>
+                      {current ? '切换至此账号' : '使用此账号'}
+                    </button>)}
+                  {refreshButton}
+                </div>}
               </div>
               {issue && (
                 <div className="account-issue" role="status">
                   <span>{a.canRecheck ? refreshing ? '正在检查登录…' : refreshError || issue.reason : issue.reason}</span>
                   {a.canRecheck ? (
                     <button disabled={!!refreshing} onClick={() => quota.refresh(a)}>重新检查登录</button>
-                  ) : action === 'refresh' ? refreshButton : action && idle && (
+                  ) : action && idle && (
                     <button onClick={() => act(action, a)}>
                       {action === 'login' ? '重新登录' : action === 'enable' ? '启用账号' : '重新检查登录'}
                     </button>
                   )}
                 </div>
               )}
-              {(!issue || action === 'refresh') && (
+              {!issue && (
                 <div role="status" className="quota-note">
-                  {!refreshing && (refreshError || (!issue && q?.unavailable)) ?
+                  {!refreshing && (refreshError || q?.unavailable) ?
                     <small className="warn">{refreshError || '暂时无法读取额度，可稍后刷新。'}</small>
-                    : !issue && !refreshing && recent && q ? <small>额度已更新</small> : null}
-                  {!issue && !idle && <small>任务执行中，新消息将排队。</small>}
+                    : !refreshing && recent && q && !q.expired ? <small>额度已更新</small> : null}
+                  {!idle && !blocked && <small>任务执行中，新消息将排队。</small>}
                 </div>
               )}
-              {!issue && q && !q.unavailable && !refreshError && q.buckets.map((b) =>
+              {q && !q.unavailable && q.buckets.map((b) =>
                 b.windows.map((v) => {
                   const expired = v.resetsAt * 1000 <= Date.now()
+                  const label = (b.limitId === 'codex' ? '' : b.limitId + ' · ') + quotaLabel(v.windowDurationMins)
                   return (
-                    <div key={b.limitId + v.type} className="quota">
+                    <div key={b.limitId + v.type} className="quota" data-low={v.usedPercent >= 90}>
                       <div className="row between">
-                        {b.limitId === 'codex' ? '' : b.limitId + ' · '}{duration(v.windowDurationMins)}
+                        {label}
                         {expired ? <small>已重置，请刷新额度</small> :
-                          <b>剩余 {+(100 - v.usedPercent).toFixed(1)}%</b>}
+                          <b>剩余 {remainingText(v.usedPercent)}</b>}
                       </div>
                       {!expired && <>
-                        <progress value={100 - v.usedPercent} max="100" />
+                        <progress aria-label={label} value={100 - v.usedPercent} max="100" />
                         <small>{new Date(v.resetsAt * 1000).toLocaleString()} 重置</small>
                       </>}
                     </div>

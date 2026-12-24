@@ -19,7 +19,20 @@ import { delegationSchema } from './delegations.js'
 
 type SqlRow = Record<string,SQLOutputValue>
 
-const schemaVersion = 18
+const schemaVersion = 19
+// Pre-v19 direct chats never changed accounts. Recover only existing pins.
+const turnAccounts = `
+CREATE TABLE turn_accounts (
+  turn_id TEXT PRIMARY KEY REFERENCES turns(turn_id),
+  account TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES managed_accounts(account_id),
+  version INTEGER NOT NULL, shared_policy INTEGER
+);
+INSERT INTO turn_accounts
+  SELECT t.turn_id,s.account,coalesce(p.account_id,r.account_id),coalesce(p.version,r.version),NULL
+  FROM turns t JOIN sessions s USING(session_id)
+  LEFT JOIN session_accounts p USING(session_id)
+  LEFT JOIN run_accounts r ON r.run_id=s.source_run_id AND r.account_key=s.agent||':'||s.account
+  WHERE s.kind='direct' AND coalesce(p.account_id,r.account_id) IS NOT NULL;`
 const turnModels = 'ALTER TABLE turns ADD COLUMN requested_model TEXT;'
 const changesSchema = 'CREATE TABLE changes(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), body TEXT NOT NULL)'
 const observations = 'ALTER TABLE managed_accounts ADD COLUMN observation_json TEXT'
@@ -204,7 +217,7 @@ function migrate(store: Store) {
   if (version && version < schemaVersion && store.dir) store.backup('before-v' + version)
   for (let n = version + 1; n <= schemaVersion; n++) {
     store.transaction(() => {
-      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema,executionSchema,artifactSchema,authoritySchema,delegationSchema,turnModels][n - 1])
+      db.exec([baseSchema, inputs, submissions, host, clusterSchema, accountSchema, observations, ledgerSchema, poolSchema, memorySchema, recoverySchema, handoffSchema, changesSchema,executionSchema,artifactSchema,authoritySchema,delegationSchema,turnModels,turnAccounts][n - 1])
       if (n===16) migrateAuthority(store)
       if (n===15) backfillArtifacts(store)
       if (n === 2) {

@@ -1683,6 +1683,21 @@ fieldset > .row,
 .quota progress {
   margin: 6px 0;
 }
+.quota[data-low='true'] b {
+  color: var(--negative);
+}
+.quota[data-low='true'] progress::-webkit-progress-value {
+  background: var(--negative);
+}
+.composer-quota {
+  padding: 0 4px 4px;
+  gap: 4px;
+}
+.composer .composer-quota button {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 3px 6px;
+}
 .account-card {
   padding: 14px 16px;
   margin: 12px 0;

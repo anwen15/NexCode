@@ -39,6 +39,103 @@ function setup(t) {
     get db(){return host.db} }
 }
 
+function switchRequest(h,id,account,requestId) {
+  const view=h.send({action:'state',id,plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]}})
+  const {accountId,bindingVersion}=h.accounts().find(a=>a.account===account)
+  return {action:'submit',kind:'chat',id,account,requestId,text:'continue '+requestId,
+    expectedPolicyVersion:view.policyVersion,expectedEventSequence:view.session.eventSequence,
+    bindings:[{account,accountId,bindingVersion}],shareHistory:true}
+}
+
+test('主会话从额度受限账号切到未入池账号，保留问答、逐轮归属及回执',async t=>{
+  const h=setup(t)
+  const calls=[]
+  h.adapter.execute=task=>{calls.push(task);return 'answer '+task.account}
+  await h.manage('alpha','login')
+  await h.manage('beta','login')
+  const {id}=h.chat('alpha','start')
+  const session=()=>h.send({action:'state',id,plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]}}).session
+  await until(()=>session().turnStatus==='completed')
+  const identity=h.adapter.readIdentity
+  h.adapter.readIdentity=name=>({...identity(name),limits:rateResponse(name!=='alpha')})
+  await refresh(h)
+  assert.equal(h.accounts()[0].quota.blocked,true)
+  const cmd=switchRequest(h,id,'beta','second')
+  assert.throws(()=>h.send({...cmd,shareHistory:false}),/共享会话历史/)
+  assert.throws(()=>h.send({...cmd,bindings:undefined}),/重新选择账号/)
+  assert.throws(()=>h.send({...cmd,expectedEventSequence:0}),/新进展/)
+  assert.throws(()=>h.send({...cmd,bindings:[{...cmd.bindings[0],bindingVersion:22}]}),/账号已变化/)
+  assert.equal(session().account,'alpha')
+  const accepted=h.send(cmd)
+  assert.equal(accepted.id,id)
+  assert.deepEqual(h.send(cmd),accepted)
+  assert.throws(()=>h.send(switchRequest(h,id,'alpha','race')),/轮次未结束/)
+  await until(()=>session().turnStatus==='completed')
+  assert.match(calls[1].prompt,/answer alpha/)
+  assert.equal(calls[1].account,'beta')
+  h.restart()
+  assert.equal(session().account,'beta')
+  assert.deepEqual(session().messages.filter(m=>m.role==='assistant').map(m=>m.account),['alpha','beta'])
+  assert.throws(()=>h.send(switchRequest(h,id,'alpha','blocked')),/所选账号不可用/)
+  h.adapter.readIdentity=name=>({...identity(name),limits:rateResponse(true)})
+  await refresh(h)
+  h.send(switchRequest(h,id,'alpha','third'))
+  await until(()=>session().turnStatus==='completed')
+  h.send({...switchRequest(h,id,'beta','fourth'),shareHistory:false})
+  await until(()=>session().turnStatus==='completed')
+  assert.deepEqual(calls.map(c=>c.account),['alpha','beta','alpha','beta'])
+  h.send({action:'configure',requestId:'revoke',expectedPolicyVersion:1,settings:{allowCrossAccount:false}})
+  assert.throws(()=>h.send(switchRequest(h,id,'alpha','revoked')),/禁止跨账号/)
+  assert.throws(()=>h.chat('beta','after-revoke',id),/禁止跨账号/)
+})
+
+test('v18 普通会话保留原轮次归属，升级不默认授予跨账号权限',async t=>{
+  const h=setup(t)
+  await h.manage('alpha','login')
+  await h.manage('beta','login')
+  const {id}=h.chat('alpha','old')
+  await until(()=>h.calls.length===1 && h.accounts()[0].occupancy==='idle')
+  h.db.db.exec('DROP TABLE turn_accounts; PRAGMA user_version=18;')
+  h.restart()
+  const view=()=>h.send({action:'state',id,plan:{tasks:[{id:'check',account:'alpha',prompt:'demo'}]}}).session
+  assert.deepEqual(view().historyGrants,[])
+  assert.equal(view().messages.at(-1).account,'alpha')
+  const change=switchRequest(h,id,'beta','switch')
+  assert.throws(()=>h.send({...change,shareHistory:false}),/共享会话历史/)
+  h.send(change)
+  await until(()=>view().turnStatus==='completed')
+  assert.equal(view().messages.at(-1).account,'beta')
+  await h.manage('alpha','login')
+  h.chat('beta','stale-history',id)
+  await until(()=>view().turnStatus==='failed')
+  assert.match(view().messages.at(-1).text,/历史消息的账号授权已失效/)
+  assert.deepEqual(h.calls,['alpha','beta'])
+})
+
+test('协作后切号追问只共享最终报告，原派发及账号版本保持独立',async t=>{
+  const h=setup(t)
+  await h.manage('alpha','login')
+  await h.manage('beta','login')
+  const id=h.run('review','alpha')
+  await until(()=>h.inspect(id).state==='completed')
+  const before=h.db.all('SELECT * FROM run_accounts')
+  const direct=h.db.get('SELECT session_id FROM sessions WHERE source_run_id=?',id)
+  let task
+  h.adapter.execute=t=>{task=t;return 'reply'}
+  const answer=h.send(switchRequest(h,id,'beta','question'))
+  assert.equal(answer.id,id)
+  assert.equal(answer.sessionId,direct.session_id)
+  await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',answer.turnId).state==='completed')
+  assert.equal(task.account,'beta')
+  assert.match(task.prompt,/"report":"report"/)
+  assert.deepEqual(h.db.all('SELECT * FROM run_accounts'),before)
+  assert.equal(h.inspect(id).dispatches.length,1)
+  await h.manage('alpha','login')
+  const next=h.chat('beta','revoked-report',id)
+  await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',next.turnId).state==='failed')
+  assert.match(h.db.get('SELECT error FROM turns WHERE turn_id=?',next.turnId).error,/绑定已过期/)
+})
+
 test('对话模型按账号校验，逐轮传递并在重启后恢复，默认模型不覆盖 CLI 配置',async t=>{
   const h=setup(t)
   const original=h.adapter.readIdentity
@@ -493,7 +590,7 @@ test('v6 升级只新增观测字段，保留账号 ID、绑定版本与历史�
   toV14(h.db.db)
   h.db.db.exec('DROP TABLE execution_events; DROP TABLE effects; DROP TABLE command_intents; DROP TABLE changes; DROP TABLE handoffs; DROP TABLE handoff_progress; DROP TABLE mem_transfers; DROP TABLE memory_inputs; DROP TABLE project_memory; DROP TABLE mem_rotations; DROP TABLE mem_snapshots; DROP TABLE mem_contexts; DROP TABLE lead_holds; DROP TABLE pool_decisions; DROP TABLE pool_members; DROP TABLE quota_moves; DROP TABLE quota_lines; DROP TABLE quota_usage; ALTER TABLE managed_accounts DROP COLUMN observation_json; PRAGMA user_version=6;')
   h.restart()
-  assert.equal(h.db.get('PRAGMA user_version').user_version,18)
+  assert.equal(h.db.get('PRAGMA user_version').user_version,19)
   assert.deepEqual(h.accounts(),[before])
   const chat=h.chat('alpha','after-v7',run)
   await until(()=>h.db.get('SELECT state FROM turns WHERE turn_id=?',chat.turnId).state==='completed')

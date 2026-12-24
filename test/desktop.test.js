@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { client } from '../dist/backend/src/ipc.js'
@@ -80,6 +80,37 @@ test('v17 退出后已打开的窗口自动连接新版，不向旧主机投递�
     child.stdin.end()
     await exit
   }
+})
+
+test('关闭最后一个桌面窗口后空闲主机退出，其他窗口和账号操作可延长运行', {timeout:35000},async t=>{
+  const dir = isolate(t)
+  const descriptor = join(dir,'.nexcode','live','host.json')
+  const open = async () => {
+    const child = spawn(process.execPath,['dist/backend/src/desktop.js'],{windowsHide:true})
+    const exit = once(child,'exit')
+    t.after(()=>child.stdin.end())
+    const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
+    const {state} = JSON.parse((await lines.next()).value)
+    return {owner:state.instance,close:async()=>{ child.stdin.end(); await exit }}
+  }
+  const first = await open()
+  const second = await open()
+  assert.equal(first.owner,second.owner)
+  await first.close()
+  await delay(6500)
+  const send = client({live:true,desktop:true})
+  const {ownerId,pid} = await send({action:'hello'})
+  assert.equal(ownerId,second.owner)
+  await second.close()
+  const {holder}=await send({action:'account.acquire',account:'fixture',pid:process.pid})
+  try {
+    await delay(6500)
+    assert.equal((await send({action:'hello'})).ownerId,ownerId)
+  } finally { await send({action:'account.release',holder}) }
+  for (let i=0;i<85 && existsSync(descriptor);i++) await delay(100)
+  assert.ok(!existsSync(descriptor),'最后一个窗口关闭且账号操作结束后应释放主机')
+  await delay(200)
+  assert.throws(()=>process.kill(pid,0),{code:'ESRCH'})
 })
 
 test('桌面控制使用当前控制版本，阻止过期指令并按请求 ID 重放回执', {timeout:15000},async t=>{

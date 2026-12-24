@@ -3,7 +3,7 @@ import type { Store } from './store.js'
 import type { FileScope, Baseline, DispatchRow, TaskSpec, RunRow } from './domain.js'
 import type { DesktopCommand } from '../shared/contracts.js'
 import { failure as asError } from './domain.js'
-import { spawnSync } from 'node:child_process'
+import { externalCli } from './external-cli.js'
 import { randomUUID, createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, isAbsolute } from 'node:path'
@@ -31,11 +31,12 @@ export type ChangeSet = {
 
 const hash=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex')
 const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^GIT_/i.test(key)))
+const gitCli=externalCli('git')
 function git(root:string,...args:string[]) {
-  const result=spawnSync('git',['-c','core.hooksPath='+join(root,'.git','nexcode-disabled-hooks'),
+  const result=gitCli.runSync(['-c','core.hooksPath='+join(root,'.git','nexcode-disabled-hooks'),
     '-c','core.fsmonitor=false','-c','user.name=NexCode','-c','user.email=nexcode@localhost',
     '-c','commit.gpgSign=false','-c','core.quotePath=false',...args],
-    {cwd:root,env,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024})
+    {cwd:root,env,timeoutMs:30000})
   if (result.error || result.status!==0) {
     const message=result.error?.message || result.stderr || result.stdout || 'Git 操作未完成'
     throw new Error(args[0]+' 失败 · '+message.trim().slice(0,1200))
